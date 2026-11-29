@@ -166,6 +166,12 @@ const NEWS_MATCH: Readonly<Record<string, { symbols: string[]; indexNames: strin
   NATURALGAS: { symbols: ['NATURALGAS', 'NATGASMINI'], indexNames: [], sectors: [] },
 });
 
+/** The impact symbols that count for an underlying (itself + its minis / aliases). */
+export const newsMatchSymbols = (underlying: string): readonly string[] => {
+  const u = String(underlying ?? '').trim().toUpperCase();
+  return NEWS_MATCH[u]?.symbols ?? [u];
+};
+
 export function impactConcerns(underlying: string, r: Pick<ImpactRow, 'symbols' | 'sectors' | 'indexName'>): boolean {
   const u = underlying.toUpperCase();
   const m = NEWS_MATCH[u] ?? { symbols: [u], indexNames: [], sectors: [] };

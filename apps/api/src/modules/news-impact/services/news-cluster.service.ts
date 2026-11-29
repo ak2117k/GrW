@@ -4,7 +4,7 @@ import { bootJobsEnabled } from '../../../common/utils/boot-jobs';
 import { baseSymbol } from '../../news-events/keys';
 import { classifyArticle } from '../domain/announcement-classifier';
 import { assignClusters, CLUSTER_WINDOW_MS, type ClusterArticle, type ClusterState } from '../domain/clustering';
-import { relevanceOf, type RelevanceContext } from '../domain/relevance';
+import { ENGINE_NEWS_UNIVERSE, relevanceOf, type RelevanceContext } from '../domain/relevance';
 import { NEWS_IMPACT_CONFIG, type NewsImpactConfig } from '../news-impact.config';
 import { NewsImpactRepository, type ArticleRow } from '../news-impact.repository';
 
@@ -106,7 +106,7 @@ export class NewsClusterService implements OnApplicationBootstrap {
       this.repo.fnoNames(now).catch(() => new Set<string>()),
       this.repo.heldUnderlyings().catch(() => new Set<string>()),
     ]);
-    this.ctx = { at: now.getTime(), value: { fno, held } };
+    this.ctx = { at: now.getTime(), value: { fno, held, universe: ENGINE_NEWS_UNIVERSE } };
     return this.ctx.value;
   }
 }

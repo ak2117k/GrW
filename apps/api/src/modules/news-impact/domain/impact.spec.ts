@@ -154,7 +154,7 @@ describe('prompt v2 (2026-11-02): one direction per target set, crude guidance, 
   };
 
   it('the system prompt carries the version, the crude-vs-index rule and the oil-direction guidance', () => {
-    expect(NEWS_IMPACT_PROMPT_VERSION).toBe('v3'); // v3 (2026-11-04) keeps every v2 rule; adds eventRisk
+    expect(NEWS_IMPACT_PROMPT_VERSION).toBe('v4'); // v4 (2026-11-29) keeps every v3 rule; adds the traded-underlying rule
     expect(NEWS_IMPACT_SYSTEM).toMatch(/TRUE FOR EVERY TARGET/);
     expect(NEWS_IMPACT_SYSTEM).toMatch(/ceasefire[^\n]*CRUDEOIL BEAR/);
     expect(NEWS_IMPACT_SYSTEM).toMatch(/Hormuz[^\n]*CRUDEOIL BULL/);
@@ -210,5 +210,24 @@ describe('prompt v3 (2026-11-04): EVENT_RISK — big move expected, direction un
   it('a NEUTRAL event-risk story keeps its commodity and index targets', () => {
     const [item] = validateImpactReply({ items: [{ ...good, eventRisk: true }] }, ['e1']);
     expect(normaliseTargets(item).affected).toEqual({ symbols: ['GOLD', 'SILVER'], sectors: [], index: 'NIFTY' });
+  });
+});
+
+describe('prompt v4 (2026-11-29): a story about a traded MCX underlying keeps it in affected.symbols', () => {
+  it('the system prompt carries the traded-underlying rule and names natural gas', () => {
+    expect(NEWS_IMPACT_SYSTEM).toMatch(/traded underlying: <U>[^\n]*MUST list <U> in affected\.symbols/);
+    expect(NEWS_IMPACT_SYSTEM).toMatch(/MCX crude oil \/ natural gas \/ gold \/ silver/);
+  });
+
+  it('a cluster made relevant by the universe weight tells the model its underlying', () => {
+    const msg = buildImpactUserMessage([
+      cl('g1', { headline: 'Natural gas surges 8% as record short position unwinds on cooler forecasts', instruments: ['NATURAL', 'NATURALGAS'], reasons: ['universe:NATURALGAS'] }),
+      cl('b1', { headline: 'Gold and silver slip as dollar firms', instruments: ['GOLD', 'SILVERM'], reasons: ['macro:fed', 'universe:GOLD,SILVER'] }),
+      cl('s1', { headline: 'L&T wins order', reasons: ['fno:LT'] }),
+    ]);
+    const blocks = msg.split('\n\n');
+    expect(blocks.find((b) => b.includes('clusterId: g1'))).toContain('traded underlying: NATURALGAS');
+    expect(blocks.find((b) => b.includes('clusterId: b1'))).toContain('traded underlying: GOLD, SILVER');
+    expect(blocks.find((b) => b.includes('clusterId: s1'))).not.toContain('traded underlying');
   });
 });

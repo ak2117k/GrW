@@ -7,11 +7,30 @@
  *   index     0.5  — tagged with NIFTY / BANKNIFTY / FINNIFTY itself
  *   macro     0.5  — market-wide (crude, Fed / US rates, rupee, FII / DII flows, RBI, CPI / GDP, global indices, geopolitics)
  *   fno       0.4  — an F&O stock
+ *   universe  0.5  — an MCX underlying the entry engine trades (or its mini / alias) in the instruments
  *   coverage  0.1  — three or more sources carry it
  * Relevant = score ≥ {@link RELEVANT_AT}. A non-F&O small cap's filing scores 0 and is never analysed.
+ *
+ * `universe` (2026-11-29): nothing above weighed the engine's MCX universe, so pure commodity-price stories
+ * ("Natural gas surges 8%…", "European natural gas prices drop…") scored 0 and were never read by the model —
+ * the entry engine saw NATURALGAS news NO_DATA 33/33 on 11-27; 42 of 101 GOLD and 7 of 32 SILVER clusters in
+ * a week stayed below the bar. Crude already cleared it through the macro regex.
  */
 
+import { ENGINE_UNIVERSE } from '../../entry-engine/domain/engine-inputs';
+import { newsMatchSymbols } from '../../entry-engine/domain/entry-decision';
+import { isNseBseUnderlying } from '../../entry-engine/domain/news-paths';
+
 export const RELEVANT_AT = 0.4;
+
+/**
+ * Instrument tag → entry-engine MCX underlying: each MCX member of ENGINE_UNIVERSE and the aliases the
+ * engine's news match counts for it (CRUDEOILM, GOLDM, SILVERM, NATGASMINI). Index underlyings are left
+ * out: they already have the index weight.
+ */
+export const ENGINE_NEWS_UNIVERSE: ReadonlyMap<string, string> = new Map(
+  ENGINE_UNIVERSE.filter((u) => !isNseBseUnderlying(u)).flatMap((u) => newsMatchSymbols(u).map((s) => [s, u] as const)),
+);
 
 /** The heaviest NIFTY 50 / BANKNIFTY constituents (by index weight; a static list — refresh with the index). */
 export const INDEX_HEAVYWEIGHTS: ReadonlySet<string> = new Set([
@@ -36,6 +55,8 @@ export interface RelevanceInput {
 export interface RelevanceContext {
   fno: ReadonlySet<string>;
   held: ReadonlySet<string>;
+  /** Instrument tag → entry-engine MCX underlying ({@link ENGINE_NEWS_UNIVERSE}); absent = no universe weight. */
+  universe?: ReadonlyMap<string, string>;
 }
 
 export interface Relevance {
@@ -72,6 +93,11 @@ export function relevanceOf(c: RelevanceInput, ctx: RelevanceContext): Relevance
   if (fno.length) {
     score += 0.4;
     reasons.push(`fno:${fno.slice(0, 5).join(',')}`);
+  }
+  const universe = [...new Set(syms.map((s) => ctx.universe?.get(s)).filter((u): u is string => !!u))];
+  if (universe.length) {
+    score += 0.5;
+    reasons.push(`universe:${universe.join(',')}`);
   }
   if (c.sourceCount >= 3) {
     score += 0.1;

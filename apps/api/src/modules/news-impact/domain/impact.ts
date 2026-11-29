@@ -80,10 +80,13 @@ export function pickBatch(clusters: readonly ClusterForImpact[], now: Date, cap 
  * v3 (2026-11-04): `eventRisk` — "big move expected, direction unknown". On the US midterm results day
  * 19 election and 12 gold stories were read and nearly all came back NEUTRAL LOW "no Indian impact"
  * while GOLD moved ~3.5k points: a per-story direction read has no way to say "event day".
+ * v4 (2026-11-29): the `universe` relevance weight sends pure commodity-price stories (natural gas, gold,
+ * silver) to the model; each such story carries a `traded underlying:` line and the model must keep that
+ * underlying in affected.symbols, or the entry engine (which matches on symbols) still sees NO_DATA.
  */
-export const NEWS_IMPACT_PROMPT_VERSION = 'v3';
+export const NEWS_IMPACT_PROMPT_VERSION = 'v4';
 
-export const NEWS_IMPACT_SYSTEM = `You are a markets desk analyst for an Indian F&O trader (NIFTY / BANKNIFTY options, F&O stocks, MCX crude oil / gold / silver).
+export const NEWS_IMPACT_SYSTEM = `You are a markets desk analyst for an Indian F&O trader (NIFTY / BANKNIFTY options, F&O stocks, MCX crude oil / natural gas / gold / silver).
 For EACH news story you are given, judge its likely price impact FROM NOW ON (not the move that already happened). Most news is NEUTRAL or LOW.
 - direction: BULL / BEAR / NEUTRAL. It must be TRUE FOR EVERY TARGET you list (affected.symbols AND affected.index).
   Crude and the Indian index usually move OPPOSITE ways (India imports oil: oil up ⇒ NIFTY / OMCs / paints / airlines down; ONGC / OIL up).
@@ -92,6 +95,7 @@ For EACH news story you are given, judge its likely price impact FROM NOW ON (no
 - magnitude: LOW (noise, < 0.5 ATR), MED (a noticeable move), HIGH (a gap / trend-changing move; rare — results surprises, big orders vs market cap, M&A, regulatory bans, RBI / Fed surprises, war start / end, a supply shock).
 - horizon: INTRADAY (fades today), DAYS, WEEKS.
 - affected.symbols: NSE / MCX symbols directly affected (upper case, ≤ 5). Commodities by MCX name: CRUDEOIL (crude / Brent / WTI / OPEC / oil prices), NATURALGAS, GOLD, SILVER, COPPER. affected.sectors: sector names; affected.index: NIFTY, BANKNIFTY or null.
+- A story marked "traded underlying: <U>" (U = CRUDEOIL, NATURALGAS, GOLD or SILVER) that is about U's price, supply or demand MUST list <U> in affected.symbols with U's own direction, even when it has no Indian-equity impact (it is traded on MCX); leave it out only when the story is not about U at all.
 - Oil / geopolitics: talks, diplomacy, ceasefire, a peace deal or "war ending" signals, OPEC+ output hikes, SPR releases, inventory builds ⇒ CRUDEOIL BEAR.
   Strikes, escalation, attacks on refineries / tankers, Strait of Hormuz / Red Sea disruption, sanctions on producers, OPEC+ cuts ⇒ CRUDEOIL BULL.
   A war-ending or supply-shock story is MED or HIGH for CRUDEOIL, not LOW, unless it only repeats what an earlier story already said.
@@ -148,6 +152,13 @@ const istStamp = (d: Date) =>
   d.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false });
 
 /** One line-oriented block per cluster: headline + ≤ 2 other titles + one truncated summary. Never a full article body. */
+/** The `universe:<U>[,<U>…]` relevance reason (relevance.ts) as one "U, U" string, or none. */
+function tradedUnderlyings(reasons: readonly string[] | undefined): string[] {
+  const r = (reasons ?? []).find((x) => x.startsWith('universe:'));
+  const us = r ? r.slice('universe:'.length).split(',').map((s) => s.trim()).filter(Boolean) : [];
+  return us.length ? [us.join(', ')] : [];
+}
+
 export function buildImpactUserMessage(
   batch: ReadonlyArray<ClusterForImpact & { titles?: string[]; summary?: string | null }>,
 ): string {
@@ -163,6 +174,7 @@ export function buildImpactUserMessage(
       ...(c.summary ? [`summary: ${cut(c.summary.replace(/\s+/g, ' '), SUMMARY_MAX)}`] : []),
       `type: ${c.materialType}; sources: ${c.sourceCount} (${c.sources.slice(0, 4).join(', ')}); first seen ${istStamp(c.firstSeen)} IST`,
       `tags: instruments=[${c.instruments.slice(0, 8).join(', ')}] sectors=[${c.sectors.slice(0, 4).join(', ')}] indices=[${c.indices.join(', ')}]`,
+      ...tradedUnderlyings(c.reasons).map((u) => `traded underlying: ${u}`),
       ...(recap ? [`note: ${recap.toLowerCase().replace('_', ' ')} headline (a recap) — answer NEUTRAL, LOW, pricedIn true`] : []),
     ];
     return lines.join('\n');

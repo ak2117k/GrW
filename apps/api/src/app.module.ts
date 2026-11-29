@@ -75,6 +75,7 @@ import { ReentryWatchModule } from './modules/reentry-watch/reentry-watch.module
 import { PreOpenOutlookModule } from './modules/pre-open-outlook/pre-open-outlook.module';
 import { SanityAuditModule } from './modules/sanity-audit/sanity-audit.module';
 import { InputsHealthModule } from './modules/inputs-health/inputs-health.module';
+import { OpsManagerModule } from './modules/ops-manager/ops-manager.module';
 import { PortfolioReviewModule } from './modules/portfolio-review/portfolio-review.module';
 
 @Module({
@@ -376,6 +377,10 @@ import { PortfolioReviewModule } from './modules/portfolio-review/portfolio-revi
     // pipeline and the entry engine's news input; one ops alert per (problem, underlying, IST day), deduped
     // in inputs_health_alerts. DETECTION ONLY. INPUTS_HEALTH=off disables it (default on).
     InputsHealthModule,
+
+    // Ops manager (2026-11-29) — health contracts per app part, allowlisted repairs, AI diagnosis, code-fix
+    // queue. Never touches trades/positions/risk/env. OPS_MANAGER = off | observe | on (default off).
+    OpsManagerModule,
 
     // Portfolio review (2026-11-02) — GET /api/portfolio-review: the caller's real book analysed (P&L
     // sources, behaviour patterns, holdings tags, ranked suggestions, owner-only AI summary). Read-only;

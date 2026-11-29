@@ -2405,6 +2405,8 @@ model JobRun {
   outcome    JobOutcome
   error      String?
   durationMs Int?
+  /// Rows/items the run produced (reportOutput, ops manager 2026-11-29); null = the job does not report it.
+  outputCount Int?
 
   // Serves the per-job "when did this last run" lookup.
   @@index([jobName, startedAt])
@@ -4308,4 +4310,68 @@ model TelegramOutbox {
 
   @@index([sentAt])
   @@map("telegram_outbox")
+}
+
+/// Ops manager (2026-11-29, apps/api/src/modules/ops-manager): one row per contract probe per pass. Kept 14 days (lazy prune by the loop).
+model OpsCheck {
+  id         String   @id @default(cuid())
+  contractId String   @map("contract_id")
+  at         DateTime @db.Timestamptz(6)
+  status     String // GREEN | RED | SKIPPED | PROBE_ERROR
+  numbers    Json
+  note       String
+
+  @@index([contractId, at])
+  @@index([at])
+  @@map("ops_checks")
+}
+
+/// A red health contract, from first red until 2 green passes (or owner rejection).
+model OpsIncident {
+  id              String    @id @default(cuid())
+  contractId      String    @map("contract_id")
+  severity        String // TRADING | DATA | HYGIENE
+  status          String // OPEN | DIAGNOSING | CODE_FIX | OWNER_ACTION | REPAIRED | RESOLVED | OWNER_REJECTED
+  openedAt        DateTime  @map("opened_at") @db.Timestamptz(6)
+  closedAt        DateTime? @map("closed_at") @db.Timestamptz(6)
+  lastRedAt       DateTime  @map("last_red_at") @db.Timestamptz(6)
+  lastPagedAt     DateTime? @map("last_paged_at") @db.Timestamptz(6)
+  greenStreak     Int       @default(0) @map("green_streak")
+  numbers         Json
+  diagnosis       Json?
+  diagnosisStatus String?   @map("diagnosis_status")
+  codeFix         Json?     @map("code_fix")
+  prUrl           String?   @map("pr_url")
+  prState         String?   @map("pr_state") // OPENED | APPROVED | MERGED | CLOSED | DRAFT
+  ownerNote       String?   @map("owner_note")
+
+  @@index([status, openedAt])
+  @@index([contractId, openedAt])
+  // Plus a partial unique index in migration 202611291800_ops_manager (Prisma cannot express it):
+  // ops_incidents_contract_id_open_key ON (contract_id) WHERE status IN ('OPEN','DIAGNOSING','CODE_FIX','OWNER_ACTION').
+  @@map("ops_incidents")
+}
+
+/// Every runtime repair attempt (including SKIPPED with its reason).
+model OpsAction {
+  id         String   @id @default(cuid())
+  incidentId String?  @map("incident_id")
+  repairId   String   @map("repair_id")
+  at         DateTime @db.Timestamptz(6)
+  outcome    String // DONE | SKIPPED | FAILED
+  detail     Json
+
+  @@index([repairId, at])
+  @@index([incidentId])
+  @@map("ops_actions")
+}
+
+/// The ops manager's liveness: one row, id 'ops-manager', written every pass; the host watchdog pages when stale > 15 min.
+model OpsHeartbeat {
+  id        String   @id
+  at        DateTime @db.Timestamptz(6)
+  passCount Int      @map("pass_count")
+  lastError String?  @map("last_error")
+
+  @@map("ops_heartbeat")
 }

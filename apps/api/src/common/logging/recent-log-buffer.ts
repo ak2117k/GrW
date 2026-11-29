@@ -14,8 +14,12 @@ import { redactSecretsInText } from '../utils/redact-secret-path';
 
 export const RECENT_LOG_CAPACITY = 2000;
 export const RECENT_LOG_LINE_MAX = 400;
-/** Input longer than this is cut before redaction (bounds the regex work; the tail is beyond the stored cap anyway). */
-const PRE_REDACT_MAX = 4000;
+/**
+ * Input longer than this is cut before redaction, so the regex work per warn/error line is bounded (every quantifier
+ * below is bounded too). The tail is beyond the stored 400-char cap anyway.
+ */
+const PRE_REDACT_MAX = 1000;
+const CONTEXT_MAX = 100;
 
 export type RecentLogLevel = 'warn' | 'error' | 'fatal';
 
@@ -26,11 +30,15 @@ export interface RecentLogLine {
   message: string;
 }
 
-/** `name=value`, `name: 'value'`, `"name":"value"` for secret-ish names (incl. Angel client codes). */
-const KEY_VALUE = /\b([A-Za-z_-]*(?:token|key|secret|password|pin|totp|client_?code))(['"]?\s*[=:]\s*)(['"]?)(?!<redacted>)([^\s&"',;}]+)/gi;
-const BASIC_AUTH = /\bBasic\s+[A-Za-z0-9+/=._-]{4,}/g;
-const TELEGRAM_BOT_TOKEN = /bot\d{6,}:[A-Za-z0-9_-]{30,}/g;
-const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+/**
+ * `name=value`, `name: 'two words'`, `"name":"value"` for secret-ish names, incl. prefixed forms (`--password`,
+ * `DB-PASSWORD`, `client_secret`, `userpin`) and Angel client codes. A quoted value is masked whole (spaces too).
+ */
+const KEY_VALUE =
+  /\b([A-Za-z_-]{0,40}(?:token|key|secret|password|pin|totp|client_?code))(['"]?\s{0,5}[=:]\s{0,5})(?:"([^"\n]{0,500})"|'([^'\n]{0,500})'|([^\s&"',;}]{1,500}))/gi;
+const BASIC_AUTH = /\bBasic\s{1,5}[A-Za-z0-9+/=._-]{4,500}/g;
+const TELEGRAM_BOT_TOKEN = /bot\d{6,12}:[A-Za-z0-9_-]{30,100}/g;
+const EMAIL = /[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}/g;
 
 /**
  * Lines that carry a request URL (`GET /api/...`, Nest's `Cannot POST /...`): the path is caller-controlled text,
@@ -44,9 +52,34 @@ const STACK = /\n\s+at\s/;
  * `token=26000` is an instrument token (diagnosis evidence, not a secret): an all-digit value after a `…token` name
  * is kept. Digits after `pin` / `totp` / `key` are still masked.
  */
-function maskKeyValue(match: string, name: string, sep: string, quote: string, value: string): string {
+function maskKeyValue(match: string, name: string, sep: string, dq?: string, sq?: string, bare?: string): string {
+  const value = dq ?? sq ?? bare ?? '';
   if (/token$/i.test(name) && /^\d{1,10}$/.test(value)) return match;
-  return `${name}${sep}${quote}<redacted>`;
+  const masked = dq !== undefined ? '"<redacted>"' : sq !== undefined ? "'<redacted>'" : '<redacted>';
+  return `${name}${sep}${masked}`;
+}
+
+/** Real HTTP 4xx status codes (RFC 9110 + common registered ones). */
+const HTTP_4XX = new Set([400, 401, 402, 403, 404, 405, 406, 407, 408, 409, 410, 411, 412, 413, 414, 415, 416, 417, 418, 421, 422, 423, 424, 425, 426, 428, 429, 431, 451]);
+/** A status token: `status 404`, `statusCode: 404`, or the code right after `METHOD /path`. */
+const STATUS_TOKEN = /\bstatus(?:Code)?\s{0,3}[:=]?\s{0,3}(\d{3})\b|\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s{1,3}\S{1,1000}\s{1,3}(\d{3})\b/i;
+/** HttpExceptionFilter's line: `${method} ${url} ${status} - ${message}`. */
+const FILTER_LINE = /^([A-Z]{3,7}) \S{1,1000} (\d{3})(\b[\s\S]*)$/;
+
+function http4xxStatus(raw: string): boolean {
+  const m = STATUS_TOKEN.exec(raw);
+  const code = m ? Number(m[1] ?? m[2]) : NaN;
+  return HTTP_4XX.has(code);
+}
+
+/**
+ * HttpExceptionFilter lines: a 4xx is a caller's mistake (and its path is caller-controlled) → dropped. A >= 500 is
+ * kept with the URL replaced by `<path>`. An unparseable line is dropped.
+ */
+function filterLine(raw: string): string | null {
+  const m = FILTER_LINE.exec(raw);
+  if (!m || Number(m[2]) < 500) return null;
+  return `${m[1]} <path> ${m[2]}${m[3]}`;
 }
 
 /** One log text with credentials masked. Pure and total. */
@@ -89,13 +122,18 @@ export class RecentLogBuffer {
 
   push(level: RecentLogLevel, message: unknown, context?: string | null): void {
     try {
-      const raw = textOf(message).slice(0, PRE_REDACT_MAX);
-      // Request errors are caller-controlled text (path, body echoes): the filter's lines and Nest's 4xx lines are
-      // not kept at all. 5xx from ExceptionsHandler (an unhandled throw) is kept.
-      if (context === 'HttpExceptionFilter') return;
-      if (context === 'ExceptionsHandler' && /\b4\d\d\b/.test(raw)) return;
+      let raw = textOf(message).slice(0, PRE_REDACT_MAX);
+      // Request errors carry caller-controlled text. HttpExceptionFilter: 4xx dropped, >= 500 kept without its URL.
+      // ExceptionsHandler: dropped only when its status token is a real HTTP 4xx (not any 4xx-looking number).
+      if (context === 'HttpExceptionFilter') {
+        const kept = filterLine(raw);
+        if (kept === null) return;
+        raw = kept;
+      } else if (context === 'ExceptionsHandler' && http4xxStatus(raw)) {
+        return;
+      }
       const msg = redactLogLine(raw).slice(0, this.lineMax);
-      const ctx = typeof context === 'string' && context ? redactLogLine(context).slice(0, 100) : null;
+      const ctx = typeof context === 'string' && context ? redactLogLine(context.slice(0, CONTEXT_MAX)) : null;
       this.ring[this.next] = { at: new Date().toISOString(), level, context: ctx, message: msg };
       this.next = (this.next + 1) % this.ring.length;
       if (this.size < this.ring.length) this.size++;

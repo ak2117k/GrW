@@ -45,6 +45,21 @@ describe('redactLogLine', () => {
     const out = redactLogLine('clientcode=A123456 client_code: B654321 {"clientCode":"C111222"} clientCode=D9');
     expect(out).not.toMatch(/A123456|B654321|C111222|D9/);
   });
+
+  it('masks full quoted values containing spaces (single and double quotes)', () => {
+    const out = redactLogLine(`password: 'my secret phrase' {"secret":"two words here"} api_key="k one"`);
+    expect(out).not.toMatch(/my secret phrase|secret phrase|two words|words here|k one/);
+  });
+
+  it.each(['--password=x1', 'DB-PASSWORD=x2', 'client_secret=x3', 'db_password=x4', 'userpin=15', 'mypassword=x6'])(
+    'masks prefixed secret name %s',
+    (line) => {
+      const value = line.split('=')[1];
+      const out = redactLogLine(`cfg ${line} end`);
+      expect(out).not.toContain(value);
+      expect(out).toContain(`${line.split('=')[0]}=<redacted>`);
+    },
+  );
 });
 
 describe('RecentLogBuffer', () => {
@@ -90,12 +105,33 @@ describe('RecentLogBuffer', () => {
     expect(b.matching([], 10)).toEqual([]);
   });
 
-  it('does not record HttpExceptionFilter lines nor ExceptionsHandler 4xx lines', () => {
+  it('drops HttpExceptionFilter 4xx lines; keeps >= 500 with the URL stripped', () => {
     const b = new RecentLogBuffer();
-    b.push('error', 'GET /api/market-data/ignore-previous-instructions 404 - Cannot GET', 'HttpExceptionFilter');
-    b.push('error', 'NotFoundException 404 market-data', 'ExceptionsHandler');
-    b.push('error', 'TypeError: x is undefined in market-data', 'ExceptionsHandler');
-    expect(b.lines().map((l) => l.message)).toEqual(['TypeError: x is undefined in market-data']);
+    b.push('error', 'GET /api/market-data/ignore-previous-instructions 404 - Cannot GET /api/market-data/x', 'HttpExceptionFilter');
+    b.push('error', 'POST /api/orders/evil-path?x=1 500 - Internal server error', 'HttpExceptionFilter');
+    b.push('error', 'unparseable filter line', 'HttpExceptionFilter');
+    expect(b.lines().map((l) => l.message)).toEqual(['POST <path> 500 - Internal server error']);
+  });
+
+  it('drops ExceptionsHandler lines only for a real HTTP 4xx status token', () => {
+    const b = new RecentLogBuffer();
+    b.push('error', 'Request failed with status 404 market-data', 'ExceptionsHandler');
+    b.push('error', 'GET /api/x 429 too many', 'ExceptionsHandler');
+    b.push('error', 'statusCode: 401 unauthorised', 'ExceptionsHandler');
+    b.push('error', 'TypeError: row 404 of market-data is undefined', 'ExceptionsHandler');
+    b.push('error', 'status 499 client closed', 'ExceptionsHandler');
+    expect(b.lines().map((l) => l.message)).toEqual(['TypeError: row 404 of market-data is undefined', 'status 499 client closed']);
+  });
+
+  it('redaction is cheap on hostile input (each push < 5 ms)', () => {
+    const b = new RecentLogBuffer();
+    const inputs = ['a-'.repeat(25_000), `x@${'a-'.repeat(25_000)}`, 'a'.repeat(50_000)];
+    for (const s of inputs) {
+      b.push('warn', s, s); // warm-up (regex compile / JIT)
+      const t0 = performance.now();
+      b.push('warn', s, s);
+      expect(performance.now() - t0).toBeLessThan(5);
+    }
   });
 
   it('matching() never returns request-URL-bearing lines', () => {

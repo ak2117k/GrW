@@ -4412,8 +4412,8 @@ model NewsThread {
   @@index([status, lastSeen])
   @@index([claimKey])
   @@index([kind, lastSeen])
-  // Plus a GIN trigram index in migration 202611292000_news_engine (Prisma cannot express it):
-  // news_threads_title_trgm_idx ON news_threads USING gin (title gin_trgm_ops).
+  // Trigram title similarity for threading (pg_trgm, created in migration 202611292000_news_engine).
+  @@index([title(ops: raw("gin_trgm_ops"))], type: Gin, map: "news_threads_title_trgm_idx")
   @@map("news_threads")
 }
 
@@ -4447,7 +4447,8 @@ model NewsThreadView {
   views          Json // ThreadView[]: [{underlying, direction, probability, moveBand, horizonEnd, pricedIn, reasons[]}]
   raw            Json?
   firstDueAt     DateTime?  @map("first_due_at") @db.Timestamptz(6) // earliest views[].horizonEnd (index for viewsDue)
-  gradesComplete Boolean    @default(false) @map("grades_complete") // every views[] underlying has a grade
+  gradesComplete Boolean    @default(false) @map("grades_complete") // every views[] underlying has a grade, or closed by markGradesComplete
+  gradesNote     String?    @map("grades_note") // why it was closed without a full grade set (superseded, unparseable horizon, ...)
 
   grades NewsViewGrade[]
 

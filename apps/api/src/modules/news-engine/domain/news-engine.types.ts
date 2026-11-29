@@ -218,8 +218,10 @@ export interface NewsThreadViewRow {
   raw: unknown;
   /** Earliest views[].horizonEnd (null when views is empty). */
   firstDueAt: Date | null;
-  /** Every views[] underlying has a grade row. */
+  /** Every views[] underlying has a grade row, or the grader closed it (markGradesComplete). */
   gradesComplete: boolean;
+  /** Why the view was closed without a full grade set (null when fully graded or still open). */
+  gradesNote?: string | null;
 }
 
 /** createView input; revision is assigned by the repository (latest + 1 for the thread). */

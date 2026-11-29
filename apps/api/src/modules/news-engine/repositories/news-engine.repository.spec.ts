@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { newsEngineModeFrom, isNewsKind, NEWS_KINDS, type ThreadView } from '../domain/news-engine.types';
-import { NewsEngineRepository } from './news-engine.repository';
+import { NewsEngineInputError, NewsEngineRepository } from './news-engine.repository';
 
 const NOW = new Date('2026-11-29T05:30:00.000Z'); // 11:00 IST
 const H = 3_600_000;
@@ -52,7 +52,9 @@ function fakePrisma() {
       }),
       findUnique: jest.fn(async ({ where }: Row) => rows.find((r) => matches(r, where)) ?? null),
       findFirst: jest.fn(async ({ where, orderBy }: Row) => sortBy(rows.filter((r) => matches(r, where)), orderBy)[0] ?? null),
-      findMany: jest.fn(async ({ where, orderBy, take }: Row = {}) => sortBy(rows.filter((r) => matches(r, where)), orderBy).slice(0, take ?? Infinity)),
+      findMany: jest.fn(async ({ where, orderBy, take, skip }: Row = {}) =>
+        sortBy(rows.filter((r) => matches(r, where)), orderBy).slice(skip ?? 0, (skip ?? 0) + (take ?? Infinity)),
+      ),
       count: jest.fn(async ({ where }: Row = {}) => rows.filter((r) => matches(r, where)).length),
       update: jest.fn(async ({ where, data }: Row) => {
         const row = rows.find((r) => matches(r, where));
@@ -269,6 +271,75 @@ describe('NewsEngineRepository', () => {
       await repo.createGrade({ ...grade('CRUDEOIL'), horizonEnd: future });
       expect((await repo.getView(v.id))?.gradesComplete).toBe(true);
       expect(db.newsThreadView.rows.find((r) => r.id === v.id)?.gradesComplete).toBe(true);
+    });
+  });
+
+  describe('viewsDue never stalls (I1)', () => {
+    const past = new Date(NOW.getTime() - H);
+    const gradeFor = (viewId: string, underlying: string) => ({
+      viewId,
+      underlying,
+      kind: 'rates' as const,
+      direction: 'UP' as const,
+      probability: 0.6,
+      gradedAt: NOW,
+      horizonEnd: past,
+      directionHit: true,
+      moveAtr: 0.5,
+      inBand: true,
+    });
+
+    it('(a) a duplicate grade insert still completes the view', async () => {
+      const { repo, db } = setup();
+      const t = await repo.createThread(threadInput());
+      const v = await repo.createView(viewInput(t.id, [view('NIFTY', past)]));
+      // The first writer's grade row exists but its completion step never ran (crash between the two writes).
+      db.newsViewGrade.rows.push({ id: 'g-orphan', ...gradeFor(v.id, 'NIFTY'), tradePnl: null, paperTradeId: null, backfilled: false });
+      const g = await repo.createGrade(gradeFor(v.id, 'NIFTY'));
+      expect(g.id).toBe('g-orphan');
+      expect((await repo.getView(v.id))?.gradesComplete).toBe(true);
+      expect(await repo.viewsDue(NOW)).toHaveLength(0);
+    });
+
+    it('(b) markGradesComplete closes a view with a reason and drops it from viewsDue', async () => {
+      const { repo } = setup();
+      const t = await repo.createThread(threadInput());
+      const v = await repo.createView(viewInput(t.id, [view('NIFTY', past)]));
+      await repo.markGradesComplete(v.id, 'superseded by revision 2');
+      const row = await repo.getView(v.id);
+      expect(row).toMatchObject({ gradesComplete: true, gradesNote: 'superseded by revision 2' });
+      expect(await repo.viewsDue(NOW)).toHaveLength(0);
+    });
+
+    it('(c) pages past views with nothing due until `limit` due views are collected', async () => {
+      const { repo } = setup();
+      const t = await repo.createThread(threadInput());
+      // Five early views whose only due-looking underlying is already graded but not completed (a future one keeps them open).
+      for (let i = 0; i < 5; i++) {
+        const v = await repo.createView(viewInput(t.id, [view('NIFTY', new Date(past.getTime() - (10 - i) * H)), view('CRUDEOIL', new Date(NOW.getTime() + H))]));
+        await repo.createGrade(gradeFor(v.id, 'NIFTY'));
+      }
+      const due1 = await repo.createView(viewInput(t.id, [view('NIFTY', past)]));
+      const due2 = await repo.createView(viewInput(t.id, [view('BANKNIFTY', new Date(past.getTime() + 60_000))]));
+      const out = await repo.viewsDue(NOW, 2);
+      expect(out.map((d) => d.view.id)).toEqual([due1.id, due2.id]);
+      expect(await repo.viewsDue(NOW, 1)).toHaveLength(1);
+    });
+  });
+
+  describe('NOT NULL json fields (M3)', () => {
+    it('createView rejects null corroboration / market / history / views with a typed error before Prisma', async () => {
+      const { repo, db } = setup();
+      for (const field of ['corroboration', 'market', 'history', 'views'] as const) {
+        await expect(repo.createView({ ...viewInput('t', []), [field]: null } as any)).rejects.toBeInstanceOf(NewsEngineInputError);
+      }
+      expect(db.newsThreadView.create).not.toHaveBeenCalled();
+    });
+
+    it('upsertKindStatus rejects null buckets', async () => {
+      const { repo, db } = setup();
+      await expect(repo.upsertKindStatus('rates', { buckets: null } as any, NOW)).rejects.toBeInstanceOf(NewsEngineInputError);
+      expect(db.newsKindStatus.upsert).not.toHaveBeenCalled();
     });
   });
 

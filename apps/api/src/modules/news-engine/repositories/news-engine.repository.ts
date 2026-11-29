@@ -44,6 +44,23 @@ const num = (v: unknown): number | null => (v === null || v === undefined ? null
 const dropUndefined = (o: Record<string, unknown>) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
 const arr = <T>(v: unknown): T[] => (Array.isArray(v) ? (v as T[]) : []);
 
+/** A caller passed a value the schema cannot store (e.g. null for a NOT NULL json column). Thrown before Prisma. */
+export class NewsEngineInputError extends Error {
+  constructor(
+    readonly field: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'NewsEngineInputError';
+  }
+}
+
+/** A NOT NULL json column value: null/undefined is rejected with NewsEngineInputError instead of reaching Prisma. */
+function requiredJson(field: string, v: unknown): Prisma.InputJsonValue {
+  if (v === null || v === undefined) throw new NewsEngineInputError(field, `news-engine: ${field} is required (NOT NULL json), got ${v}`);
+  return v as Prisma.InputJsonValue;
+}
+
 function toSource(r: any): NewsSourceRow {
   return { id: r.id, name: r.name, host: r.host ?? null, type: r.type, reliability: Number(r.reliability), graded: r.graded ?? 0, updatedAt: r.updatedAt };
 }
@@ -83,6 +100,7 @@ function toView(r: any): NewsThreadViewRow {
     raw: r.raw ?? null,
     firstDueAt: r.firstDueAt ?? null,
     gradesComplete: !!r.gradesComplete,
+    gradesNote: r.gradesNote ?? null,
   };
 }
 
@@ -301,6 +319,11 @@ export class NewsEngineRepository {
 
   /** Stores a new view revision (latest + 1 for the thread; one retry if a concurrent writer took the number). */
   async createView(input: NewsThreadViewInput): Promise<NewsThreadViewRow> {
+    const corroboration = requiredJson('corroboration', input.corroboration);
+    const market = requiredJson('market', input.market);
+    const history = requiredJson('history', input.history);
+    const views = requiredJson('views', input.views);
+    if (!Array.isArray(input.views)) throw new NewsEngineInputError('views', 'news-engine: views must be an array');
     const firstDueAt = firstDueOf(input.views);
     for (let attempt = 0; ; attempt++) {
       const latest = await this.db.newsThreadView.findFirst({ where: { threadId: input.threadId }, orderBy: { revision: 'desc' } });
@@ -313,10 +336,10 @@ export class NewsEngineRepository {
             trigger: input.trigger,
             model: input.model,
             backfilled: input.backfilled ?? false,
-            corroboration: json(input.corroboration),
-            market: json(input.market ?? []),
-            history: json(input.history ?? []),
-            views: json(input.views ?? []),
+            corroboration,
+            market,
+            history,
+            views,
             raw: json(input.raw),
             firstDueAt,
             gradesComplete: input.views.length === 0,
@@ -354,26 +377,45 @@ export class NewsEngineRepository {
    * Views (every revision, live-made and backfilled) with at least one underlying whose horizonEnd ≤ now and no
    * grade row yet, earliest due first. Only wall-clock horizon is applied here: the grader still holds a view back
    * for event + settle and the trading calendar.
+   *
+   * Pages on past views that have nothing due (e.g. graded underlyings + one still in the future) until `limit` due
+   * views are collected or the candidates run out, so such views can never starve the ones behind them. A view the
+   * grader will never grade (superseded revision, unparseable horizon) must be closed with markGradesComplete.
    */
   async viewsDue(now: Date, limit = NEWS_VIEWS_DUE_LIMIT): Promise<DueView[]> {
-    const rows = await this.db.newsThreadView.findMany({
-      where: { gradesComplete: false, firstDueAt: { lte: now } },
-      orderBy: { firstDueAt: 'asc' },
-      take: Math.max(0, Math.min(limit, 1000)),
-    });
-    if (!rows.length) return [];
-    const views = rows.map(toView);
-    const graded = await this.db.newsViewGrade.findMany({ where: { viewId: { in: views.map((v: NewsThreadViewRow) => v.id) } } });
-    const done = new Set(graded.map((g: any) => `${g.viewId}|${g.underlying}`));
+    const want = Math.max(0, Math.min(limit, 1000));
+    const page = Math.max(want, 1);
     const out: DueView[] = [];
-    for (const view of views) {
-      const due = view.views.filter((v) => {
-        const t = Date.parse(v.horizonEnd);
-        return Number.isFinite(t) && t <= now.getTime() && !done.has(`${view.id}|${v.underlying}`);
+    for (let skip = 0; out.length < want; skip += page) {
+      const rows = await this.db.newsThreadView.findMany({
+        where: { gradesComplete: false, firstDueAt: { lte: now } },
+        orderBy: [{ firstDueAt: 'asc' }, { id: 'asc' }],
+        skip,
+        take: page,
       });
-      if (due.length) out.push({ view, due });
+      if (!rows.length) break;
+      const views: NewsThreadViewRow[] = rows.map(toView);
+      const graded = await this.db.newsViewGrade.findMany({ where: { viewId: { in: views.map((v) => v.id) } } });
+      const done = new Set(graded.map((g: any) => `${g.viewId}|${g.underlying}`));
+      for (const view of views) {
+        const due = view.views.filter((v) => {
+          const t = Date.parse(v.horizonEnd);
+          return Number.isFinite(t) && t <= now.getTime() && !done.has(`${view.id}|${v.underlying}`);
+        });
+        if (due.length) out.push({ view, due });
+        if (out.length >= want) break;
+      }
+      if (rows.length < page) break;
     }
     return out;
+  }
+
+  /**
+   * Closes a view for grading without a full grade set (superseded revision, unparseable horizon, …): it leaves
+   * viewsDue for good. `reason` is stored on the row (grades_note).
+   */
+  async markGradesComplete(viewId: string, reason: string): Promise<void> {
+    await this.db.newsThreadView.update({ where: { id: viewId }, data: { gradesComplete: true, gradesNote: String(reason).slice(0, 500) } });
   }
 
   // ─── news_view_grades ─────────────────────────────────────────────────────────────────────────────────────
@@ -392,6 +434,8 @@ export class NewsEngineRepository {
       if (!isUnique(err)) throw err;
       row = await this.db.newsViewGrade.findFirst({ where: { viewId: input.viewId, underlying: input.underlying } });
       if (!row) throw err;
+      // The first writer may have died between its insert and its completion step: complete it here too.
+      await this.refreshGradesComplete(input.viewId);
       return toGrade(row);
     }
     await this.refreshGradesComplete(input.viewId);
@@ -451,7 +495,7 @@ export class NewsEngineRepository {
 
   /** Creates or patches the kind's status. A new row defaults to state `context`, since = now. */
   async upsertKindStatus(kind: NewsKind, patch: NewsKindStatusPatch, now: Date): Promise<NewsKindStatusRow> {
-    const data = dropUndefined({ ...patch, buckets: patch.buckets === undefined ? undefined : json(patch.buckets) });
+    const data = dropUndefined({ ...patch, buckets: patch.buckets === undefined ? undefined : requiredJson('buckets', patch.buckets) });
     const r = await this.db.newsKindStatus.upsert({
       where: { kind },
       create: { kind, state: 'context', since: now, buckets: json([]), ...data },

@@ -1,7 +1,7 @@
 -- News engine (2026-11-29, apps/api/src/modules/news-engine). Expand-only: seven new tables and the pg_trgm
 -- extension (trigram title similarity for threading); nothing existing is dropped or rewritten.
+-- pg_trgm must exist before news_threads_title_trgm_idx (declared in schema.prisma, GIN gin_trgm_ops).
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
-
 
 -- CreateTable
 CREATE TABLE "news_sources" (
@@ -60,6 +60,7 @@ CREATE TABLE "news_thread_views" (
     "raw" JSONB,
     "first_due_at" TIMESTAMPTZ(6),
     "grades_complete" BOOLEAN NOT NULL DEFAULT false,
+    "grades_note" TEXT,
 
     CONSTRAINT "news_thread_views_pkey" PRIMARY KEY ("id")
 );
@@ -126,6 +127,9 @@ CREATE INDEX "news_threads_claim_key_idx" ON "news_threads"("claim_key");
 CREATE INDEX "news_threads_kind_last_seen_idx" ON "news_threads"("kind", "last_seen");
 
 -- CreateIndex
+CREATE INDEX "news_threads_title_trgm_idx" ON "news_threads" USING GIN ("title" gin_trgm_ops);
+
+-- CreateIndex
 CREATE UNIQUE INDEX "news_thread_members_article_id_key" ON "news_thread_members"("article_id");
 
 -- CreateIndex
@@ -164,5 +168,3 @@ ALTER TABLE "news_thread_views" ADD CONSTRAINT "news_thread_views_thread_id_fkey
 -- AddForeignKey
 ALTER TABLE "news_view_grades" ADD CONSTRAINT "news_view_grades_view_id_fkey" FOREIGN KEY ("view_id") REFERENCES "news_thread_views"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
--- Trigram title similarity for threading (Prisma cannot express a GIN opclass index; noted on the model).
-CREATE INDEX "news_threads_title_trgm_idx" ON "news_threads" USING gin ("title" gin_trgm_ops);

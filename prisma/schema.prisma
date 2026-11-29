@@ -4375,3 +4375,139 @@ model OpsHeartbeat {
 
   @@map("ops_heartbeat")
 }
+
+// ─── News engine (2026-11-29, docs/superpowers/specs/2026-11-29-news-engine-design.md) ───────────────────────
+// Story threads, corroboration, AI views with a probability per underlying, grades, per-kind calibration and the
+// event-risk shadow. Written only by apps/api/src/modules/news-engine. No FKs to existing tables (expand-only).
+
+/// A news outlet / origin with its graded reliability (0–1).
+model NewsSource {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  host        String?
+  type        String // wire | newspaper | broker_research | regulator | exchange | aggregator
+  reliability Float    @default(0.5)
+  graded      Int      @default(0)
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("news_sources")
+}
+
+/// One story followed over time (claim key = SUBJECT|EVENT|STANCE).
+model NewsThread {
+  id         String    @id @default(cuid())
+  claimKey   String    @map("claim_key")
+  kind       String // NewsKind
+  title      String
+  status     String    @default("OPEN") // OPEN | CLOSED
+  eventId    String?   @map("event_id") // market_events.id when linked
+  horizonEnd DateTime? @map("horizon_end") @db.Timestamptz(6)
+  firstSeen  DateTime  @map("first_seen") @db.Timestamptz(6)
+  lastSeen   DateTime  @map("last_seen") @db.Timestamptz(6)
+  importance Int       @default(0)
+
+  members NewsThreadMember[]
+  views   NewsThreadView[]
+
+  @@index([status, lastSeen])
+  @@index([claimKey])
+  @@index([kind, lastSeen])
+  // Plus a GIN trigram index in migration 202611292000_news_engine (Prisma cannot express it):
+  // news_threads_title_trgm_idx ON news_threads USING gin (title gin_trgm_ops).
+  @@map("news_threads")
+}
+
+/// An article in a thread (an article belongs to at most one thread). wire_group = copies of one wire story.
+model NewsThreadMember {
+  id        String     @id @default(cuid())
+  threadId  String     @map("thread_id")
+  thread    NewsThread @relation(fields: [threadId], references: [id], onDelete: Cascade)
+  articleId String     @unique @map("article_id") // news_articles.id
+  sourceId  String?    @map("source_id") // news_sources.id
+  wireGroup String?    @map("wire_group")
+  addedAt   DateTime   @map("added_at") @db.Timestamptz(6)
+
+  @@index([threadId])
+  @@map("news_thread_members")
+}
+
+/// One AI view revision of a thread: per-underlying direction + probability, with the inputs it was made on.
+model NewsThreadView {
+  id             String     @id @default(cuid())
+  threadId       String     @map("thread_id")
+  thread         NewsThread @relation(fields: [threadId], references: [id], onDelete: Cascade)
+  revision       Int
+  madeAt         DateTime   @map("made_at") @db.Timestamptz(6)
+  trigger        String
+  model          String
+  backfilled     Boolean    @default(false)
+  corroboration  Json
+  market         Json
+  history        Json
+  views          Json // ThreadView[]: [{underlying, direction, probability, moveBand, horizonEnd, pricedIn, reasons[]}]
+  raw            Json?
+  firstDueAt     DateTime?  @map("first_due_at") @db.Timestamptz(6) // earliest views[].horizonEnd (index for viewsDue)
+  gradesComplete Boolean    @default(false) @map("grades_complete") // every views[] underlying has a grade
+
+  grades NewsViewGrade[]
+
+  @@unique([threadId, revision])
+  @@index([gradesComplete, firstDueAt])
+  @@index([madeAt])
+  @@map("news_thread_views")
+}
+
+/// The grade of one underlying of one view at its horizon end.
+model NewsViewGrade {
+  id           String         @id @default(cuid())
+  viewId       String         @map("view_id")
+  view         NewsThreadView @relation(fields: [viewId], references: [id], onDelete: Cascade)
+  underlying   String
+  kind         String // the thread's kind at grading time (calibration per kind)
+  direction    String // UP | DOWN (the view's call)
+  probability  Float // the view's probability
+  gradedAt     DateTime       @map("graded_at") @db.Timestamptz(6)
+  horizonEnd   DateTime       @map("horizon_end") @db.Timestamptz(6)
+  directionHit Boolean?       @map("direction_hit") // null = inside the ±0.3 ATR band
+  moveAtr      Float          @map("move_atr")
+  inBand       Boolean        @map("in_band")
+  tradePnl     Decimal?       @map("trade_pnl") @db.Decimal(14, 2)
+  paperTradeId String?        @map("paper_trade_id")
+  backfilled   Boolean        @default(false)
+
+  @@unique([viewId, underlying])
+  @@index([kind, gradedAt])
+  @@map("news_view_grades")
+}
+
+/// Per-kind promotion state (context → paper → live) and its calibration numbers.
+model NewsKindStatus {
+  kind      String    @id
+  state     String    @default("context") // context | paper | live
+  since     DateTime  @db.Timestamptz(6)
+  graded    Int       @default(0)
+  brier     Float?
+  buckets   Json // Array<{lo, hi, n, hitRate}>
+  paperPnl  Decimal   @default(0) @map("paper_pnl") @db.Decimal(14, 2)
+  ownerOkAt DateTime? @map("owner_ok_at") @db.Timestamptz(6)
+  note      String?
+
+  @@map("news_kind_status")
+}
+
+/// Every OPEN the event-risk rule saw in shadow (would_block = what it would have done) and what it went on to make.
+model EventRiskShadow {
+  id          String    @id @default(cuid())
+  at          DateTime  @db.Timestamptz(6)
+  underlying  String
+  eventId     String?   @map("event_id") // market_events.id
+  decisionRef String    @map("decision_ref")
+  wouldBlock  Boolean   @map("would_block")
+  outcomePnl  Decimal?  @map("outcome_pnl") @db.Decimal(14, 2)
+  outcomeAt   DateTime? @map("outcome_at") @db.Timestamptz(6)
+
+  @@unique([decisionRef, underlying])
+  @@index([at])
+  @@index([outcomeAt])
+  @@map("event_risk_shadow")
+}

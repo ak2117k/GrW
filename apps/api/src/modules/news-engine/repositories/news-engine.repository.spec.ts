@@ -1,0 +1,315 @@
+import { Prisma } from '@prisma/client';
+import { newsEngineModeFrom, isNewsKind, NEWS_KINDS, type ThreadView } from '../domain/news-engine.types';
+import { NewsEngineRepository } from './news-engine.repository';
+
+const NOW = new Date('2026-11-29T05:30:00.000Z'); // 11:00 IST
+const H = 3_600_000;
+
+type Row = Record<string, any>;
+
+const unique = () => new Prisma.PrismaClientKnownRequestError('Unique constraint failed', { code: 'P2002', clientVersion: 'test' });
+
+/** In-memory stand-in for the seven news-engine tables (only the where-shapes the repository uses). */
+function fakePrisma() {
+  let seq = 0;
+  const matches = (r: Row, where: Row = {}): boolean =>
+    Object.entries(where).every(([k, v]) => {
+      if (v === undefined) return true;
+      if (k === 'OR') return (v as Row[]).some((w) => matches(r, w));
+      if (v && typeof v === 'object' && !(v instanceof Date)) {
+        if ('in' in v) return (v.in as unknown[]).includes(r[k]);
+        if ('not' in v) return r[k] !== v.not;
+        if ('gte' in v || 'lte' in v || 'lt' in v) {
+          if (r[k] === null || r[k] === undefined) return false;
+          if ('gte' in v && !(r[k] >= v.gte)) return false;
+          if ('lte' in v && !(r[k] <= v.lte)) return false;
+          if ('lt' in v && !(r[k] < v.lt)) return false;
+          return true;
+        }
+      }
+      return r[k] === v;
+    });
+  const sortBy = (rows: Row[], orderBy?: Row | Row[]) => {
+    const keys = (Array.isArray(orderBy) ? orderBy : orderBy ? [orderBy] : []).map((o) => Object.entries(o)[0]);
+    return [...rows].sort((a, b) => {
+      for (const [k, dir] of keys) {
+        if (a[k] === b[k]) continue;
+        const c = a[k] < b[k] ? -1 : 1;
+        return dir === 'desc' ? -c : c;
+      }
+      return 0;
+    });
+  };
+  const table = (defaults: Row, uniq: (data: Row, rows: Row[]) => boolean, idKey = 'id') => {
+    const rows: Row[] = [];
+    return {
+      rows,
+      create: jest.fn(async ({ data }: Row) => {
+        if (uniq(data, rows)) throw unique();
+        const row = { ...(idKey === 'id' ? { id: `id-${++seq}` } : {}), ...defaults, ...data };
+        rows.push(row);
+        return row;
+      }),
+      findUnique: jest.fn(async ({ where }: Row) => rows.find((r) => matches(r, where)) ?? null),
+      findFirst: jest.fn(async ({ where, orderBy }: Row) => sortBy(rows.filter((r) => matches(r, where)), orderBy)[0] ?? null),
+      findMany: jest.fn(async ({ where, orderBy, take }: Row = {}) => sortBy(rows.filter((r) => matches(r, where)), orderBy).slice(0, take ?? Infinity)),
+      count: jest.fn(async ({ where }: Row = {}) => rows.filter((r) => matches(r, where)).length),
+      update: jest.fn(async ({ where, data }: Row) => {
+        const row = rows.find((r) => matches(r, where));
+        if (!row) throw new Error('not found');
+        Object.assign(row, data);
+        return row;
+      }),
+      upsert: jest.fn(async ({ where, create, update }: Row) => {
+        const row = rows.find((r) => matches(r, where));
+        if (row) return Object.assign(row, update);
+        const fresh = { ...defaults, ...create };
+        rows.push(fresh);
+        return fresh;
+      }),
+      delete: jest.fn(async ({ where }: Row) => {
+        const i = rows.findIndex((r) => matches(r, where));
+        return i >= 0 ? rows.splice(i, 1)[0] : null;
+      }),
+    };
+  };
+  return {
+    newsSource: table({ host: null, reliability: 0.5, graded: 0, updatedAt: NOW }, (d, rows) => rows.some((r) => r.name === d.name)),
+    newsThread: table({ status: 'OPEN', eventId: null, horizonEnd: null, importance: 0 }, () => false),
+    newsThreadMember: table({ sourceId: null, wireGroup: null }, (d, rows) => rows.some((r) => r.articleId === d.articleId)),
+    newsThreadView: table({ backfilled: false, raw: null, gradesComplete: false }, (d, rows) =>
+      rows.some((r) => r.threadId === d.threadId && r.revision === d.revision),
+    ),
+    newsViewGrade: table({ tradePnl: null, paperTradeId: null, backfilled: false }, (d, rows) =>
+      rows.some((r) => r.viewId === d.viewId && r.underlying === d.underlying),
+    ),
+    newsKindStatus: table({ state: 'context', graded: 0, brier: null, paperPnl: new Prisma.Decimal(0), ownerOkAt: null, note: null }, (d, rows) => rows.some((r) => r.kind === d.kind), 'kind'),
+    eventRiskShadow: table({ eventId: null, outcomePnl: null, outcomeAt: null }, (d, rows) =>
+      rows.some((r) => r.decisionRef === d.decisionRef && r.underlying === d.underlying),
+    ),
+    $queryRaw: jest.fn(async () => [] as Row[]),
+  };
+}
+
+const setup = () => {
+  const db = fakePrisma();
+  const repo = new NewsEngineRepository(db as any);
+  return { db, repo };
+};
+
+const view = (underlying: string, horizonEnd: Date, over: Partial<ThreadView> = {}): ThreadView => ({
+  underlying,
+  direction: 'UP',
+  probability: 0.62,
+  moveBand: 'MEDIUM',
+  horizonEnd: horizonEnd.toISOString(),
+  pricedIn: 0.3,
+  reasons: ['RBI cut expected'],
+  ...over,
+});
+
+const viewInput = (threadId: string, views: ThreadView[], madeAt = NOW) => ({
+  threadId,
+  madeAt,
+  trigger: 'new-member',
+  model: 'claude-opus-5-5',
+  corroboration: { independent: 2, sources: [], official: false, score: 0.6 },
+  market: [],
+  history: [],
+  views,
+});
+
+const threadInput = (over: Row = {}) => ({
+  claimKey: 'RBI|MPC|CUT',
+  kind: 'rates' as const,
+  title: 'RBI seen cutting repo rate',
+  firstSeen: NOW,
+  lastSeen: NOW,
+  ...over,
+});
+
+describe('newsEngineModeFrom', () => {
+  it.each([
+    [undefined, 'off'],
+    [null, 'off'],
+    ['', 'off'],
+    ['garbage', 'off'],
+    ['live', 'off'],
+    ['off', 'off'],
+    ['shadow', 'shadow'],
+    [' Shadow ', 'shadow'],
+    ['ON', 'on'],
+  ])('%p → %p', (raw, mode) => {
+    expect(newsEngineModeFrom(raw as string | undefined)).toBe(mode);
+  });
+});
+
+describe('NewsKind taxonomy', () => {
+  it('has the ten initial kinds and a guard', () => {
+    expect(NEWS_KINDS).toHaveLength(10);
+    expect(isNewsKind('global-cues')).toBe(true);
+    expect(isNewsKind('weather')).toBe(false);
+  });
+});
+
+describe('NewsEngineRepository', () => {
+  describe('sources', () => {
+    it('upserts by name and maps the row', async () => {
+      const { repo } = setup();
+      const a = await repo.upsertSource({ name: 'IANS', type: 'wire', host: 'ians.in' });
+      const b = await repo.upsertSource({ name: 'IANS', type: 'wire', reliability: 0.7 });
+      expect(b.id).toBe(a.id);
+      expect(b.reliability).toBe(0.7);
+      expect(await repo.sourceByName('IANS')).toMatchObject({ name: 'IANS', type: 'wire', host: 'ians.in' });
+      expect(await repo.listSources()).toHaveLength(1);
+    });
+  });
+
+  describe('threads', () => {
+    it('openThreads returns OPEN threads only, by importance then recency, capped', async () => {
+      const { repo } = setup();
+      await repo.createThread(threadInput({ title: 'low', importance: 10 }));
+      await repo.createThread(threadInput({ title: 'high', importance: 90 }));
+      const closed = await repo.createThread(threadInput({ title: 'closed', importance: 99 }));
+      await repo.updateThread(closed.id, { status: 'CLOSED' });
+      await repo.createThread(threadInput({ title: 'mid', importance: 50 }));
+      const open = await repo.openThreads(2);
+      expect(open.map((t) => t.title)).toEqual(['high', 'mid']);
+    });
+
+    it('threadByClaimKey finds the newest open thread with that key inside the window', async () => {
+      const { repo } = setup();
+      await repo.createThread(threadInput({ lastSeen: new Date(NOW.getTime() - 30 * 24 * H) }));
+      const recent = await repo.createThread(threadInput({ lastSeen: new Date(NOW.getTime() - H) }));
+      expect((await repo.threadByClaimKey('RBI|MPC|CUT', new Date(NOW.getTime() - 21 * 24 * H)))?.id).toBe(recent.id);
+      expect(await repo.threadByClaimKey('OTHER|KEY|X', new Date(0))).toBeNull();
+    });
+
+    it('similarThreads runs one trigram query and maps rows', async () => {
+      const { db, repo } = setup();
+      db.$queryRaw.mockResolvedValueOnce([
+        { id: 't1', claimKey: 'K', kind: 'rates', title: 'RBI cut', status: 'OPEN', eventId: null, horizonEnd: null, firstSeen: NOW, lastSeen: NOW, importance: 40, similarity: 0.61 },
+      ]);
+      const out = await repo.similarThreads({ title: 'RBI to cut', kind: 'rates', since: new Date(0), minSimilarity: 0.45, limit: 5 });
+      expect(db.$queryRaw).toHaveBeenCalledTimes(1);
+      expect(out).toEqual([expect.objectContaining({ id: 't1', similarity: 0.61, kind: 'rates' })]);
+    });
+  });
+
+  describe('members', () => {
+    it('addMember is idempotent on article_id (an article is in one thread)', async () => {
+      const { repo } = setup();
+      const t = await repo.createThread(threadInput());
+      const a = await repo.addMember({ threadId: t.id, articleId: 'art-1', wireGroup: 'ians-1', addedAt: NOW });
+      const b = await repo.addMember({ threadId: 'other', articleId: 'art-1', addedAt: NOW });
+      expect(b.id).toBe(a.id);
+      expect(b.threadId).toBe(t.id);
+      expect(await repo.membersOf(t.id)).toHaveLength(1);
+      expect((await repo.memberByArticle('art-1'))?.wireGroup).toBe('ians-1');
+    });
+  });
+
+  describe('views', () => {
+    it('createView assigns revision = latest + 1 and firstDueAt = earliest horizon; latestView returns the newest', async () => {
+      const { repo } = setup();
+      const t = await repo.createThread(threadInput());
+      const v1 = await repo.createView(viewInput(t.id, [view('NIFTY', new Date(NOW.getTime() + 5 * H)), view('BANKNIFTY', new Date(NOW.getTime() + 2 * H))]));
+      const v2 = await repo.createView(viewInput(t.id, [view('NIFTY', new Date(NOW.getTime() + 6 * H))], new Date(NOW.getTime() + H)));
+      expect(v1.revision).toBe(1);
+      expect(v2.revision).toBe(2);
+      expect(v1.firstDueAt?.toISOString()).toBe(new Date(NOW.getTime() + 2 * H).toISOString());
+      expect((await repo.latestView(t.id))?.id).toBe(v2.id);
+      expect(await repo.latestView('none')).toBeNull();
+      expect((await repo.viewsOf(t.id)).map((v) => v.revision)).toEqual([2, 1]);
+    });
+
+    it('createView with no views has no due time', async () => {
+      const { repo } = setup();
+      const t = await repo.createThread(threadInput());
+      const v = await repo.createView(viewInput(t.id, []));
+      expect(v.firstDueAt).toBeNull();
+      expect(v.gradesComplete).toBe(true);
+    });
+
+    it('viewsDue returns only the underlyings past horizon and not yet graded; a full grade set completes the view', async () => {
+      const { repo, db } = setup();
+      const t = await repo.createThread(threadInput());
+      const past = new Date(NOW.getTime() - H);
+      const future = new Date(NOW.getTime() + H);
+      const v = await repo.createView(viewInput(t.id, [view('NIFTY', past), view('BANKNIFTY', past), view('CRUDEOIL', future)], new Date(NOW.getTime() - 5 * H)));
+      await repo.createView(viewInput(t.id, [view('NIFTY', future)])); // not due yet
+
+      let due = await repo.viewsDue(NOW);
+      expect(due).toHaveLength(1);
+      expect(due[0].view.id).toBe(v.id);
+      expect(due[0].due.map((d) => d.underlying).sort()).toEqual(['BANKNIFTY', 'NIFTY']);
+
+      const grade = (underlying: string) => ({
+        viewId: v.id,
+        underlying,
+        kind: 'rates' as const,
+        direction: 'UP' as const,
+        probability: 0.62,
+        gradedAt: NOW,
+        horizonEnd: past,
+        directionHit: true,
+        moveAtr: 0.8,
+        inBand: true,
+      });
+      const g1 = await repo.createGrade(grade('NIFTY'));
+      const again = await repo.createGrade(grade('NIFTY'));
+      expect(again.id).toBe(g1.id);
+      due = await repo.viewsDue(NOW);
+      expect(due[0].due.map((d) => d.underlying)).toEqual(['BANKNIFTY']);
+
+      await repo.createGrade(grade('BANKNIFTY'));
+      expect(await repo.viewsDue(NOW)).toHaveLength(0); // CRUDEOIL not due yet
+      expect((await repo.getView(v.id))?.gradesComplete).toBe(false);
+
+      await repo.createGrade({ ...grade('CRUDEOIL'), horizonEnd: future });
+      expect((await repo.getView(v.id))?.gradesComplete).toBe(true);
+      expect(db.newsThreadView.rows.find((r) => r.id === v.id)?.gradesComplete).toBe(true);
+    });
+  });
+
+  describe('grades', () => {
+    it('maps Decimal trade P&L to a number and filters by kind / backfilled', async () => {
+      const { repo } = setup();
+      const t = await repo.createThread(threadInput());
+      const v = await repo.createView(viewInput(t.id, [view('NIFTY', NOW)]));
+      const base = { viewId: v.id, kind: 'rates' as const, direction: 'DOWN' as const, probability: 0.7, gradedAt: NOW, horizonEnd: NOW, directionHit: null, moveAtr: 0.1, inBand: true };
+      const g = await repo.createGrade({ ...base, underlying: 'NIFTY', tradePnl: -812.5 });
+      await repo.createGrade({ ...base, underlying: 'BANKNIFTY', backfilled: true });
+      expect(g.tradePnl).toBe(-812.5);
+      expect((await repo.listGrades({ kind: 'rates', backfilled: false })).map((x) => x.underlying)).toEqual(['NIFTY']);
+      expect(await repo.listGrades({ kind: 'flows' })).toHaveLength(0);
+      const u = await repo.updateGrade(g.id, { tradePnl: 120, paperTradeId: 'tr-1' });
+      expect(u).toMatchObject({ tradePnl: 120, paperTradeId: 'tr-1' });
+    });
+  });
+
+  describe('kind status', () => {
+    it('kindStatus returns the context default when nothing is stored, then the stored row', async () => {
+      const { repo } = setup();
+      const d = await repo.kindStatus('rates');
+      expect(d).toMatchObject({ kind: 'rates', state: 'context', graded: 0, brier: null, buckets: [], paperPnl: 0, ownerOkAt: null, stored: false });
+      await repo.upsertKindStatus('rates', { state: 'paper', graded: 12, brier: 0.21, paperPnl: 1500 }, NOW);
+      const s = await repo.kindStatus('rates');
+      expect(s).toMatchObject({ state: 'paper', graded: 12, brier: 0.21, paperPnl: 1500, stored: true });
+      expect(await repo.listKindStatus()).toHaveLength(1);
+    });
+  });
+
+  describe('event-risk shadow', () => {
+    it('records once per (decision, underlying) and fills the outcome later', async () => {
+      const { repo } = setup();
+      const a = await repo.recordEventRiskShadow({ at: NOW, underlying: 'NIFTY', eventId: 'ev-1', decisionRef: 'desk:run-1', wouldBlock: true });
+      const b = await repo.recordEventRiskShadow({ at: NOW, underlying: 'NIFTY', eventId: 'ev-1', decisionRef: 'desk:run-1', wouldBlock: true });
+      expect(b.id).toBe(a.id);
+      expect(await repo.listEventRiskShadow({ pendingOutcome: true })).toHaveLength(1);
+      const done = await repo.setEventRiskOutcome(a.id, -1999.5, NOW);
+      expect(done).toMatchObject({ outcomePnl: -1999.5, outcomeAt: NOW });
+      expect(await repo.listEventRiskShadow({ pendingOutcome: true })).toHaveLength(0);
+    });
+  });
+});

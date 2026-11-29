@@ -69,7 +69,8 @@ export interface ThreadPromptInput {
   corroboration: Corroboration;
   market: MarketCheck[];
   history: HistoryCase[];
-  calibration: { kind: NewsKind; state: NewsKindState; graded: number; brier: number | null; buckets: CalibrationBucket[] };
+  /** This kind's calibration; null when it could not be read (the prompt then says "calibration unavailable"). */
+  calibration: { kind: NewsKind; state: NewsKindState; graded: number; brier: number | null; buckets: CalibrationBucket[] } | null;
   /** Scheduled events in force for each candidate underlying now (news-events eventContextFor). */
   eventContext: Array<{ underlying: string; context: EventContext }>;
   allowedUnderlyings: string[];
@@ -84,6 +85,9 @@ const cut = (s: string | null | undefined, max: number): string | null => {
   const t = String(s).trim();
   return t.length > max ? `${t.slice(0, max - 1)}…` : t;
 };
+
+/** What the prompt shows when this kind's calibration could not be read. */
+export const CALIBRATION_UNAVAILABLE = 'calibration unavailable';
 
 /** The marker the prompt uses for an input the market check could not read. */
 export const NOT_MEASURED = 'not measured';
@@ -131,7 +135,11 @@ export function buildThreadUserMessage(input: ThreadPromptInput): string {
       summary: cut(s.summary, SUMMARY_MAX),
       aiRead: s.aiRead ? { ...s.aiRead, takeaway: cut(s.aiRead.takeaway, TAKEAWAY_MAX) ?? '' } : null,
     }));
-  const data = { ...input, market: input.market.map(renderMarket), stories, storiesShown: stories.length, storiesTotal: input.stories.length };
+  const data = {
+    ...input,
+    calibration: input.calibration ?? CALIBRATION_UNAVAILABLE,
+    market: input.market.map(renderMarket),
+    stories, storiesShown: stories.length, storiesTotal: input.stories.length };
   return [
     `State the view for the story thread below (now ${input.now}, trigger ${input.trigger}).`,
     `Underlyings allowed: ${input.allowedUnderlyings.join(', ') || '(none)'}. horizonEnd must be <= windowEnd (${input.windowEnd}).`,

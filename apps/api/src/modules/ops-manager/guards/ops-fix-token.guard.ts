@@ -39,14 +39,15 @@ export class OpsFixTokenGuard implements CanActivate {
   canActivate(context: ExecutionContext): boolean {
     const raw = process.env[OPS_FIX_TOKEN_ENV];
     const expected = configuredFixTokenDigest(raw);
+    const req = context.switchToHttp().getRequest();
     if (!expected) {
       if (String(raw ?? '').trim() && !this.warnedMalformed) {
         this.warnedMalformed = true;
         this.logger.warn(`${OPS_FIX_TOKEN_ENV} is set but is not a 64-char hex sha256 — code-fix queue stays dark`);
       }
-      throw new NotFoundException();
+      // Same body as Nest's own route miss (`Cannot GET /x`), so a dark feature is indistinguishable from no route.
+      throw new NotFoundException(`Cannot ${req?.method ?? 'GET'} ${req?.originalUrl ?? req?.url ?? ''}`);
     }
-    const req = context.switchToHttp().getRequest();
     const token = bearerFrom(req?.headers?.authorization);
     if (!token) throw new UnauthorizedException();
     const got = createHash('sha256').update(token, 'utf8').digest();

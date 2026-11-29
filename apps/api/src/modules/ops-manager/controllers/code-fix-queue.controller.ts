@@ -1,21 +1,51 @@
-import { Body, Controller, Get, HttpCode, HttpStatus, Inject, NotFoundException, Param, Post, UseGuards } from '@nestjs/common';
-import { IsIn, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
+import {
+  BadRequestException,
+  Body,
+  ConflictException,
+  Controller,
+  Get,
+  HttpCode,
+  HttpStatus,
+  Inject,
+  NotFoundException,
+  Param,
+  Post,
+  UseGuards,
+} from '@nestjs/common';
+import { ApiExcludeController } from '@nestjs/swagger';
+import { IsIn, IsOptional, IsString, MaxLength } from 'class-validator';
 import { Public } from '../../../common/decorators';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { redactBrokerLogLine } from '../../../common/utils/broker-error-log';
 import { redactSecretsInText } from '../../../common/utils/redact-secret-path';
+import type { SessionClock } from '../../market-hub/session-clock';
 import { sortQueue, type FixTicketRecord } from '../../self-review/tickets/fix-queue';
-import { windowOpen } from '../contracts/window';
-import type { HealthContract, OpsIncident, PrState, ProbeResult, Severity } from '../domain/ops.types';
+import { isAnyVenueOpen, liveSessionClock } from '../../trade-sentinel/overnight/overnight-calendar';
+import { istMinutes, NIGHTLY_END_MIN } from '../contracts/window';
+import type { HealthContract, IncidentStatus, OpsIncident, PrState, ProbeResult, Severity } from '../domain/ops.types';
 import { OpsFixTokenGuard } from '../guards/ops-fix-token.guard';
 import { OPS_CONTRACTS } from '../ops-manager.tokens';
 import { OpsRepository } from '../repositories/ops.repository';
 
 export const PR_STATES: readonly PrState[] = ['OPENED', 'APPROVED', 'MERGED', 'CLOSED', 'DRAFT'];
+/** Fix-review verdicts the worker reports on the same route (no PR, or the PR is not for the owner). */
+export const REVIEW_VERDICTS = ['REVIEW_REJECTED', 'CAUSE_UNPROVEN'] as const;
+export type ReviewVerdict = (typeof REVIEW_VERDICTS)[number];
+export type ReportedState = PrState | ReviewVerdict;
+export const REPORTED_STATES: readonly ReportedState[] = [...PR_STATES, ...REVIEW_VERDICTS];
+const isVerdict = (s: unknown): s is ReviewVerdict => (REVIEW_VERDICTS as readonly unknown[]).includes(s);
+
 /** Queue-item id prefix for a self-review fix ticket: `ticket:<fix_tickets.key>`. */
 export const TICKET_ITEM_PREFIX = 'ticket:';
 /** Severity a self-review ticket is served at (the worker orders TRADING > DATA > HYGIENE). */
 export const TICKET_SEVERITY: Severity = 'DATA';
+/** The only repository whose PR links are accepted. */
+export const OPS_FIX_REPO_ENV = 'OPS_FIX_REPO';
+export const DEFAULT_OPS_FIX_REPO = 'ak2117k/GrW';
+/** Merge window opens 15 min after IST midnight on a trading day (past MCX's latest 23:55 close). */
+export const MERGE_WINDOW_START_MIN = 15;
+const MERGE_VENUES = ['NSE', 'BSE', 'MCX'] as const;
+const REASON_MAX = 500;
 const TICKETS_MAX = 200;
 const EVIDENCE_MAX = 50;
 const LOG_LINES_MAX = 80;
@@ -24,23 +54,40 @@ const TEXT_MAX = 2000;
 
 /**
  * fix_tickets has no PR columns, and this task may not change the schema or write self-review's table, so a ticket's
- * PR state is an ops_actions row under this id (newest row wins; `lastAction` reads it back).
+ * PR state / review verdict is an ops_actions row under this id (newest row wins; `lastAction` reads it back).
  */
 export const ticketPrRepairId = (key: string) => `pr-status:${TICKET_ITEM_PREFIX}${key}`;
 
+/** `owner/repo` from OPS_FIX_REPO (default ak2117k/GrW); a malformed value falls back to the default. */
+export function opsFixRepo(raw: string | undefined = process.env[OPS_FIX_REPO_ENV]): string {
+  const v = String(raw ?? '').trim();
+  return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(v) ? v : DEFAULT_OPS_FIX_REPO;
+}
+
+/** `^https://github.com/<owner>/<repo>/pull/<n>$` for the configured repo. */
+export function prUrlPattern(repo: string = opsFixRepo()): RegExp {
+  const esc = repo.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+  return new RegExp(`^https://github\\.com/${esc}/pull/\\d+$`);
+}
+
 /**
  * Body of POST …/:id/status. The global ValidationPipe (`whitelist: true`) strips any other field, so the worker can
- * only ever set these two.
+ * only ever set these. `prUrl` is checked against OPS_FIX_REPO in the handler (env, not a decorator constant).
  */
 export class CodeFixStatusDto {
-  @IsIn(PR_STATES as PrState[])
-  prState!: PrState;
+  @IsIn(REPORTED_STATES as ReportedState[])
+  prState!: ReportedState;
 
   @IsOptional()
   @IsString()
   @MaxLength(500)
-  @Matches(/^https:\/\/\S+$/)
   prUrl?: string;
+
+  /** The reviewer's reason, for REVIEW_REJECTED / CAUSE_UNPROVEN. Redacted before it is stored. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(REASON_MAX)
+  reason?: string;
 }
 
 export interface CodeFixQueueItem {
@@ -49,7 +96,7 @@ export interface CodeFixQueueItem {
   severity: Severity;
   purpose: string;
   files: string[];
-  numbers: ProbeResult['numbers'] | Record<string, number | string | null>;
+  numbers: ProbeResult['numbers'];
   diagnosis: Record<string, unknown> | null;
   evidence: string[];
   logLines: string[];
@@ -63,43 +110,100 @@ export interface CodeFixQueueResponse {
   items: CodeFixQueueItem[];
 }
 
+export interface CodeFixStatusResponse {
+  id: string;
+  prState: ReportedState;
+  prUrl: string | null;
+  status?: IncidentStatus;
+  /** true when the report changed nothing (the PR was already merged). */
+  ignored?: boolean;
+}
+
+// ---- redaction ---------------------------------------------------------------------------------------------------
+
+const SECRET_NAMES = String.raw`[\w-]*token|[\w-]*key|secret|password|passwd|pwd|totp|pin|client_?code|authorization`;
 /**
- * The log redactor again, on everything that leaves the box: credential keys in JSON, `Bearer …`, JWTs, webhook
- * path secrets, and `token=` / `key=` / `secret=` / `password=` query-style values. Total, never throws.
+ * name, an optional (escaped) closing quote, `=`/`:`, an optional auth scheme, then the WHOLE value: an escaped
+ * `\"…\"`, a `"…"` or `'…'` with spaces, or a bare run.
+ */
+const KEY_VALUE = new RegExp(
+  String.raw`\b(${SECRET_NAMES})((?:\\?["'])?\s*[=:]\s*)(?:(?:Basic|Bearer|Token)\s+)?(\\"[^"\\]*\\"|"[^"]*"|'[^']*'|[^\s&"',;}]+)`,
+  'gi',
+);
+const BASIC_AUTH = /\bBasic\s+[A-Za-z0-9+/]{8,}={0,2}/g;
+const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
+const LONG_NUMBER = /\+?\d{10,}/g;
+
+function maskValue(v: string): string {
+  if (v.startsWith('\\"')) return '\\"<redacted>\\"';
+  if (v.startsWith('"')) return '"<redacted>"';
+  if (v.startsWith("'")) return "'<redacted>'";
+  return '<redacted>';
+}
+
+/**
+ * The log redactor again, on everything that leaves the box: credential keys in JSON (`redactBrokerLogLine`),
+ * `Bearer …`, JWTs, webhook path secrets, then key=value / JSON forms of token/key/secret/password/pin/totp/client
+ * code/Authorization (whole quoted values, spaces included), `Basic …`, emails and 10+ digit numbers (phones,
+ * account numbers). Total, never throws.
  */
 export function redactForWorker(text: unknown, max = TEXT_MAX): string {
   try {
     const s = redactSecretsInText(redactBrokerLogLine(String(text ?? '')))
-      .replace(/\b((?:[\w-]*token|[\w-]*key|secret|password|pwd|totp|pin)\s*[=:]\s*)("?)[^\s&"',;]+/gi, '$1$2<redacted>');
+      .replace(KEY_VALUE, (_m, k: string, sep: string, v: string) => `${k}${sep}${maskValue(v)}`)
+      .replace(BASIC_AUTH, 'Basic <redacted>')
+      .replace(EMAIL, '<email>')
+      .replace(LONG_NUMBER, '<number>');
     return s.length > max ? `${s.slice(0, max)}…` : s;
   } catch {
     return '<unredactable>';
   }
 }
 
+function redactNumbers(n: ProbeResult['numbers'] | null | undefined): ProbeResult['numbers'] {
+  const out: ProbeResult['numbers'] = {};
+  for (const [k, v] of Object.entries(n ?? {})) out[k] = typeof v === 'string' ? redactForWorker(v, LINE_MAX) : v;
+  return out;
+}
+
+// ---- merge window ------------------------------------------------------------------------------------------------
+
 /**
- * Merge window for ops-fix/* PRs (Global Constraints): every venue closed — 00:00–08:30 IST on trading days
- * (`nightly`), any time on non-trading days.
+ * Merge window for ops-fix/* PRs: open only when NO venue (NSE/BSE/MCX, holiday- and late-close-aware) is open now,
+ * AND either it is 00:15–08:30 IST on a day some venue trades, or no venue trades today at all (weekend, common
+ * holiday). An NSE holiday with an MCX evening session is a trading day for MCX, so 18:00 is shut.
  */
-export function mergeWindowOpenAt(now: Date): boolean {
-  return windowOpen('nightly', now) || !windowOpen('trading-day', now);
+export function mergeWindowOpenAt(now: Date, clock: SessionClock = liveSessionClock()): boolean {
+  if (isAnyVenueOpen(clock, now)) return false;
+  if (!MERGE_VENUES.some((v) => clock.isTradingDay(v, now))) return true;
+  const m = istMinutes(now);
+  return m >= MERGE_WINDOW_START_MIN && m < NIGHTLY_END_MIN;
 }
 
 const uniq = (xs: unknown[]) => [...new Set(xs.filter((x): x is string => typeof x === 'string' && x.length > 0))];
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((s): s is string => typeof s === 'string') : []);
 
+interface TicketPr {
+  prState?: ReportedState;
+  prUrl?: string;
+  at?: Date;
+}
+
 /**
- * The code-fix queue the GitHub worker (ops-fix.yml) reads, and the one write it may make: a PR's state (ops manager
- * Task 7, spec §6). Machine-to-machine: `@Public()` takes it out of the owner JWT/role guards; `OpsFixTokenGuard` is
- * the only gate (404 while OPS_FIX_TOKEN_SHA256 is unset). Without req.user the tenant interceptor leaves CLS unset, so
- * reads run unscoped (system scope) — these tables are not tenant-scoped anyway.
+ * The code-fix queue the GitHub worker (ops-fix.yml) reads, and the one write it may make: a PR's state or the
+ * fix-review verdict (ops manager Task 7, spec §6). Machine-to-machine: `@Public()` takes it out of the owner
+ * JWT/role guards; `OpsFixTokenGuard` is the only gate (Nest-shaped 404 while OPS_FIX_TOKEN_SHA256 is unset). Without
+ * req.user the tenant interceptor leaves CLS unset, so reads run unscoped — these tables are not tenant-scoped.
+ * Hidden from Swagger.
  */
+@ApiExcludeController()
 @Public()
 @UseGuards(OpsFixTokenGuard)
 @Controller('api/ops-manager/code-fix-queue')
 export class CodeFixQueueController {
-  /** Overridable clock (specs). */
+  /** Overridable clock + session clock (specs). */
   private now = () => new Date();
+  private clock = (): SessionClock => liveSessionClock();
 
   constructor(
     private readonly repo: OpsRepository,
@@ -111,39 +215,78 @@ export class CodeFixQueueController {
   async queue(): Promise<CodeFixQueueResponse> {
     const now = this.now();
     const incidents = (await this.repo.codeFixQueue()).filter((i) => i.status === 'CODE_FIX' && !i.closedAt);
-    const tickets = await this.openTickets();
-    const ticketItems = await Promise.all(tickets.map((t) => this.ticketItem(t)));
-    return { mergeWindowOpen: mergeWindowOpenAt(now), items: [...incidents.map((i) => this.incidentItem(i)), ...ticketItems] };
+    const ticketItems: CodeFixQueueItem[] = [];
+    for (const t of await this.openTickets()) {
+      const pr = await this.ticketPr(t.key);
+      // A review verdict parks the ticket until self-review sees it again (new evidence after the verdict).
+      if (isVerdict(pr.prState) && !(pr.at && new Date(t.lastSeen).getTime() > new Date(pr.at).getTime())) continue;
+      ticketItems.push(this.ticketItem(t, pr));
+    }
+    return { mergeWindowOpen: mergeWindowOpenAt(now, this.clock()), items: [...incidents.map((i) => this.incidentItem(i)), ...ticketItems] };
   }
 
   @Post(':id/status')
   @HttpCode(HttpStatus.OK)
-  async status(@Param('id') id: string, @Body() body: CodeFixStatusDto): Promise<{ id: string; prState: PrState; prUrl: string | null; status?: string }> {
-    const prState = body.prState;
-    const prUrl = typeof body.prUrl === 'string' ? body.prUrl : null;
+  async status(@Param('id') id: string, @Body() body: CodeFixStatusDto): Promise<CodeFixStatusResponse> {
+    const state = body.prState;
+    const prUrl = typeof body.prUrl === 'string' && body.prUrl ? body.prUrl : null;
+    if (prUrl !== null && !prUrlPattern().test(prUrl)) throw new BadRequestException(`prUrl must be a pull request of ${opsFixRepo()}`);
+    const reason = redactForWorker(body.reason ?? '', REASON_MAX);
 
     if (id.startsWith(TICKET_ITEM_PREFIX)) {
       const key = id.slice(TICKET_ITEM_PREFIX.length);
       const t = key ? await this.fixTickets.findUnique({ where: { key } }) : null;
       if (!t || t.status !== 'OPEN') throw new NotFoundException();
       const prev = await this.ticketPr(key);
-      if (prev.prState === 'MERGED' && prState === 'CLOSED') return { id, prState: 'MERGED', prUrl: prev.prUrl ?? null };
+      if (prev.prState === 'MERGED') return { id, prState: 'MERGED', prUrl: prev.prUrl ?? null, ignored: true };
+      if (prUrl && prev.prUrl && prUrl !== prev.prUrl) throw new ConflictException('a different prUrl is already recorded');
       const url = prUrl ?? prev.prUrl ?? null;
-      await this.repo.recordAction({ incidentId: null, repairId: ticketPrRepairId(key), at: this.now(), outcome: 'DONE', detail: { prState, prUrl: url } });
-      return { id, prState, prUrl: url };
+      await this.repo.recordAction({
+        incidentId: null,
+        repairId: ticketPrRepairId(key),
+        at: this.now(),
+        outcome: 'DONE',
+        detail: { prState: state, prUrl: url, ...(isVerdict(state) ? { reason } : {}) },
+      });
+      return { id, prState: state, prUrl: url };
     }
 
     // Only a live CODE_FIX incident is a queue item: a terminal one (RESOLVED / REPAIRED / OWNER_REJECTED) is never
     // touched, so a late report cannot move it back.
     const inc = (await this.repo.codeFixQueue()).find((i) => i.id === id && i.status === 'CODE_FIX' && !i.closedAt);
     if (!inc) throw new NotFoundException();
-    // GitHub can report a merged PR as closed; a merge is final.
-    if (inc.prState === 'MERGED' && prState === 'CLOSED') return { id, prState: 'MERGED', prUrl: inc.prUrl, status: inc.status };
+    // A merge is final: GitHub may later report the PR as closed, and no verdict undoes a merge.
+    if (inc.prState === 'MERGED') return { id, prState: 'MERGED', prUrl: inc.prUrl, status: inc.status, ignored: true };
+    if (prUrl && inc.prUrl && prUrl !== inc.prUrl) throw new ConflictException('a different prUrl is already recorded');
 
-    let out = await this.repo.setPrState(id, prState, prUrl ?? inc.prUrl ?? null);
+    if (isVerdict(state)) {
+      // REVIEW_REJECTED → the owner decides; CAUSE_UNPROVEN → the loop re-diagnoses (diagnosis_status reset).
+      const data =
+        state === 'REVIEW_REJECTED'
+          ? { status: 'OWNER_ACTION' as const, ownerNote: reason }
+          : { status: 'DIAGNOSING' as const, diagnosisStatus: null, ownerNote: reason };
+      if ((await this.updateIfCodeFix(id, data)) === 0) throw new ConflictException('incident is no longer CODE_FIX');
+      return { id, prState: state, prUrl: inc.prUrl, status: data.status };
+    }
+
+    const url = prUrl ?? inc.prUrl ?? null;
+    const out = await this.repo.setPrState(id, state, url);
     // CLOSED unmerged → the owner rejected the fix. MERGED → stays CODE_FIX; the loop resolves it after green probes.
-    if (prState === 'CLOSED') out = await this.repo.updateIncident(id, { status: 'OWNER_REJECTED', closedAt: this.now() });
-    return { id, prState, prUrl: out.prUrl ?? prUrl ?? inc.prUrl ?? null, status: out.status };
+    if (state === 'CLOSED') {
+      const n = await this.updateIfCodeFix(id, { status: 'OWNER_REJECTED', closedAt: this.now() });
+      return { id, prState: state, prUrl: url, status: n > 0 ? 'OWNER_REJECTED' : out.status };
+    }
+    return { id, prState: state, prUrl: url, status: out.status };
+  }
+
+  /**
+   * Conditional status move: applies only while the incident is still CODE_FIX, so a pass that resolved it in
+   * between is never overwritten. Returns rows changed. (Untyped delegate, like OpsRepository: the client may predate
+   * the ops models.)
+   */
+  private async updateIfCodeFix(id: string, data: Record<string, unknown>): Promise<number> {
+    const r = await (this.prisma as unknown as { opsIncident: any }).opsIncident.updateMany({ where: { id, status: 'CODE_FIX' }, data });
+    return Number(r?.count ?? 0);
   }
 
   private get fixTickets(): {
@@ -160,12 +303,13 @@ export class CodeFixQueueController {
     return sortQueue(rows.filter((r) => r.status === 'OPEN')).filter((r) => (seen.has(r.key) ? false : (seen.add(r.key), true)));
   }
 
-  private async ticketPr(key: string): Promise<{ prState?: PrState; prUrl?: string }> {
+  private async ticketPr(key: string): Promise<TicketPr> {
     const a = await this.repo.lastAction(ticketPrRepairId(key));
     const d = (a?.detail ?? {}) as { prState?: unknown; prUrl?: unknown };
     return {
-      ...(PR_STATES.includes(d.prState as PrState) ? { prState: d.prState as PrState } : {}),
+      ...(REPORTED_STATES.includes(d.prState as ReportedState) ? { prState: d.prState as ReportedState } : {}),
       ...(typeof d.prUrl === 'string' && d.prUrl ? { prUrl: d.prUrl } : {}),
+      ...(a?.at ? { at: a.at } : {}),
     };
   }
 
@@ -176,15 +320,15 @@ export class CodeFixQueueController {
       id: i.id,
       contractId: i.contractId,
       severity: i.severity,
-      purpose: c?.purpose ?? '',
-      files: uniq([...(i.codeFix?.files ?? []), ...(d?.codeFix?.files ?? []), ...(c?.files ?? [])]),
-      numbers: i.numbers ?? {},
+      purpose: redactForWorker(c?.purpose ?? ''),
+      files: uniq([...(i.codeFix?.files ?? []), ...(d?.codeFix?.files ?? []), ...(c?.files ?? [])]).map((f) => redactForWorker(f, LINE_MAX)),
+      numbers: redactNumbers(i.numbers),
       diagnosis: d
         ? {
             cause: redactForWorker(d.cause),
             confidence: d.confidence,
             action: d.action,
-            ...(d.codeFix ? { codeFix: { summary: redactForWorker(d.codeFix.summary), files: strings(d.codeFix.files) } } : {}),
+            ...(d.codeFix ? { codeFix: { summary: redactForWorker(d.codeFix.summary), files: strings(d.codeFix.files).map((f) => redactForWorker(f, LINE_MAX)) } } : {}),
             ...(d.reason ? { reason: redactForWorker(d.reason) } : {}),
           }
         : null,
@@ -195,7 +339,7 @@ export class CodeFixQueueController {
     };
   }
 
-  private async ticketItem(t: FixTicketRecord): Promise<CodeFixQueueItem> {
+  private ticketItem(t: FixTicketRecord, pr: TicketPr): CodeFixQueueItem {
     const ev = (t.evidence && typeof t.evidence === 'object' ? t.evidence : {}) as Record<string, unknown>;
     const evidence = [
       ...(typeof ev.cause === 'string' && ev.cause ? [`why: ${ev.cause}`] : []),
@@ -208,24 +352,25 @@ export class CodeFixQueueController {
       id: `${TICKET_ITEM_PREFIX}${t.key}`,
       contractId: 'self-review.fix-ticket',
       severity: TICKET_SEVERITY,
-      purpose: t.title,
-      files: uniq(t.files ?? []),
-      numbers: {
+      purpose: redactForWorker(t.title),
+      files: uniq(t.files ?? []).map((f) => redactForWorker(f, LINE_MAX)),
+      numbers: redactNumbers({
         occurrences: t.occurrences,
         costRupees: t.costRupees,
         firstSeen: new Date(t.firstSeen).toISOString(),
         lastSeen: new Date(t.lastSeen).toISOString(),
-      },
+      }),
       diagnosis: {
         cause: redactForWorker(typeof ev.cause === 'string' ? ev.cause : t.title),
-        ticketCause: t.cause,
+        ticketCause: redactForWorker(t.cause),
         proposedChange: redactForWorker(t.proposedChange),
         testDescription: redactForWorker(t.testDescription),
       },
       evidence,
       logLines: [],
       ticketKey: t.key,
-      ...(await this.ticketPr(t.key)),
+      ...(pr.prUrl ? { prUrl: pr.prUrl } : {}),
+      ...(pr.prState && !isVerdict(pr.prState) ? { prState: pr.prState } : {}),
     };
   }
 }

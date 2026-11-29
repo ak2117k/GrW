@@ -6,7 +6,7 @@ const TOKEN = 'gh-worker-token-abc';
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 
 function ctx(authorization?: unknown): ExecutionContext {
-  const req = { headers: authorization === undefined ? {} : { authorization } };
+  const req = { method: 'GET', originalUrl: '/api/ops-manager/code-fix-queue', headers: authorization === undefined ? {} : { authorization } };
   return { switchToHttp: () => ({ getRequest: () => req }) } as unknown as ExecutionContext;
 }
 
@@ -20,6 +20,17 @@ describe('OpsFixTokenGuard', () => {
   it('env unset → 404 (feature dark), even with a bearer', () => {
     delete process.env[OPS_FIX_TOKEN_ENV];
     expect(() => new OpsFixTokenGuard().canActivate(ctx(`Bearer ${TOKEN}`))).toThrow(NotFoundException);
+  });
+
+  it('the dark 404 body matches Nest default route-miss shape', () => {
+    delete process.env[OPS_FIX_TOKEN_ENV];
+    let res: unknown;
+    try {
+      new OpsFixTokenGuard().canActivate(ctx(`Bearer ${TOKEN}`));
+    } catch (e) {
+      res = (e as NotFoundException).getResponse();
+    }
+    expect(res).toEqual({ message: 'Cannot GET /api/ops-manager/code-fix-queue', error: 'Not Found', statusCode: 404 });
   });
 
   it('env malformed (not 64 hex) → 404', () => {

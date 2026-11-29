@@ -1,16 +1,21 @@
 import 'reflect-metadata';
-import { NotFoundException, ValidationPipe } from '@nestjs/common';
+import { BadRequestException, ConflictException, NotFoundException, ValidationPipe } from '@nestjs/common';
 import { GUARDS_METADATA } from '@nestjs/common/constants';
+import { DECORATORS } from '@nestjs/swagger/dist/constants';
 import { IS_PUBLIC_KEY } from '../../../common/decorators';
+import { SessionClock } from '../../market-hub/session-clock';
 import type { HealthContract, OpsIncident } from '../domain/ops.types';
 import { OpsFixTokenGuard } from '../guards/ops-fix-token.guard';
-import { CodeFixQueueController, CodeFixStatusDto, mergeWindowOpenAt, redactForWorker, ticketPrRepairId } from './code-fix-queue.controller';
+import { CodeFixQueueController, CodeFixStatusDto, mergeWindowOpenAt, prUrlPattern, redactForWorker, ticketPrRepairId } from './code-fix-queue.controller';
 
-jest.mock('../contracts/window', () => ({ windowOpen: jest.fn() }), { virtual: true });
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const { windowOpen } = require('../contracts/window') as { windowOpen: jest.Mock };
-
+// 2026-11-30 01:30 IST, Monday (a trading day; inside 00:15–08:30, no venue open).
 const NOW = new Date('2026-11-29T20:00:00Z');
+const PR1 = 'https://github.com/ak2117k/GrW/pull/1';
+const PR2 = 'https://github.com/ak2117k/GrW/pull/2';
+/** UTC instant of an IST wall time. */
+const ist = (ymd: string, hhmm: string) => new Date(Date.parse(`${ymd}T${hhmm}:00.000Z`) - 5.5 * 3_600_000);
+/** A clock with one NSE/BSE-only holiday (MCX runs its evening session that day). */
+const CLOCK = new SessionClock({ holidays: { 2026: [{ date: '2026-12-01', name: 'test NSE holiday', exchanges: ['NSE', 'BSE', 'NFO'] }] } });
 
 function incident(over: Partial<OpsIncident> = {}): OpsIncident {
   return {
@@ -23,7 +28,7 @@ function incident(over: Partial<OpsIncident> = {}): OpsIncident {
     lastRedAt: new Date('2026-11-29T19:55:00Z'),
     lastPagedAt: null,
     greenStreak: 0,
-    numbers: { staleMin: 12 },
+    numbers: { staleMin: 12, lastErr: 'login failed for ops@example.com' },
     diagnosis: {
       cause: 'feed token dropped',
       confidence: 0.8,
@@ -44,7 +49,7 @@ const contract = {
   id: 'candles-1m-fresh',
   module: 'market-data',
   files: ['apps/api/src/modules/market-data/market-feed.service.ts'],
-  purpose: 'every pinned token has a 1m bar within 3 min in session',
+  purpose: 'every pinned token has a 1m bar within 3 min; owner 9876543210',
 } as unknown as HealthContract;
 
 function ticket(over: Record<string, unknown> = {}) {
@@ -66,7 +71,7 @@ function ticket(over: Record<string, unknown> = {}) {
   };
 }
 
-function build(opts: { queue?: OpsIncident[]; tickets?: any[]; lastAction?: (id: string) => any } = {}) {
+function build(opts: { queue?: OpsIncident[]; tickets?: any[]; lastAction?: (id: string) => any; updated?: number } = {}) {
   const repo = {
     codeFixQueue: jest.fn().mockResolvedValue(opts.queue ?? [incident()]),
     setPrState: jest.fn(async (id: string, state: string, url: string | null) => incident({ id, prState: state as any, prUrl: url })),
@@ -80,32 +85,51 @@ function build(opts: { queue?: OpsIncident[]; tickets?: any[]; lastAction?: (id:
       findMany: jest.fn(async (args: any) => tickets.filter((t) => !args?.where?.status || t.status === args.where.status)),
       findUnique: jest.fn(async (args: any) => tickets.find((t) => t.key === args.where.key) ?? null),
     },
+    opsIncident: { updateMany: jest.fn(async () => ({ count: opts.updated ?? 1 })) },
   };
   const ctl = new CodeFixQueueController(repo as any, prisma as any, [contract]);
   (ctl as any).now = () => NOW;
+  (ctl as any).clock = () => CLOCK;
   return { ctl, repo, prisma };
 }
 
-describe('CodeFixQueueController', () => {
-  beforeEach(() => windowOpen.mockReset().mockReturnValue(false));
+const pipe = new ValidationPipe({ transform: true, whitelist: true });
+const dto = (body: unknown) => pipe.transform(body, { type: 'body', metatype: CodeFixStatusDto }) as Promise<CodeFixStatusDto>;
 
-  it('is @Public (outside the owner JWT) and guarded only by OpsFixTokenGuard', () => {
+describe('CodeFixQueueController', () => {
+  const savedRepo = process.env.OPS_FIX_REPO;
+  afterEach(() => {
+    if (savedRepo === undefined) delete process.env.OPS_FIX_REPO;
+    else process.env.OPS_FIX_REPO = savedRepo;
+  });
+
+  it('is @Public (outside the owner JWT), guarded only by OpsFixTokenGuard, and hidden from Swagger', () => {
     expect(Reflect.getMetadata(IS_PUBLIC_KEY, CodeFixQueueController)).toBe(true);
     expect(Reflect.getMetadata(GUARDS_METADATA, CodeFixQueueController)).toEqual([OpsFixTokenGuard]);
+    expect(Reflect.getMetadata(DECORATORS.API_EXCLUDE_CONTROLLER, CodeFixQueueController)).toEqual([true]);
   });
 
   describe('GET queue', () => {
-    it('serves CODE_FIX incidents with contract purpose + files, redacted evidence, and OPEN tickets as ticket:<key>', async () => {
+    it('serves CODE_FIX incidents with contract purpose + files, redacted, and OPEN tickets as ticket:<key>', async () => {
       const { ctl } = build();
       const out = await ctl.queue();
       expect(out.items).toHaveLength(2);
       const [inc, tk] = out.items;
-      expect(inc).toMatchObject({ id: 'inc1', contractId: 'candles-1m-fresh', severity: 'DATA', purpose: contract.purpose, numbers: { staleMin: 12 } });
+      expect(inc).toMatchObject({ id: 'inc1', contractId: 'candles-1m-fresh', severity: 'DATA' });
       expect(inc.files).toEqual(['apps/api/src/modules/market-data/feed.ts', 'apps/api/src/modules/market-data/market-feed.service.ts']);
       expect(inc.evidence.join(' ')).not.toMatch(/abc\.def|s3cret/);
       expect(inc.evidence.join(' ')).toContain('Bearer <redacted>');
+      expect(inc.numbers.staleMin).toBe(12);
+      expect(String(inc.numbers.lastErr)).not.toContain('ops@example.com');
+      expect(inc.purpose).not.toContain('9876543210');
       expect(tk).toMatchObject({ id: 'ticket:code-bug:risk-manager', ticketKey: 'code-bug:risk-manager', purpose: 'Risk manager blocks valid exits', files: ['apps/api/src/modules/risk/risk.ts'] });
       expect(tk.numbers).toMatchObject({ occurrences: 2, costRupees: 1500 });
+    });
+
+    it('runs ticketCause and files through the redactor', async () => {
+      const { ctl } = build({ queue: [], tickets: [ticket({ cause: 'CODE_BUG clientcode=A12345', files: ['x/token=abc.ts'] })] });
+      const [tk] = (await ctl.queue()).items;
+      expect(JSON.stringify(tk)).not.toMatch(/A12345|token=abc/);
     });
 
     it('never includes RESOLVED / closed incidents even if the repository returned them', async () => {
@@ -113,105 +137,199 @@ describe('CodeFixQueueController', () => {
         queue: [incident({ id: 'r', status: 'RESOLVED', closedAt: NOW }), incident({ id: 'c', closedAt: NOW }), incident({ id: 'ok' })],
         tickets: [],
       });
-      const out = await ctl.queue();
-      expect(out.items.map((i) => i.id)).toEqual(['ok']);
+      expect((await ctl.queue()).items.map((i) => i.id)).toEqual(['ok']);
     });
 
     it('only OPEN tickets, deduped by key', async () => {
       const { ctl } = build({ queue: [], tickets: [ticket(), ticket({ id: 't2' }), ticket({ id: 't3', key: 'done', status: 'DONE' })] });
-      const out = await ctl.queue();
-      expect(out.items.map((i) => i.id)).toEqual(['ticket:code-bug:risk-manager']);
+      expect((await ctl.queue()).items.map((i) => i.id)).toEqual(['ticket:code-bug:risk-manager']);
     });
 
     it('a ticket carries the PR state the worker reported earlier', async () => {
       const { ctl } = build({
         queue: [],
-        lastAction: (id) => (id === ticketPrRepairId('code-bug:risk-manager') ? { detail: { prState: 'OPENED', prUrl: 'https://github.com/o/r/pull/7' } } : null),
+        lastAction: (id) => (id === ticketPrRepairId('code-bug:risk-manager') ? { at: NOW, detail: { prState: 'OPENED', prUrl: PR1 } } : null),
       });
-      const out = await ctl.queue();
-      expect(out.items[0]).toMatchObject({ prState: 'OPENED', prUrl: 'https://github.com/o/r/pull/7' });
+      expect((await ctl.queue()).items[0]).toMatchObject({ prState: 'OPENED', prUrl: PR1 });
     });
 
-    it('mergeWindowOpen comes from the window helper', async () => {
-      windowOpen.mockImplementation((w: string) => w === 'nightly' || w === 'trading-day');
+    it('a ticket with a review verdict leaves the queue until self-review sees it again', async () => {
+      const verdict = { at: new Date('2026-11-28T12:00:00Z'), detail: { prState: 'REVIEW_REJECTED', reason: 'hides symptom' } };
+      const stale = build({ queue: [], lastAction: () => verdict });
+      expect((await stale.ctl.queue()).items).toEqual([]);
+      const fresh = build({ queue: [], tickets: [ticket({ lastSeen: new Date('2026-11-29T00:00:00Z') })], lastAction: () => verdict });
+      expect((await fresh.ctl.queue()).items.map((i) => i.id)).toEqual(['ticket:code-bug:risk-manager']);
+    });
+
+    it('mergeWindowOpen comes from the merge-window rule', async () => {
       expect((await build().ctl.queue()).mergeWindowOpen).toBe(true);
-      windowOpen.mockImplementation((w: string) => w === 'trading-day'); // trading day, outside 00:00–08:30 IST
-      expect((await build().ctl.queue()).mergeWindowOpen).toBe(false);
+    });
+  });
+
+  describe('mergeWindowOpenAt', () => {
+    it('NSE holiday with the MCX evening session at 18:00 → false', () => {
+      expect(mergeWindowOpenAt(ist('2026-12-01', '18:00'), CLOCK)).toBe(false);
+    });
+    it('Sunday 14:00 → true', () => {
+      expect(mergeWindowOpenAt(ist('2026-11-29', '14:00'), CLOCK)).toBe(true);
+    });
+    it('Mon 00:10 → false (window starts 00:15)', () => {
+      expect(mergeWindowOpenAt(ist('2026-11-30', '00:10'), CLOCK)).toBe(false);
+    });
+    it('Mon 02:00 → true', () => {
+      expect(mergeWindowOpenAt(ist('2026-11-30', '02:00'), CLOCK)).toBe(true);
+    });
+    it('trading day 10:00 → false; 08:30 → false', () => {
+      expect(mergeWindowOpenAt(ist('2026-11-30', '10:00'), CLOCK)).toBe(false);
+      expect(mergeWindowOpenAt(ist('2026-11-30', '08:30'), CLOCK)).toBe(false);
     });
   });
 
   describe('POST status', () => {
-    const pipe = new ValidationPipe({ transform: true, whitelist: true });
-    const dto = (body: unknown) => pipe.transform(body, { type: 'body', metatype: CodeFixStatusDto }) as Promise<CodeFixStatusDto>;
-
     it('an unknown field is ignored: only prState and prUrl are set', async () => {
       const { ctl, repo } = build();
-      const body = await dto({ prState: 'OPENED', prUrl: 'https://github.com/o/r/pull/1', status: 'RESOLVED', severity: 'HYGIENE' });
+      const body = await dto({ prState: 'OPENED', prUrl: PR1, status: 'RESOLVED', severity: 'HYGIENE' });
       expect(body).not.toHaveProperty('status');
       await ctl.status('inc1', body);
-      expect(repo.setPrState).toHaveBeenCalledWith('inc1', 'OPENED', 'https://github.com/o/r/pull/1');
+      expect(repo.setPrState).toHaveBeenCalledWith('inc1', 'OPENED', PR1);
       expect(repo.updateIncident).not.toHaveBeenCalled();
     });
 
     it('rejects a prState outside the list', async () => {
-      await expect(dto({ prState: 'RESOLVED', prUrl: 'https://github.com/o/r/pull/1' })).rejects.toBeDefined();
+      await expect(dto({ prState: 'RESOLVED', prUrl: PR1 })).rejects.toBeDefined();
     });
 
-    it('CLOSED unmerged → incident OWNER_REJECTED and closed', async () => {
+    it('prUrl must be a PR of OPS_FIX_REPO (default ak2117k/GrW)', async () => {
       const { ctl, repo } = build();
-      await ctl.status('inc1', await dto({ prState: 'CLOSED', prUrl: 'https://github.com/o/r/pull/1' }));
-      expect(repo.setPrState).toHaveBeenCalledWith('inc1', 'CLOSED', 'https://github.com/o/r/pull/1');
-      expect(repo.updateIncident).toHaveBeenCalledWith('inc1', { status: 'OWNER_REJECTED', closedAt: NOW });
+      for (const bad of ['https://github.com/evil/GrW/pull/1', 'https://github.com/ak2117k/GrW/pull/1x', 'https://example.com/ak2117k/GrW/pull/1', 'http://github.com/ak2117k/GrW/pull/1']) {
+        await expect(ctl.status('inc1', await dto({ prState: 'OPENED', prUrl: bad }))).rejects.toBeInstanceOf(BadRequestException);
+      }
+      expect(repo.setPrState).not.toHaveBeenCalled();
+      process.env.OPS_FIX_REPO = 'other/Repo';
+      expect(prUrlPattern().test('https://github.com/other/Repo/pull/3')).toBe(true);
+      expect(prUrlPattern().test(PR1)).toBe(false);
     });
 
-    it('CLOSED after MERGED does not regress the PR state nor reject the incident', async () => {
-      const { ctl, repo } = build({ queue: [incident({ prState: 'MERGED', prUrl: 'https://github.com/o/r/pull/1' })] });
-      await ctl.status('inc1', await dto({ prState: 'CLOSED', prUrl: 'https://github.com/o/r/pull/1' }));
+    it('once a prUrl is stored, a different prUrl → 409', async () => {
+      const { ctl, repo } = build({ queue: [incident({ prState: 'OPENED', prUrl: PR1 })] });
+      await expect(ctl.status('inc1', await dto({ prState: 'APPROVED', prUrl: PR2 }))).rejects.toBeInstanceOf(ConflictException);
       expect(repo.setPrState).not.toHaveBeenCalled();
+      await ctl.status('inc1', await dto({ prState: 'APPROVED', prUrl: PR1 }));
+      expect(repo.setPrState).toHaveBeenCalledWith('inc1', 'APPROVED', PR1);
+    });
+
+    it('CLOSED unmerged → OWNER_REJECTED by a conditional update (only while still CODE_FIX)', async () => {
+      const { ctl, repo, prisma } = build();
+      await ctl.status('inc1', await dto({ prState: 'CLOSED', prUrl: PR1 }));
+      expect(repo.setPrState).toHaveBeenCalledWith('inc1', 'CLOSED', PR1);
+      expect(prisma.opsIncident.updateMany).toHaveBeenCalledWith({ where: { id: 'inc1', status: 'CODE_FIX' }, data: { status: 'OWNER_REJECTED', closedAt: NOW } });
       expect(repo.updateIncident).not.toHaveBeenCalled();
+    });
+
+    it('once MERGED, every further state change is ignored', async () => {
+      for (const s of ['CLOSED', 'OPENED', 'DRAFT', 'REVIEW_REJECTED', 'CAUSE_UNPROVEN']) {
+        const { ctl, repo, prisma } = build({ queue: [incident({ prState: 'MERGED', prUrl: PR1 })] });
+        const out = await ctl.status('inc1', await dto({ prState: s, prUrl: PR1, reason: 'x' }));
+        expect(out.prState).toBe('MERGED');
+        expect(repo.setPrState).not.toHaveBeenCalled();
+        expect(prisma.opsIncident.updateMany).not.toHaveBeenCalled();
+      }
+      const t = build({ lastAction: () => ({ at: NOW, detail: { prState: 'MERGED', prUrl: PR1 } }) });
+      await t.ctl.status('ticket:code-bug:risk-manager', await dto({ prState: 'CLOSED', prUrl: PR1 }));
+      expect(t.repo.recordAction).not.toHaveBeenCalled();
     });
 
     it('MERGED sets the PR state only; the loop resolves the incident after green probes', async () => {
-      const { ctl, repo } = build();
-      await ctl.status('inc1', await dto({ prState: 'MERGED', prUrl: 'https://github.com/o/r/pull/1' }));
-      expect(repo.setPrState).toHaveBeenCalledWith('inc1', 'MERGED', 'https://github.com/o/r/pull/1');
-      expect(repo.updateIncident).not.toHaveBeenCalled();
+      const { ctl, repo, prisma } = build();
+      await ctl.status('inc1', await dto({ prState: 'MERGED', prUrl: PR1 }));
+      expect(repo.setPrState).toHaveBeenCalledWith('inc1', 'MERGED', PR1);
+      expect(prisma.opsIncident.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('REVIEW_REJECTED → OWNER_ACTION with owner_note = redacted reason (conditional on CODE_FIX)', async () => {
+      const { ctl, repo, prisma } = build();
+      await ctl.status('inc1', await dto({ prState: 'REVIEW_REJECTED', reason: 'widens the check; token=abc' }));
+      expect(repo.setPrState).not.toHaveBeenCalled();
+      const call = (prisma.opsIncident.updateMany.mock.calls[0] as any[])[0];
+      expect(call.where).toEqual({ id: 'inc1', status: 'CODE_FIX' });
+      expect(call.data.status).toBe('OWNER_ACTION');
+      expect(call.data.ownerNote).toContain('widens the check');
+      expect(call.data.ownerNote).not.toContain('abc');
+    });
+
+    it('CAUSE_UNPROVEN → back to DIAGNOSING with diagnosis_status reset, reason in owner_note', async () => {
+      const { ctl, prisma } = build();
+      await ctl.status('inc1', await dto({ prState: 'CAUSE_UNPROVEN', reason: 'logs do not show the reconnect' }));
+      expect(prisma.opsIncident.updateMany).toHaveBeenCalledWith({
+        where: { id: 'inc1', status: 'CODE_FIX' },
+        data: { status: 'DIAGNOSING', diagnosisStatus: null, ownerNote: 'logs do not show the reconnect' },
+      });
+    });
+
+    it('a verdict whose conditional update matched nothing (status moved on) → 409', async () => {
+      const { ctl } = build({ updated: 0 });
+      await expect(ctl.status('inc1', await dto({ prState: 'REVIEW_REJECTED', reason: 'x' }))).rejects.toBeInstanceOf(ConflictException);
+    });
+
+    it('reason is capped at 500 chars', async () => {
+      await expect(dto({ prState: 'REVIEW_REJECTED', reason: 'x'.repeat(501) })).rejects.toBeDefined();
     });
 
     it('an incident not in the CODE_FIX queue (terminal or unknown) → 404, never reopened', async () => {
-      const { ctl, repo } = build({ queue: [] });
-      await expect(ctl.status('inc1', await dto({ prState: 'OPENED', prUrl: 'https://github.com/o/r/pull/1' }))).rejects.toBeInstanceOf(NotFoundException);
+      const { ctl, repo, prisma } = build({ queue: [] });
+      await expect(ctl.status('inc1', await dto({ prState: 'OPENED', prUrl: PR1 }))).rejects.toBeInstanceOf(NotFoundException);
       expect(repo.setPrState).not.toHaveBeenCalled();
-      expect(repo.updateIncident).not.toHaveBeenCalled();
+      expect(prisma.opsIncident.updateMany).not.toHaveBeenCalled();
     });
 
     it('a ticket item records its PR state in ops_actions; fix_tickets is not written', async () => {
       const { ctl, repo, prisma } = build();
-      await ctl.status('ticket:code-bug:risk-manager', await dto({ prState: 'DRAFT', prUrl: 'https://github.com/o/r/pull/9' }));
+      await ctl.status('ticket:code-bug:risk-manager', await dto({ prState: 'DRAFT', prUrl: PR1 }));
       expect(repo.recordAction).toHaveBeenCalledWith({
         incidentId: null,
         repairId: ticketPrRepairId('code-bug:risk-manager'),
         at: NOW,
         outcome: 'DONE',
-        detail: { prState: 'DRAFT', prUrl: 'https://github.com/o/r/pull/9' },
+        detail: { prState: 'DRAFT', prUrl: PR1 },
       });
       expect((prisma.fixTicket as any).update).toBeUndefined();
     });
 
+    it('a ticket verdict is an ops_actions row with the redacted reason; a different prUrl → 409', async () => {
+      const { ctl, repo } = build({ lastAction: () => ({ at: NOW, detail: { prState: 'DRAFT', prUrl: PR1 } }) });
+      await ctl.status('ticket:code-bug:risk-manager', await dto({ prState: 'CAUSE_UNPROVEN', reason: 'mail a@b.co' }));
+      expect(repo.recordAction).toHaveBeenCalledWith(
+        expect.objectContaining({ detail: { prState: 'CAUSE_UNPROVEN', prUrl: PR1, reason: expect.not.stringContaining('a@b.co') } }),
+      );
+      await expect(ctl.status('ticket:code-bug:risk-manager', await dto({ prState: 'OPENED', prUrl: PR2 }))).rejects.toBeInstanceOf(ConflictException);
+    });
+
     it('an unknown or non-OPEN ticket → 404', async () => {
       const { ctl } = build({ tickets: [ticket({ status: 'DONE' })] });
-      await expect(ctl.status('ticket:code-bug:risk-manager', await dto({ prState: 'OPENED', prUrl: 'https://github.com/o/r/pull/1' }))).rejects.toBeInstanceOf(NotFoundException);
-      await expect(ctl.status('ticket:nope', await dto({ prState: 'OPENED', prUrl: 'https://github.com/o/r/pull/1' }))).rejects.toBeInstanceOf(NotFoundException);
+      await expect(ctl.status('ticket:code-bug:risk-manager', await dto({ prState: 'OPENED', prUrl: PR1 }))).rejects.toBeInstanceOf(NotFoundException);
+      await expect(ctl.status('ticket:nope', await dto({ prState: 'OPENED', prUrl: PR1 }))).rejects.toBeInstanceOf(NotFoundException);
     });
   });
 
-  it('helpers: merge window = nightly OR not a trading day; redactor masks token=/key=/Bearer/JWT', () => {
-    windowOpen.mockImplementation((w: string) => w === 'trading-day');
-    expect(mergeWindowOpenAt(NOW)).toBe(false);
-    windowOpen.mockReturnValue(false);
-    expect(mergeWindowOpenAt(NOW)).toBe(true);
-    const r = redactForWorker('a token=abc key=def Bearer xyz eyJhbGc.eyJzdWI.sig ok');
-    expect(r).not.toMatch(/abc|def|xyz|eyJhbGc/);
-    expect(r).toContain('ok');
+  describe('redactForWorker', () => {
+    it('masks token=/key=/Bearer/JWT', () => {
+      const r = redactForWorker('a token=abc key=def Bearer xyz eyJhbGc.eyJzdWI.sig ok');
+      expect(r).not.toMatch(/abc|def|xyz|eyJhbGc/);
+      expect(r).toContain('ok');
+    });
+    it('masks emails and 10+ digit numbers', () => {
+      const r = redactForWorker('mail ops.team+x@example.co.in phone +919876543210 or 9876543210; strike 24500 ok');
+      expect(r).not.toMatch(/example|9876543210/);
+      expect(r).toContain('24500');
+    });
+    it('masks broker client codes in key=value and JSON forms', () => {
+      const r = redactForWorker('clientcode=A123 client_code: B456 {"clientCode":"C789"} {\\"clientcode\\":\\"D012\\"}');
+      expect(r).not.toMatch(/A123|B456|C789|D012/);
+    });
+    it('masks Authorization: Basic … and full quoted values with spaces', () => {
+      const r = redactForWorker('Authorization: Basic dXNlcjpwYXNz password="my secret phrase" {"api_key": "k one two"} secret=\'a b c\' end');
+      expect(r).not.toMatch(/dXNlcjpwYXNz|my secret phrase|phrase|k one two|a b c/);
+      expect(r).toContain('end');
+    });
   });
 });

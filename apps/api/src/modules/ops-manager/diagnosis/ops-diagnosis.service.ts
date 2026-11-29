@@ -10,7 +10,7 @@ import { SentinelGatewayTransport } from '../../ai-gateway/sentinel/sentinel-gat
 import type { MessagesTransport, TransportMessage } from '../../ai-gateway/transport.types';
 import { istDayStart } from '../../signal-trader/domain/execution';
 import { judgeTransportFrom } from '../../trade-sentinel/services/llm-transport';
-import { OPS_CONTRACTS, OPS_DIAGNOSER, type HealthContract, type OpsDiagnoser, type OpsIncident, type RepairId } from '../domain/ops.types';
+import { AI_SKIP_ERROR_CLASSES, OPS_CONTRACTS, OPS_DIAGNOSER, type HealthContract, type OpsDiagnoser, type OpsIncident, type RepairId } from '../domain/ops.types';
 import {
   buildOpsDiagnosisUserMessage,
   type OpsDiagnosisPrior,
@@ -44,6 +44,9 @@ export const OPS_DIAGNOSE_DEFAULT_MODEL = 'claude-opus-5-5';
 const PRIOR_NOTE_MAX = 1000;
 
 const msg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+/** An error that means the call was refused before dispatch (AgentBusyError / AiQueueTimeout, by class name). */
+const isPreDispatchSkip = (e: unknown): boolean =>
+  !!e && typeof e === 'object' && [(e as Error).name, (e as object).constructor?.name].some((n) => !!n && AI_SKIP_ERROR_CLASSES.includes(n));
 const norm = (s: string): string => s.toLowerCase().replace(/[^a-z0-9]/g, '');
 
 /**
@@ -132,8 +135,10 @@ export class OpsDiagnosisService implements OpsDiagnoser {
       called = true;
       reply = await this.llm.messages.create(request);
     } catch (e) {
-      if (!called) this.release(reservation);
-      this.logger.warn(`[ops] diagnosis of ${incident.contractId}: ${called ? 'AI call failed' : 'not sent'} — ${msg(e)}`);
+      // Never sent, or refused before dispatch (agent busy / gateway queue wait): nothing was spent — give the slot back.
+      const skipped = called && isPreDispatchSkip(e);
+      if (!called || skipped) this.release(reservation);
+      this.logger.warn(`[ops] diagnosis of ${incident.contractId}: ${!called ? 'not sent' : skipped ? 'not dispatched (busy)' : 'AI call failed'} — ${msg(e)}`);
       return 'PENDING_AI';
     }
     // Only a reply that ENDED its turn is read (same rule as the self-review diagnosis): max_tokens, a refusal, a
@@ -163,7 +168,10 @@ export class OpsDiagnosisService implements OpsDiagnoser {
   /** ai_calls rows of `ops.diagnose` since IST midnight; 0 when unreadable (the in-process count still caps). */
   private async recordedToday(dayStart: Date): Promise<number> {
     try {
-      return await this.prisma.aiCall.count({ where: { job: OPS_DIAGNOSE_JOB, createdAt: { gte: dayStart } } });
+      // A by-design skip row (busy / queue wait: never dispatched) is not a spent call.
+      return await this.prisma.aiCall.count({
+        where: { job: OPS_DIAGNOSE_JOB, createdAt: { gte: dayStart }, OR: [{ errorClass: null }, { errorClass: { notIn: [...AI_SKIP_ERROR_CLASSES] } }] },
+      });
     } catch (e) {
       this.logger.warn(`[ops] ai_calls count unavailable, capping on the in-process count: ${msg(e)}`);
       return 0;

@@ -1,5 +1,7 @@
 import { RecentLogBuffer } from '../../../common/logging/recent-log-buffer';
-import type { HealthContract, OpsIncident } from '../domain/ops.types';
+import { AgentBusyError } from '../../ai-gateway/agents/agent-protocol';
+import { AiQueueTimeout } from '../../ai-gateway/scheduler/priority-scheduler';
+import { AI_SKIP_ERROR_CLASSES, type HealthContract, type OpsIncident } from '../domain/ops.types';
 import { OPS_DIAGNOSIS_DAILY_CAP, OPS_DIAGNOSE_JOB, OpsDiagnosisService } from './ops-diagnosis.service';
 import { OPS_DIAGNOSIS_SCHEMA } from './ops-diagnosis.schema';
 
@@ -260,6 +262,38 @@ describe('OpsDiagnosisService', () => {
     await expect(svc.diagnose(incident)).resolves.toBe('PENDING_AI');
     await expect(svc.diagnose(incident)).resolves.toMatchObject({ action: 'CODE_FIX' });
     expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  /** Takes `n` in-process slots for today (NOW's IST day), as earlier calls would have. */
+  const spend = (svc: OpsDiagnosisService, n: number) => {
+    for (let i = 0; i < n; i++) (svc as any).reserve(new Date('2026-11-29T18:30:00.000Z'), 0);
+  };
+
+  it('I3: a call that fails AgentBusyError / AiQueueTimeout before dispatch gives its reservation back', async () => {
+    for (const err of [new AgentBusyError(OPS_DIAGNOSE_JOB, 1000), new AiQueueTimeout('queue wait 30 s')]) {
+      const create = jest.fn().mockRejectedValueOnce(err).mockResolvedValue(reply(GOOD));
+      const { svc } = build({ create, aiCallsToday: new Error('ledger unreadable') });
+      spend(svc, OPS_DIAGNOSIS_DAILY_CAP - 1); // one slot left
+      await expect(svc.diagnose(incident)).resolves.toBe('PENDING_AI'); // busy: slot given back
+      await expect(svc.diagnose(incident)).resolves.toMatchObject({ action: 'CODE_FIX' });
+      expect(create).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it('I3: any other transport failure keeps the reservation (the call may have been spent)', async () => {
+    const create = jest.fn().mockRejectedValueOnce(new Error('socket hang up')).mockResolvedValue(reply(GOOD));
+    const { svc } = build({ create, aiCallsToday: new Error('ledger unreadable') });
+    spend(svc, OPS_DIAGNOSIS_DAILY_CAP - 1);
+    await expect(svc.diagnose(incident)).resolves.toBe('PENDING_AI');
+    await expect(svc.diagnose(incident)).resolves.toBe('PENDING_AI'); // cap spent
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it('I3: the ledger count leaves out by-design skip rows (a busy row is not a spent call)', async () => {
+    const { svc, prisma } = build();
+    await svc.diagnose(incident);
+    const where = prisma.aiCall.count.mock.calls[0][0].where;
+    expect(where.OR).toEqual([{ errorClass: null }, { errorClass: { notIn: [...AI_SKIP_ERROR_CLASSES] } }]);
   });
 
   it('model/effort come from OPS_DIAGNOSE_MODEL / OPS_DIAGNOSE_EFFORT, default claude-opus-5-5 / high', async () => {

@@ -427,6 +427,9 @@ export class CronRecorderService implements OnApplicationBootstrap, JobTriggers 
       await this.runs.recordCompleted(job.name, startedAt, finishedAt, outcome, error, scope.outputCount);
     } else {
       const id = await idP!;
+      // Same rule as the sampled path: the runner's row is the real one. Ours (RUNNING) is dropped, not closed —
+      // closing it would leave a second row for the same run.
+      if (late) return this.runs.discard(id);
       await this.runs.recordEnd(id, outcome, error, scope.outputCount);
     }
     void this.runs.maybePrune(new Date()).catch(() => undefined);

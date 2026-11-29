@@ -50,6 +50,16 @@ class NightlyJobs {
     });
   }
 
+  // Enters the runner only AFTER its first await: the recorder has already written its RUNNING row.
+  @Cron('0 50 2 * * *', { name: 'late-runner' })
+  async lateRunner(): Promise<void> {
+    calls.push('late');
+    await Promise.resolve();
+    await this.runner.run('late-runner', { ttlMs: 1000, onRedisError: 'run-anyway' }, async () => {
+      reportOutput(5);
+    });
+  }
+
   @Cron('0 0 4 * * *', { name: 'slow' })
   slow(): Promise<string> {
     calls.push('slow');
@@ -91,6 +101,10 @@ function makeRepo() {
       rows.push({ id: `row-${++seq}`, jobName, outcome, error: error === undefined ? null : error instanceof Error ? error.message : String(error), outputCount });
     }),
     recordSkipped: jest.fn(async () => undefined),
+    discard: jest.fn(async (id: string | null) => {
+      const i = rows.findIndex((r) => r.id === id && r.outcome === 'RUNNING');
+      if (i >= 0) rows.splice(i, 1);
+    }),
     maybePrune: jest.fn(async () => 0),
   };
   return repo;
@@ -206,6 +220,18 @@ describe('CronRecorderService', () => {
     expect(calls).toEqual(['runner', 'runner']);
     expect(repo.rows).toHaveLength(2);
     expect(repo.rows.every((r) => r.jobName === 'runner-backed' && r.outcome === 'SUCCESS' && r.outputCount === 3)).toBe(true);
+  });
+
+  it('M2: a non-sampled job that enters the runner late leaves only the runner row (its own RUNNING row is dropped), then is learned', async () => {
+    await fireCron('late-runner');
+    // row-1 = the recorder's own RUNNING row (written before the job's first await); row-2 = the runner's.
+    expect(repo.recordEnd.mock.calls.map(([id]) => id)).toEqual(['row-2']);
+    expect(repo.discard).toHaveBeenCalledWith('row-1');
+    expect(repo.rows).toEqual([expect.objectContaining({ jobName: 'late-runner', outcome: 'SUCCESS', outputCount: 5 })]);
+    await fireCron('late-runner');
+    expect(repo.recordStart).toHaveBeenCalledTimes(3); // ours + the runner's on tick 1; only the runner's on tick 2
+    expect(repo.rows).toHaveLength(2);
+    expect(repo.rows.every((r) => r.outcome === 'SUCCESS')).toBe(true);
   });
 
   it("run('nope') is UNKNOWN_JOB, and runs nothing", async () => {

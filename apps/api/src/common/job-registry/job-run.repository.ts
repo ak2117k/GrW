@@ -149,6 +149,20 @@ export class JobRunRepository {
     }
   }
 
+  /**
+   * Drops a still-RUNNING row this process opened that turned out to be a duplicate (the cron recorder's row for a
+   * job that entered JobRunnerService late, which wrote the real row). Only RUNNING rows; a null id is a no-op.
+   * Never throws.
+   */
+  async discard(id: string | null): Promise<void> {
+    if (!id) return;
+    try {
+      await this.prisma.jobRun.deleteMany({ where: { id, outcome: 'RUNNING' } });
+    } catch (err) {
+      this.logger.warn(`job_runs duplicate row ${id} not dropped: ${describe(err)}`);
+    }
+  }
+
   /** A run that deferred to another instance. Recorded, never silent. */
   async recordSkipped(jobName: string): Promise<void> {
     try {

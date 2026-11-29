@@ -31,6 +31,23 @@ function freezeClock(): void {
 }
 
 describe('JobRunRepository', () => {
+  describe('discard', () => {
+    it('deletes only that row, and only while it is still RUNNING', async () => {
+      const prisma = makePrisma();
+      await new JobRunRepository(prisma as never).discard('row-9');
+      expect(prisma.jobRun.deleteMany).toHaveBeenCalledWith({ where: { id: 'row-9', outcome: 'RUNNING' } });
+    });
+
+    it('is a no-op for a null id and never throws', async () => {
+      const prisma = makePrisma();
+      const repo = new JobRunRepository(prisma as never);
+      await repo.discard(null);
+      expect(prisma.jobRun.deleteMany).not.toHaveBeenCalled();
+      prisma.jobRun.deleteMany.mockRejectedValue(new Error('db down'));
+      await expect(repo.discard('row-9')).resolves.toBeUndefined();
+    });
+  });
+
   describe('recordStart', () => {
     freezeClock();
 

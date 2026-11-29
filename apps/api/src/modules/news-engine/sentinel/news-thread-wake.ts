@@ -26,7 +26,9 @@ import { NewsEngineRepository } from '../repositories/news-engine.repository';
  * `news-thread:<threadId>:<underlying>:<direction>`: one call per (thread, underlying, direction). It is emitted again
  * only when the probability moves ≥ {@link NEWS_THREAD_WAKE_REEMIT_DELTA} or the direction flips — never just because a
  * new revision was written — and at most once per thread per {@link NEWS_THREAD_WAKE_COOLDOWN_MS}.
- * State is memory only: after a restart each standing call is emitted once more.
+ * State is memory only. A restart wakes nothing: the first successful tick after boot seeds the state from the views
+ * standing then without emitting; afterwards only a revision made after boot, a new call or a real change emits.
+ * State of a thread not in the open list for 24 h is pruned.
  *
  * NEWS_ENGINE: off → nothing read or emitted; shadow → logs the wake it would make (no live effect: a sentinel wake can
  * lead to a real AI exit); on → emits.
@@ -37,7 +39,9 @@ export const NEWS_THREAD_WAKE_MIN_CORROBORATION = 2;
 export const NEWS_THREAD_WAKE_COOLDOWN_MS = 30 * 60_000;
 /** A standing call is emitted again only when its probability moved at least this much. */
 export const NEWS_THREAD_WAKE_REEMIT_DELTA = 0.05;
-export const NEWS_THREAD_WAKE_CRON = '50 */5 * * * *';
+/** State of a thread that has not been in the open list for this long is dropped. */
+export const NEWS_THREAD_WAKE_STATE_TTL_MS = 24 * 3_600_000;
+export const NEWS_THREAD_WAKE_CRON ='50 */5 * * * *';
 export const NEWS_THREAD_WAKE_JOB = 'news-engine-sentinel-wake';
 const DAY_MS = 24 * 3_600_000;
 const EPS = 1e-9;
@@ -146,10 +150,7 @@ export function wakeEvent(thread: NewsThreadRow, row: NewsThreadViewRow, m: Wake
   const v = m.view;
   const u = normaliseUnderlyingKey(v.underlying) ?? v.underlying.toUpperCase();
   const targets = [u];
-  for (const e of m.exposures) {
-    const own = (underlyingFromSymbol(e.symbol) ?? '').toUpperCase();
-    if (own && !targets.includes(own)) targets.push(own);
-  }
+  for (const e of m.exposures) if (e.underlying && !targets.includes(e.underlying)) targets.push(e.underlying);
   return {
     clusterId: wakeId(thread.id, u, v.direction),
     impactId: row.id,
@@ -189,8 +190,15 @@ export class NewsThreadWakeService {
   private readonly logger = new Logger(NewsThreadWakeService.name);
   /** Last emit per thread (the 30-minute cooldown). */
   private readonly lastWake = new Map<string, number>();
-  /** Last emitted call per (thread, underlying). */
-  private readonly lastCall = new Map<string, { direction: 'UP' | 'DOWN'; probability: number }>();
+  /**
+   * Last call per (thread, underlying, direction). `emitted:false` = seeded at boot from a view that was standing
+   * then (not emitted by this process).
+   */
+  private readonly lastCall = new Map<string, { probability: number; emitted: boolean }>();
+  /** When each thread was last in the open list (state of threads unseen for 24 h is pruned). */
+  private readonly threadSeen = new Map<string, number>();
+  /** The first successful tick's time; null until then (that tick seeds, never emits). */
+  private bootAt: number | null = null;
   private running = false;
   private warnedNoEmitter = false;
 
@@ -212,16 +220,27 @@ export class NewsThreadWakeService {
     }
   }
 
-  /** One pass over the open threads' latest views. Never throws. */
+  /**
+   * One pass over the open threads' latest views. Never throws. The first successful pass after boot only seeds the
+   * state from the views standing then (a restart wakes nothing); later passes emit for a new call, a revision made
+   * after boot, or a real change (Δp ≥ 0.05; a flip is a new direction key).
+   */
   async tick(now: Date): Promise<{ woke: number; observed: number }> {
     const res = { woke: 0, observed: 0 };
     if (this.mode === 'off') return res;
     try {
+      this.prune(now.getTime());
+      const seeding = this.bootAt === null;
       const exposures = await this.positions.openExposures();
-      if (exposures.length === 0) return res;
+      if (exposures.length === 0) {
+        if (seeding) this.bootAt = now.getTime();
+        return res;
+      }
       const states = new Map<string, NewsKindState>();
-      for (const thread of await this.repo.openThreads()) {
-        if (now.getTime() - (this.lastWake.get(thread.id) ?? -Infinity) < NEWS_THREAD_WAKE_COOLDOWN_MS) continue;
+      const threads = await this.repo.openThreads();
+      for (const thread of threads) this.threadSeen.set(thread.id, now.getTime());
+      for (const thread of threads) {
+        if (!seeding && now.getTime() - (this.lastWake.get(thread.id) ?? -Infinity) < NEWS_THREAD_WAKE_COOLDOWN_MS) continue;
         const row = await this.repo.latestView(thread.id);
         if (!row || row.views.length === 0) continue;
         let state = states.get(thread.kind);
@@ -229,12 +248,17 @@ export class NewsThreadWakeService {
           state = (await this.repo.kindStatus(thread.kind)).state;
           states.set(thread.kind, state);
         }
-        const fresh = wakeMatches(row, state, exposures, now).filter((m) => this.changed(thread.id, m.view));
+        const matches = wakeMatches(row, state, exposures, now);
+        if (seeding) {
+          for (const m of matches) this.lastCall.set(this.legKey(thread.id, m.view), { probability: Number(m.view.probability), emitted: false });
+          continue;
+        }
+        const fresh = matches.filter((m) => this.changed(thread.id, m.view, row.madeAt));
         if (fresh.length === 0) continue;
         this.lastWake.set(thread.id, now.getTime());
         for (const m of fresh) {
           const evt = wakeEvent(thread, row, m, now);
-          this.lastCall.set(this.legKey(thread.id, m.view), { direction: m.view.direction, probability: Number(m.view.probability) });
+          this.lastCall.set(this.legKey(thread.id, m.view), { probability: Number(m.view.probability), emitted: true });
           if (this.mode !== 'on') {
             this.logger.log(`[news-thread-wake] shadow: would wake the sentinel for ${evt.targets.join('/')} — ${evt.oneLine}`);
             res.observed++;
@@ -249,20 +273,40 @@ export class NewsThreadWakeService {
           res.woke++;
         }
       }
+      if (seeding) {
+        this.bootAt = now.getTime();
+        this.logger.log(`[news-thread-wake] seeded ${this.lastCall.size} standing call(s) at boot; none emitted`);
+      }
     } catch (err) {
       this.logger.warn(`[news-thread-wake] tick failed: ${err instanceof Error ? err.message : String(err)}`);
     }
     return res;
   }
 
+  /** (thread, underlying, direction) — the same key as the event id. */
   private legKey(threadId: string, v: ThreadView): string {
-    return `${threadId}:${normaliseUnderlyingKey(v.underlying) ?? v.underlying.toUpperCase()}`;
+    return `${threadId}:${normaliseUnderlyingKey(v.underlying) ?? v.underlying.toUpperCase()}:${v.direction}`;
   }
 
-  /** New call, a direction flip, or the probability moved ≥ the re-emit delta since the last emit. */
-  private changed(threadId: string, v: ThreadView): boolean {
+  /**
+   * No entry for this (thread, underlying, direction) → new call (a flip lands here). A seeded entry → only a
+   * revision made after boot or Δp ≥ the re-emit delta. An emitted entry → only Δp ≥ the re-emit delta.
+   */
+  private changed(threadId: string, v: ThreadView, madeAt: Date): boolean {
     const prev = this.lastCall.get(this.legKey(threadId, v));
-    if (!prev || prev.direction !== v.direction) return true;
-    return Math.abs(Number(v.probability) - prev.probability) >= NEWS_THREAD_WAKE_REEMIT_DELTA - EPS;
+    if (!prev) return true;
+    const moved = Math.abs(Number(v.probability) - prev.probability) >= NEWS_THREAD_WAKE_REEMIT_DELTA - EPS;
+    if (prev.emitted) return moved;
+    return moved || new Date(madeAt).getTime() > (this.bootAt ?? Infinity);
+  }
+
+  /** Drop all state of threads not in the open list for {@link NEWS_THREAD_WAKE_STATE_TTL_MS}. */
+  private prune(now: number): void {
+    for (const [id, at] of [...this.threadSeen]) {
+      if (now - at < NEWS_THREAD_WAKE_STATE_TTL_MS) continue;
+      this.threadSeen.delete(id);
+      this.lastWake.delete(id);
+      for (const k of [...this.lastCall.keys()]) if (k.startsWith(`${id}:`)) this.lastCall.delete(k);
+    }
   }
 }

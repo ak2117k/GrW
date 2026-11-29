@@ -16,6 +16,28 @@ describe('reseed-levels', () => {
     expect(underlyingsOf({ missing: "x'; drop" })).toEqual([]);
   });
 
+  it('M1: targets `missing` first; `underlyings` (the whole packet) only when `missing` is absent or empty', () => {
+    expect(underlyingsOf({ underlyings: 'NIFTY,BANKNIFTY,GOLD', missing: 'GOLD' })).toEqual(['GOLD']);
+    expect(underlyingsOf({ underlyings: 'NIFTY,GOLD', missing: null })).toEqual(['NIFTY', 'GOLD']);
+    expect(underlyingsOf({ underlyings: 'NIFTY,GOLD', missing: '  ' })).toEqual(['NIFTY', 'GOLD']);
+    expect(underlyingsOf({ underlyings: 'NIFTY,GOLD' })).toEqual(['NIFTY', 'GOLD']);
+    expect(underlyingsOf({ underlying: 'SENSEX', underlyings: 'NIFTY', missing: 'GOLD' })).toEqual(['SENSEX', 'GOLD']);
+  });
+
+  it('M1: a level-book incident reseeds only the missing underlying; once its day limit is spent, no healthy packet name is reseeded', async () => {
+    const lv = levels();
+    const repo = { actionsToday: jest.fn(async () => 0), lastAction: jest.fn(async () => null) };
+    const r = buildRepairs({ repo, levels: lv }).find((x) => x.id === 'reseed-levels')!;
+    const numbers = { underlyings: 'NIFTY,BANKNIFTY,GOLD', missing: 'GOLD', missingCount: 1 };
+    await r.run(ctx(numbers));
+    expect(lv.reseed).toHaveBeenCalledWith('GOLD', RESEED_HISTORY_BUDGET);
+    lv.reseed.mockClear();
+    repo.actionsToday.mockImplementation(async (k: string) => (k === 'reseed-levels:GOLD' ? 3 : 0));
+    const out = await r.run(ctx(numbers));
+    expect(lv.reseed).not.toHaveBeenCalled();
+    expect(out.outcome).toBe('SKIPPED');
+  });
+
   it('reseeds one underlying per run within the history budget, keyed reseed-levels:<U>, in session too', async () => {
     const lv = levels();
     const repo = { actionsToday: jest.fn(async () => 0), lastAction: jest.fn(async () => null) };

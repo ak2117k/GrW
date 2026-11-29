@@ -10,11 +10,14 @@ export interface LevelReseeder {
 }
 
 /**
- * The underlyings a red contract names: `numbers.underlying`, else the comma lists `numbers.missing` /
- * `numbers.underlyings`. Upper-cased, de-duplicated, symbol characters only.
+ * The underlyings a red contract names: `numbers.underlying`, then the comma list `numbers.missing` (the ones with no
+ * book). `numbers.underlyings` (every packet name, healthy ones included) is used only when `missing` is absent or
+ * empty — otherwise a spent missing name would hand the reseed to a healthy one. Upper-cased, de-duplicated, symbol
+ * characters only.
  */
 export function underlyingsOf(numbers: ProbeResult['numbers']): string[] {
-  const raw = [numbers.underlying, numbers.missing, numbers.underlyings].filter((v): v is string => typeof v === 'string' && v.trim() !== '');
+  const has = (v: unknown): v is string => typeof v === 'string' && v.trim() !== '';
+  const raw = [numbers.underlying, has(numbers.missing) ? numbers.missing : numbers.underlyings].filter(has);
   const out: string[] = [];
   for (const v of raw) {
     for (const s of v.split(',')) {

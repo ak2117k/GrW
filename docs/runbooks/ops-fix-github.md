@@ -67,11 +67,11 @@ GitHub → repo → Settings → Secrets and variables → Actions.
 | `OPS_FIX_MODEL` | `claude-opus-5-5` | Vertex model id for the fixer and the reviewer |
 
 Every action is pinned to a commit SHA: claude-code-action `4411a9e9…` (v1 = v1.0.290), checkout v4.2.2,
-setup-node v4.4.0, cache v4.2.3, upload-artifact v4.6.2, download-artifact v4.3.0, google auth v2.1.10, and
+setup-node v4.4.0, upload-artifact v4.6.2, download-artifact v4.3.0, google auth v2.1.10, and
 harden-runner v2.12.0. Update a pin only in a PR you review.
 
 **Egress firewall.** Every job runs `step-security/harden-runner` with `egress-policy: block`. A job reaches only
-GitHub, the artifact/cache stores, and whatever else it needs:
+GitHub, the artifact store, and whatever else it needs:
 - npm and Prisma, for jobs that install;
 - the Vertex and Google token endpoints, plus the Claude Code installer hosts, for the Claude jobs;
 - the queue host, for jobs that call the app;
@@ -88,7 +88,7 @@ reviewed PR. Never switch the policy to `audit`.
 | "Ops fix needs your choice (draft PR...)" | Two rounds did not settle the review, or no apps/api spec could prove it. The draft PR lays out both options. Pick one, or close it | `DRAFT` + PR link |
 | "Ops fix: no PR opened": REVIEW_REJECTED | The fix hid the symptom, made a forbidden change, or touched a forbidden path. Needs your action | `REVIEW_REJECTED` + reason |
 | "Ops fix: no PR opened": CAUSE_UNPROVEN | The evidence did not prove the cause, or no change was made. Goes back to diagnosis | `CAUSE_UNPROVEN` + reason |
-| "Ops fix worker failed" | A worker fault, or reporting to the app failed. The item is parked for 7 days | nothing (parked) |
+| "Ops fix worker failed" | A worker fault, or reporting to the app failed. An `ops-fix-fault` artifact makes later runs skip the item (same diagnosis) for 7 days | nothing |
 | "Ops fix merged" | Merged in the closed window and the image build started. The VPS deploys it | `MERGED` |
 
 A PR that touches trading/exit/order/risk code is labelled `trading-code`. That covers the module paths
@@ -113,9 +113,15 @@ segment containing `risk`. Such a PR may never change a number, limit, size, thr
    It re-checks the window once more before it starts the API image build, and the merge to main is the deploy.
 5. To refuse a PR, close it. The app marks the incident `OWNER_REJECTED`.
 
-**The merge-time spec run is the only test gate before the deploy.** The repo has no PR CI. That run covers only
-the specs next to the files the PR touches. A PR with no runnable apps/api spec is never auto-merged; if you
-tested it yourself, merge it by hand.
+**Your approval is the only hard gate.** PROOF, and the merge-time spec run, are *quality* gates, not security
+gates. The tests the fix brings run inside the job that measures them, so a hostile test could fake its own
+result. Read the diff before you approve.
+
+**The merge-time spec run is the only test gate before the deploy.** The repo has no PR CI, and that run covers
+only the apps/api specs next to the files the PR touches. A PR that touches `apps/web` (or anything else outside
+apps/api) is tested only through whichever apps/api specs it also touches. It still auto-merges once you approve
+it, as long as one runnable apps/api spec exists and passes; nothing tests the web part. A PR with no runnable
+apps/api spec is never auto-merged; if you tested it yourself, merge it by hand.
 
 If a PR gets the `ops-fix-blocked` label, read the comment on it, fix or close the PR, and remove the label so the
 merge workflow tries again. The label goes on for:
@@ -135,21 +141,51 @@ merge workflow tries again. The label goes on for:
   - set `OPS_FIX_CLOUDFLARE_MAIN_ONLY` to anything but `true`.
 - **Stop the app serving the queue:** remove `OPS_FIX_TOKEN_SHA256` from `api.env` and recreate the API. Both
   routes then answer 404.
-- **Retry a parked item now:** Actions → Caches → delete the `ops-fix-skips-*` entries.
+- **Retry a skipped item now:** worker faults are kept as `ops-fix-fault` artifacts (7-day retention). Delete
+  them under the failed run's Artifacts. Items the review answered (REVIEW_REJECTED / CAUSE_UNPROVEN) are skipped
+  by their app state. They come back when the app re-diagnoses them or clears that state.
+
+## 6a. Recommended (owner action, not relied on): a ruleset on `main`
+
+The workflows do not depend on this, but it adds a second wall. GitHub → Settings → Rules → Rulesets → New
+branch ruleset → target `main`:
+- **Restrict updates / pushes:** add a bypass for your own account (you and your sessions push `main` directly)
+  and none for `github-actions[bot]`. GitHub rulesets cannot tell one workflow's GITHUB_TOKEN from another's, so
+  this blocks every Actions push to main.
+- Then the merge workflow's `gh pr merge` needs a bypass of its own. Either add "GitHub Actions" as a bypass actor
+  only for pull-request merges (the "Pull request" bypass mode), or accept that ops-fix PRs are merged by hand.
+- Do not turn on "require approvals" for the owner's own direct pushes; it would block your normal deploys.
+
+If this cannot be expressed in your plan's ruleset options, skip it. The rails in section 7 still hold.
 
 ## 7. Safety rails the workflows enforce
 
 - Claude runs only in jobs with `contents: read`. Checkout never saves credentials. Claude is denied reads of
   `gha-creds-*` and the runner's temp directory.
-- Every job runs the ops-fix scripts from a copy taken from the pristine base commit (`main` for merges), made
-  before any patch is applied. A fix cannot change the rules that judge it.
-- The patch is built from an explicit list of changed files. A fix is rejected whatever the review says if it
-  touches any of these paths:
+- In every step that runs an ops-fix script, the script is first written fresh from the pinned base commit with
+  `git show <base>:scripts/ops-fix/<file>` (`main` for merges). Artifacts are only data (JSON, patch, text) and
+  are downloaded before that. A fix cannot change the rules that judge it.
+- No job uses `actions/cache`, so no cache can be poisoned. Worker-fault records are small JSON artifacts. The
+  next run reads each one with `unzip -p` and `JSON.parse`, and never extracts it to disk.
+- Every git command in the workflows runs hardened, both after Claude or PR code has run and everywhere else:
+  - no hooks and no fsmonitor;
+  - no pager and no external diff;
+  - no global or system git config, and no replace refs.
+- The reviewer may write only `./OPS_FIX_REVIEW.json`; `.git/**` and `~/**` are denied to both Claudes. After the
+  review the workflow checks that:
+  - the tree and HEAD are unchanged;
+  - `.git/config` and `~/.gitconfig` hash the same as before.
+
+  Any difference discards the review.
+- `sudo` is disabled (harden-runner) wherever Claude or PR code runs.
+- The patch is built from an explicit list of changed files, always from NUL-separated git output (`-z`). A fix is
+  rejected whatever the review says if it touches any of these paths:
   - `.github/`, `.claude/`, `scripts/ops-fix/`, any `CLAUDE.md`;
   - env files, key or credential files, `gha-creds*`;
-  - `.json` outside `apps/`.
+  - `.json` outside `apps/`;
+  - any path with non-ASCII or control characters, a backslash, edge spaces, or a leading `"`.
 
-  The publish job re-derives the file list from the patch itself before it pushes.
+  The publish job re-derives the file list from the patch itself (`git apply --numstat -z`) before it pushes.
 - Proof, verdict and publish each run on a fresh runner that Claude never touched. The proof runs jest with a
   minimal environment and no secrets.
 - The write token appears in exactly one step: the push of the `ops-fix/*` branch and PR creation. The merge

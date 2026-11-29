@@ -3,12 +3,12 @@
 // never by Claude. Runs in a job with no secrets and no saved git credentials, from a copy of this
 // file taken from the pristine base commit.
 //
-//   node proof.mjs run <base-sha> <changed.txt> <out.txt>
+//   node proof.mjs run <base-sha> <changed.json> <out.txt>
 //     touched apps/api specs (jest --json) must all pass on the fix; then every changed non-test file
 //     is put back to <base> (files new in the fix are removed, files deleted by the fix come back) and
 //     the same specs must show >= 1 failed test with 0 suites failing to run.
 //     -> GITHUB_OUTPUT proof=OK|NO_RUNNABLE_SPEC|FAILS_ON_FIX|PASSES_ON_OLD_CODE|OLD_CODE_SUITE_ERROR|NO_RESULT
-//   node proof.mjs specs <changed.txt> <out.txt>
+//   node proof.mjs specs <changed.json> <out.txt>
 //     merge-time re-run on the rebased head -> specs=PASS|FAIL|NO_RUNNABLE_SPEC
 //
 // Jest runs with a minimal environment (no GITHUB_* file-command paths, no tokens).
@@ -92,17 +92,27 @@ function summary(j) {
   return `tests ${j.numTotalTests} failed ${j.numFailedTests} | suites failed ${j.numFailedTestSuites} failed-to-run ${j.numRuntimeErrorTestSuites}`;
 }
 
+/**
+ * git after untrusted code ran: no hooks, no fsmonitor, no pager/external diff, no global/system config,
+ * no replace refs. (.git/config is the base checkout's; the jest run may still have touched it, which is
+ * why this job holds no secrets.)
+ */
+export const HARDENED_GIT_ARGS = Object.freeze(['-c', 'core.fsmonitor=', '-c', 'core.hooksPath=/dev/null', '-c', 'core.pager=cat', '-c', 'diff.external=']);
+const HARDENED_GIT_ENV = { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_NO_REPLACE_OBJECTS: '1', GIT_TERMINAL_PROMPT: '0' };
+const git = (args, opts = {}) =>
+  execFileSync('git', [...HARDENED_GIT_ARGS, ...args], { ...opts, env: { ...cleanEnv(), ...HARDENED_GIT_ENV } });
+
 function restoreToBase(base, paths) {
   for (const p of paths) {
     let inBase = true;
     try {
-      execFileSync('git', ['cat-file', '-e', `${base}:${p}`], { stdio: 'ignore' });
+      git(['cat-file', '-e', `${base}:${p}`], { stdio: 'ignore' });
     } catch {
       inBase = false;
     }
     if (inBase) {
       mkdirSync(dirname(p), { recursive: true });
-      writeFileSync(p, execFileSync('git', ['show', `${base}:${p}`], { maxBuffer: 64 * 1024 * 1024 }));
+      writeFileSync(p, git(['show', `${base}:${p}`], { maxBuffer: 64 * 1024 * 1024 }));
     } else {
       rmSync(p, { force: true });
     }
@@ -127,8 +137,12 @@ function setOutput(name, value) {
   console.log(`${name}=${value}`);
 }
 
+/** changed.json: a JSON array of path strings (from NUL-separated git output). */
 function readLines(path) {
-  return existsSync(path) ? readFileSync(path, 'utf8').split(/\r?\n/).map(norm).filter(Boolean) : [];
+  if (!existsSync(path)) return [];
+  const v = JSON.parse(readFileSync(path, 'utf8'));
+  if (!Array.isArray(v) || v.some((p) => typeof p !== 'string')) throw new Error(`${path}: not a JSON array of strings`);
+  return v;
 }
 
 function main(argv) {

@@ -4,15 +4,16 @@
 # 2 fix-review rounds (ops-fix-round.yml: implement -> proof -> independent review -> decide):
 #   APPROVE + proof OK                    -> PR ops-fix/<t|i>-<id> opened ready for the owner
 #   BETTER_FIX / NEEDS_TEST after round 2 -> draft PR with both options; no runnable spec -> draft too
-#   REJECT (incl. forbidden paths)        -> no PR, POST REVIEW_REJECTED + reason
-#   CAUSE_UNPROVEN / empty diff           -> no PR, POST CAUSE_UNPROVEN + reason
-#   worker fault or failed POST           -> item parked 7 days (Actions cache), owner told
+#   REJECT (incl. forbidden paths)        -> no PR, POST REVIEW_REJECTED + reason (the app's state skips it)
+#   CAUSE_UNPROVEN / empty diff           -> no PR, POST CAUSE_UNPROVEN + reason (the app's state skips it)
+#   worker fault or failed POST           -> an `ops-fix-fault` artifact (7-day retention) the next runs skip
 # It never merges (ops-fix-merge.yml does, in the app's all-venues-closed window, after the owner
 # approves). Runbook: docs/runbooks/ops-fix-github.md.
 #
-# There is NO branch protection on main and main is the deploy: no job here that runs Claude or PR
-# code holds a write token. The publish job runs no PR code, applies the patch only after
-# re-deriving and checking its file list, and gives the write token to the single push/PR step.
+# There is NO branch protection on main and main is the deploy: no job that runs Claude or PR code
+# holds a write token. The publish job runs no PR code, re-derives and checks the patch's file list,
+# and gives the write token to the single push/PR step. No job uses actions/cache. Scripts are written
+# fresh from the pinned base commit (`bin`) in the step that runs them; artifacts are data only.
 #
 # INERT until the owner sets it up (guard below): OPS_FIX_TOKEN, the workload-identity secrets,
 # the Vertex secrets, and the variable OPS_FIX_CLOUDFLARE_MAIN_ONLY = 'true'.
@@ -41,6 +42,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      actions: read # list earlier ops-fix-fault artifacts
     outputs:
       found: ${{ steps.existing.outputs.go }}
       id: ${{ steps.pick.outputs.id }}
@@ -80,37 +82,57 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Base commit and pristine worker scripts
+      - name: Pin the base commit
         id: base
         if: steps.guard.outputs.enabled == 'true'
         run: |
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          cp -r scripts/ops-fix "$RUNNER_TEMP/ops-fix-bin"
-          mkdir -p "$RUNNER_TEMP/ops-fix" .ops-fix-state
+          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          echo "sha=$(g rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/data"
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         if: steps.guard.outputs.enabled == 'true'
         with:
           node-version: 20
 
-      - name: Restore parked items
+      - name: Earlier worker faults (artifact JSON read with unzip -p, never extracted)
         if: steps.guard.outputs.enabled == 'true'
-        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: .ops-fix-state
-          key: ops-fix-skips-${{ github.run_id }}
-          restore-keys: ops-fix-skips-
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          : > "$RUNNER_TEMP/data/faults.ndjson"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=ops-fix-fault&per_page=100" \
+            --jq '.artifacts[] | select(.expired | not) | .id' | head -n 100 | while read -r id; do
+            case "$id" in *[!0-9]*|'') continue ;; esac
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/data/f.zip" 2>/dev/null || continue
+            unzip -p "$RUNNER_TEMP/data/f.zip" fault.json 2>/dev/null | head -c 4096 | tr -d '\n' >> "$RUNNER_TEMP/data/faults.ndjson" || true
+            echo >> "$RUNNER_TEMP/data/faults.ndjson"
+          done
+          rm -f "$RUNNER_TEMP/data/f.zip"
+          echo "$(grep -c . "$RUNNER_TEMP/data/faults.ndjson" || true) fault record(s)"
 
       - name: Fetch the code-fix queue
         if: steps.guard.outputs.enabled == 'true'
         env:
           OPS_FIX_TOKEN: ${{ secrets.OPS_FIX_TOKEN }}
-        run: node "$RUNNER_TEMP/ops-fix-bin/queue-client.mjs" get "$RUNNER_TEMP/ops-fix/queue.json"
+          BASE: ${{ steps.base.outputs.sha }}
+        run: |
+          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          bin() { mkdir -p "$RUNNER_TEMP/bin"; for f in "$@"; do g show "$BASE:scripts/ops-fix/$f" > "$RUNNER_TEMP/bin/$f"; done; }
+          bin queue-client.mjs
+          node "$RUNNER_TEMP/bin/queue-client.mjs" get "$RUNNER_TEMP/data/queue.json"
 
-      - name: Pick one item (TRADING > DATA > HYGIENE, no prUrl, not answered, not parked)
+      - name: Pick one item (TRADING > DATA > HYGIENE, no prUrl, not answered, no recent fault)
         id: pick
         if: steps.guard.outputs.enabled == 'true'
-        run: node "$RUNNER_TEMP/ops-fix-bin/pick-item.mjs" pick "$RUNNER_TEMP/ops-fix/queue.json" .ops-fix-state/skips.json "$RUNNER_TEMP/ops-fix/item.json"
+        env:
+          BASE: ${{ steps.base.outputs.sha }}
+        run: |
+          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          bin() { mkdir -p "$RUNNER_TEMP/bin"; for f in "$@"; do g show "$BASE:scripts/ops-fix/$f" > "$RUNNER_TEMP/bin/$f"; done; }
+          bin pick-item.mjs
+          mkdir -p "$RUNNER_TEMP/item"
+          node "$RUNNER_TEMP/bin/pick-item.mjs" pick "$RUNNER_TEMP/data/queue.json" "$RUNNER_TEMP/data/faults.ndjson" "$RUNNER_TEMP/item/item.json"
 
       - name: Skip if the branch already has an open PR
         id: existing
@@ -120,12 +142,16 @@ jobs:
           OPS_FIX_TOKEN: ${{ secrets.OPS_FIX_TOKEN }}
           BRANCH: ${{ steps.pick.outputs.branch }}
           ITEM_ID: ${{ steps.pick.outputs.id }}
+          BASE: ${{ steps.base.outputs.sha }}
         run: |
+          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          bin() { mkdir -p "$RUNNER_TEMP/bin"; for f in "$@"; do g show "$BASE:scripts/ops-fix/$f" > "$RUNNER_TEMP/bin/$f"; done; }
+          bin queue-client.mjs
           pr="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --state open --json url,isDraft --jq '.[0] // empty')"
           if [ -n "$pr" ]; then
             url="$(jq -r .url <<<"$pr")"; state="$(jq -r 'if .isDraft then "DRAFT" else "OPENED" end' <<<"$pr")"
             echo "::notice::$BRANCH already has $url - reporting it, not reworking"
-            node "$RUNNER_TEMP/ops-fix-bin/queue-client.mjs" status "$ITEM_ID" "$state" "$url" || true
+            node "$RUNNER_TEMP/bin/queue-client.mjs" status "$ITEM_ID" "$state" "$url" || true
             echo "go=false" >> "$GITHUB_OUTPUT"
           else
             echo "go=true" >> "$GITHUB_OUTPUT"
@@ -135,7 +161,7 @@ jobs:
         if: steps.existing.outputs.go == 'true'
         with:
           name: ops-fix-item
-          path: ${{ runner.temp }}/ops-fix/item.json
+          path: ${{ runner.temp }}/item/item.json
           retention-days: 7
 
   round1:
@@ -207,9 +233,6 @@ jobs:
           ref: ${{ needs.pick.outputs.base }}
           persist-credentials: false
 
-      - name: Pristine worker scripts (before any patch)
-        run: cp -r scripts/ops-fix "$RUNNER_TEMP/ops-fix-bin" && mkdir -p "$OUT" .ops-fix-state && touch .ops-fix-state/.keep
-
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
@@ -232,27 +255,23 @@ jobs:
           name: ops-fix-r1
           path: ${{ runner.temp }}/round1
 
-      - name: Restore parked items
-        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: .ops-fix-state
-          key: ops-fix-skips-${{ github.run_id }}
-          restore-keys: ops-fix-skips-
-
       - name: Re-check the patch's own file list
         id: verify
         run: |
-          B="$RUNNER_TEMP/ops-fix-bin"
+          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          bin() { mkdir -p "$RUNNER_TEMP/bin"; for f in "$@"; do g show "$BASE:scripts/ops-fix/$f" > "$RUNNER_TEMP/bin/$f"; done; }
+          bin pick-item.mjs
+          P="$RUNNER_TEMP/bin/pick-item.mjs"
           a="$ACTION"; v="$VERDICT"; r="$REASON"; rep="$REPORT"
           case "$a" in
             PR_READY|PR_DRAFT)
               if [ ! -s "$OUT/fix.patch" ]; then a=ERROR; v=ERROR; r="final patch artifact missing"; rep=""
+              elif ! g apply --numstat -z "$OUT/fix.patch" > "$RUNNER_TEMP/numstat.z"; then a=ERROR; v=ERROR; r="final patch does not parse"; rep=""
               else
-                git apply --numstat "$OUT/fix.patch" > "$RUNNER_TEMP/numstat.txt"
-                node "$B/pick-item.mjs" numstat "$RUNNER_TEMP/numstat.txt" "$RUNNER_TEMP/changed.txt" > /dev/null
-                bad="$(node "$B/pick-item.mjs" check-paths "$RUNNER_TEMP/changed.txt" | sed -n 's/^refused_list=//p')"
+                node "$P" numstat "$RUNNER_TEMP/numstat.z" "$RUNNER_TEMP/changed.json" > /dev/null
+                bad="$(node "$P" check-paths "$RUNNER_TEMP/changed.json" | sed -n 's/^refused_list=//p')"
                 if [ -n "$bad" ]; then a=NO_PR; v=REJECT; rep=REVIEW_REJECTED; r="forbidden path(s) in the fix: $bad"; fi
-                [ "$(node "$B/pick-item.mjs" trading "$RUNNER_TEMP/changed.txt" | tail -n1)" = "trading=true" ] && echo "trading=true" >> "$GITHUB_OUTPUT"
+                [ "$(node "$P" trading "$RUNNER_TEMP/changed.json" | tail -n1)" = "trading=true" ] && echo "trading=true" >> "$GITHUB_OUTPUT"
               fi ;;
           esac
           { echo "action=$a"; echo "verdict=$v"; echo "report=$rep"; } >> "$GITHUB_OUTPUT"
@@ -267,28 +286,30 @@ jobs:
           A: ${{ steps.verify.outputs.action }}
           TRADING_FINAL: ${{ steps.verify.outputs.trading || env.TRADING }}
         run: |
-          B="$RUNNER_TEMP/ops-fix-bin"
+          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          bin() { mkdir -p "$RUNNER_TEMP/bin"; for f in "$@"; do g show "$BASE:scripts/ops-fix/$f" > "$RUNNER_TEMP/bin/$f"; done; }
+          bin notify.mjs
           case "$BRANCH" in ops-fix/*) ;; *) echo "::error::refusing to push $BRANCH"; exit 1 ;; esac
           auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"; echo "::add-mask::$auth"
-          g() { git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" "$@"; }
-          git switch -q -c "$BRANCH" "$BASE"
-          git apply --index "$OUT/fix.patch"
-          title="$(node "$B/notify.mjs" title --item "$OUT/item.json")"
-          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+          ga() { g -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" "$@"; }
+          g switch -q -c "$BRANCH" "$BASE"
+          g apply --index "$OUT/fix.patch"
+          title="$(node "$RUNNER_TEMP/bin/notify.mjs" title --item "$OUT/item.json")"
+          g -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
             commit -q -m "$title" -m "Ops-fix queue item $ITEM_ID. Review verdict: $VERDICT." -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
           # A leftover remote branch with no open PR (pick checked that) is ours to replace.
-          remote="$(g ls-remote origin "refs/heads/$BRANCH" | cut -f1)"
+          remote="$(ga ls-remote origin "refs/heads/$BRANCH" | cut -f1)"
           if [ -n "$remote" ]; then
             echo "::notice::replacing leftover $BRANCH ($remote)"
-            g push --force-with-lease="refs/heads/$BRANCH:$remote" origin "HEAD:refs/heads/$BRANCH"
+            ga push --force-with-lease="refs/heads/$BRANCH:$remote" origin "HEAD:refs/heads/$BRANCH"
           else
-            g push origin "HEAD:refs/heads/$BRANCH"
+            ga push origin "HEAD:refs/heads/$BRANCH"
           fi
           flags=(); [ "$A" = "PR_DRAFT" ] && flags+=(--draft); [ "$TRADING_FINAL" = "true" ] && flags+=(--trading)
-          node "$B/notify.mjs" body --item "$OUT/item.json" --review "$OUT/review.json" \
+          node "$RUNNER_TEMP/bin/notify.mjs" body --item "$OUT/item.json" --review "$OUT/review.json" \
             --summary "$OUT/summary.md" --proof "$OUT/proof.txt" "${flags[@]}" > "$RUNNER_TEMP/body.md"
           if [ "$A" = "PR_DRAFT" ] && [ -f "$RUNNER_TEMP/round1/review.json" ] && [ "$ROUND" = "2" ]; then
-            { echo; echo "## Round-1 review (the other option)"; echo '```json'; cat "$RUNNER_TEMP/round1/review.json"; echo '```'; } >> "$RUNNER_TEMP/body.md"
+            { echo; echo "## Round-1 review (the other option)"; echo '```json'; head -c 20000 "$RUNNER_TEMP/round1/review.json"; echo; echo '```'; } >> "$RUNNER_TEMP/body.md"
           fi
           args=(--repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" --title "$title" --body-file "$RUNNER_TEMP/body.md")
           [ "$A" = "PR_DRAFT" ] && args+=(--draft)
@@ -309,21 +330,36 @@ jobs:
           A: ${{ steps.verify.outputs.action }}
           REP: ${{ steps.verify.outputs.report }}
         run: |
-          Q="$RUNNER_TEMP/ops-fix-bin/queue-client.mjs"
+          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          bin() { mkdir -p "$RUNNER_TEMP/bin"; for f in "$@"; do g show "$BASE:scripts/ops-fix/$f" > "$RUNNER_TEMP/bin/$f"; done; }
+          bin queue-client.mjs
           if [ -n "$PR_URL" ]; then
             state=OPENED; [ "$A" = "PR_DRAFT" ] && state=DRAFT
-            node "$Q" status "$ITEM_ID" "$state" "$PR_URL"
+            node "$RUNNER_TEMP/bin/queue-client.mjs" status "$ITEM_ID" "$state" "$PR_URL"
           else
-            node "$Q" status "$ITEM_ID" "$REP" - "$(cat "$RUNNER_TEMP/reason.txt")"
+            node "$RUNNER_TEMP/bin/queue-client.mjs" status "$ITEM_ID" "$REP" - "$(cat "$RUNNER_TEMP/reason.txt")"
           fi
 
-      - name: Park the item (worker fault or failed POST)
+      - name: Record a worker fault (failed job, failed push/PR or failed POST)
+        id: fault
         if: >-
           always() && (steps.report.outcome == 'failure' || steps.pr.outcome == 'failure' ||
           (steps.verify.outputs.report == '' && steps.verify.outputs.action != 'PR_READY' && steps.verify.outputs.action != 'PR_DRAFT'))
         env:
           V: ${{ steps.verify.outputs.verdict || 'ERROR' }}
-        run: node "$RUNNER_TEMP/ops-fix-bin/pick-item.mjs" skip .ops-fix-state/skips.json "$FINGERPRINT" "$ITEM_ID" "$V"
+        run: |
+          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          bin() { mkdir -p "$RUNNER_TEMP/bin"; for f in "$@"; do g show "$BASE:scripts/ops-fix/$f" > "$RUNNER_TEMP/bin/$f"; done; }
+          bin pick-item.mjs
+          mkdir -p "$RUNNER_TEMP/fault"
+          node "$RUNNER_TEMP/bin/pick-item.mjs" fault "$RUNNER_TEMP/fault/fault.json" "$FINGERPRINT" "$ITEM_ID" "$V"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always() && steps.fault.outcome == 'success'
+        with:
+          name: ops-fix-fault
+          path: ${{ runner.temp }}/fault/fault.json
+          retention-days: 7
 
       - name: Tell the owner
         if: always()
@@ -336,18 +372,14 @@ jobs:
           PR_OUTCOME: ${{ steps.pr.outcome }}
           REPORT_OUTCOME: ${{ steps.report.outcome }}
         run: |
+          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          bin() { mkdir -p "$RUNNER_TEMP/bin"; for f in "$@"; do g show "$BASE:scripts/ops-fix/$f" > "$RUNNER_TEMP/bin/$f"; done; }
+          bin notify.mjs
           kind="$A"
           case "$kind" in PR_READY|PR_DRAFT) [ -n "$PR_URL" ] || kind=ERROR ;; NO_PR) ;; *) kind=ERROR ;; esac
           reason="$(cat "$RUNNER_TEMP/reason.txt" 2>/dev/null || echo "$REASON")"
           [ "$PR_OUTCOME" = "failure" ] && reason="opening the PR failed"
-          [ "$REPORT_OUTCOME" = "failure" ] && reason="$reason; reporting to the app failed, item parked 7 days"
+          [ "$REPORT_OUTCOME" = "failure" ] && reason="$reason; reporting to the app failed, item skipped for 7 days"
           [ "$kind" = "ERROR" ] && reason="$reason ($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
-          node "$RUNNER_TEMP/ops-fix-bin/notify.mjs" "$kind" --item "$OUT/item.json" --review "$OUT/review.json" \
+          node "$RUNNER_TEMP/bin/notify.mjs" "$kind" --item "$OUT/item.json" --review "$OUT/review.json" \
             --pr "$PR_URL" --reason "$reason" --verdict "$V"
-
-      - name: Save parked items
-        if: always()
-        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: .ops-fix-state
-          key: ops-fix-skips-${{ github.run_id }}-${{ github.run_attempt }}

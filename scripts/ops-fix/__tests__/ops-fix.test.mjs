@@ -6,7 +6,8 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
-  branchFor, decide, itemFingerprint, numstatPaths, pickItem, porcelainPaths, refusedPaths, reviewErrors, touchesTradingCode,
+  branchFor, decide, itemFingerprint, numstatZPaths, parseFaults, pickItem, porcelainPaths, refusedPaths, reviewErrors,
+  touchesTradingCode, zPaths,
 } from '../pick-item.mjs';
 import { buildMessage, buildPrBody, parseItemMarker, sendTelegram, TELEGRAM_MAX } from '../notify.mjs';
 import { fetchQueue, mergeGate, postStatus } from '../queue-client.mjs';
@@ -99,9 +100,27 @@ test('forbidden paths: worker rails, CLAUDE.md, credentials, key-like JSON outsi
   }
 });
 
-test('path lists: porcelain -z and numstat parsing', () => {
-  assert.deepEqual(porcelainPaths(' M apps/api/a.ts\0?? apps/api/b.spec.ts\0 D old.ts\0'), ['apps/api/a.ts', 'apps/api/b.spec.ts', 'old.ts']);
-  assert.deepEqual(numstatPaths('3\t1\tapps/api/a.ts\n-\t-\timg.png\n'), ['apps/api/a.ts', 'img.png']);
+test('forbidden paths: non-ASCII, control characters and git-quoted names are always refused', () => {
+  for (const p of ['.claude/ü.json', '.github/workflows/ü.yml', 'scripts/ops-fix/ü.mjs', 'apps/api/src/ü.ts',
+    '"apps/api/src/a.ts"', 'apps/api/src/a\nb.ts', 'apps/api/src/a\tb.ts', 'apps/api/src/a\u0000.ts', 'apps\\api\\a.ts',
+    ' apps/api/a.ts', 'apps/api/a.ts ', 'apps/api/src/‮a.ts']) {
+    assert.equal(refusedPaths([p]).length, 1, JSON.stringify(p));
+  }
+  const r = decide(goodReview(), 1, { changedFiles: ['.github/workflows/ü.yml'], proof: 'OK' });
+  assert.equal(r.report, 'REVIEW_REJECTED');
+  assert.match(r.reason, /\\u00fc|ü/);
+});
+
+test('path lists: NUL-separated porcelain, numstat -z and name-only -z; faults parsed as data only', () => {
+  assert.deepEqual(porcelainPaths(' M apps/api/a.ts\0?? apps/api/b.spec.ts\0 D old.ts\0?? .claude/ü.json\0'),
+    ['apps/api/a.ts', 'apps/api/b.spec.ts', 'old.ts', '.claude/ü.json']);
+  assert.deepEqual(numstatZPaths('3\t1\tapps/api/a.ts\0-\t-\timg.png\0'), ['apps/api/a.ts', 'img.png']);
+  assert.deepEqual(numstatZPaths('1\t0\tapps/api/a\nb.ts\0'), ['apps/api/a\nb.ts']);
+  assert.throws(() => numstatZPaths('garbage\0'));
+  assert.deepEqual(zPaths('apps/api/a.ts\0scripts/ops-fix/ü.mjs\0'), ['apps/api/a.ts', 'scripts/ops-fix/ü.mjs']);
+  const fp = itemFingerprint({ id: 'x' });
+  const faults = parseFaults(`${JSON.stringify({ fingerprint: fp, at: '2026-11-29T00:00:00Z', verdict: 'ERROR' })}\nnot json\n{"fingerprint":"../../etc","at":"x"}\n\n`);
+  assert.deepEqual(faults, [{ fingerprint: fp, at: '2026-11-29T00:00:00Z', verdict: 'ERROR' }]);
 });
 
 // ---------- verdict handling ----------
@@ -323,14 +342,68 @@ test('workflows: jobs that run Claude or PR code never get write permission; wri
   for (const w of all) assert.doesNotMatch(w.text, /echo\s+"?\$\{?(OPS_FIX_TOKEN|TELEGRAM_ALERT_BOT_TOKEN|GH_TOKEN)\b/);
 });
 
-test('workflows: scripts run from the pristine copy, never from the patched tree', () => {
-  for (const w of [fix, round, merge]) {
+test('workflows: every script is written from the pinned base by `bin` in the same step that runs it', () => {
+  for (const w of all) {
     for (const { s } of steps(w)) {
       const run = s.run ?? '';
-      assert.doesNotMatch(run, /node scripts\/ops-fix\//, `${s.name}: runs a workspace copy`);
-      assert.doesNotMatch(run, /bash scripts\/ops-fix\//, `${s.name}: runs a workspace copy`);
+      assert.doesNotMatch(run, /(node|bash) (\.\/)?scripts\/ops-fix\//, `${s.name}: runs a workspace copy`);
+      assert.doesNotMatch(run, /cp -r scripts\/ops-fix/, `${s.name}: copies scripts`);
+      const used = new Set([...run.matchAll(/\$RUNNER_TEMP\/bin\/([a-z-]+\.mjs)/g)].map((m) => m[1]));
+      for (const f of used) {
+        assert.match(run, new RegExp(`^\\s*bin [a-z. -]*\\b${f.replace('.', '\\.')}\\b`, 'm'), `${s.name}: uses ${f} without bin`);
+        assert.match(run, /bin\(\) \{ .*g show "\$BASE:scripts\/ops-fix\/\$f"/, `${s.name}: bin() must git-show from $BASE`);
+      }
     }
   }
+});
+
+test('workflows: git in run steps only through the hardened `g` wrapper', () => {
+  const G = 'g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }';
+  for (const w of all) {
+    for (const { s } of steps(w)) {
+      for (const line of (s.run ?? '').split('\n')) {
+        if (line.trim() === G) continue;
+        assert.doesNotMatch(line, /(^|[\s;&|(`$])git\s/, `${s.name}: bare git in: ${line.trim()}`);
+      }
+    }
+  }
+});
+
+test('workflows: no actions/cache in any job that references a secret (none at all, in fact)', () => {
+  for (const w of all) {
+    for (const [name, job] of Object.entries(w.doc.jobs)) {
+      const text = JSON.stringify(job);
+      const usesCache = (job.steps ?? []).some((s) => s.uses?.startsWith('actions/cache'));
+      if (/secrets\.|id-token/.test(text) || job.uses) assert.ok(!usesCache, `${name} restores a cache while holding a secret`);
+      assert.ok(!usesCache, `${name}: actions/cache is not used anywhere`);
+    }
+  }
+});
+
+test('workflows: sudo disabled where Claude or PR code runs', () => {
+  const sudoOff = (job) => job.steps.find((s) => s.uses?.startsWith('step-security/harden-runner@')).with['disable-sudo'] === true;
+  for (const n of ['implement', 'proof', 'review', 'decide']) assert.ok(sudoOff(round.doc.jobs[n]), n);
+  assert.ok(sudoOff(merge.doc.jobs.verify), 'verify');
+  for (const w of all) for (const { s } of steps(w)) assert.doesNotMatch(s.run ?? '', /(^|[\s;&|])sudo\s|corepack enable/, s.name);
+});
+
+test('workflows: the reviewer may write only ./OPS_FIX_REVIEW.json and is checked afterwards', () => {
+  const job = round.doc.jobs.review;
+  const claude = job.steps.find((s) => s.uses?.startsWith('anthropics/claude-code-action@'));
+  const args = claude.with.claude_args;
+  const allowed = /--allowedTools "([^"]*)"/.exec(args)[1].split(',');
+  assert.ok(allowed.includes('Write(./OPS_FIX_REVIEW.json)'));
+  assert.ok(!allowed.some((t) => /^(Write|Edit|NotebookEdit)$/.test(t)), 'no unrestricted Write/Edit');
+  assert.ok(!allowed.some((t) => /^Bash\((npx|node|cd|rm|cp|mv)/.test(t)), 'no code execution');
+  const denied = /--disallowedTools "([^"]*)"/.exec(args)[1];
+  for (const d of ['Edit', 'Write(./.git/**)', 'Write(~/**)']) assert.ok(denied.split(',').includes(d), d);
+  const check = job.steps.find((s) => s.id === 'check').run;
+  assert.match(check, /g status --porcelain/);
+  assert.match(check, /gitcfg\.before/);
+  assert.match(check, /\.git\/config/);
+  assert.match(check, /~\/\.gitconfig/);
+  const impl = round.doc.jobs.implement.steps.find((s) => s.uses?.startsWith('anthropics/claude-code-action@')).with.claude_args;
+  for (const d of ['Write(./.git/**)', 'Edit(./.git/**)', 'Write(~/**)']) assert.ok(impl.includes(d), `implement denies ${d}`);
 });
 
 test('workflows: merge job re-checks the live gate before merging and before the deploy build', () => {

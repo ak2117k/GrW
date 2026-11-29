@@ -4,13 +4,16 @@
 #   select - read-only: GET queue, sync PR states (MERGED/CLOSED/APPROVED/DRAFT/OPENED), stop unless the
 #            app says mergeWindowOpen, pick ONE open non-draft ops-fix/* PR whose latest decisive review
 #            by OPS_FIX_APPROVER is APPROVED on the current head, checks green, no ops-fix-blocked label.
-#   verify - read-only, no saved credentials, no secrets: rebase the PR on main locally, refuse forbidden
-#            paths, re-run the touched specs with proof.mjs taken from main (never from the PR).
-#            This is the ONLY test gate before the deploy (the repo runs no PR CI).
+#   verify - read-only, no saved credentials, no secrets, sudo disabled: rebase the PR on main locally,
+#            refuse forbidden paths, re-run the touched specs with proof.mjs from main (never from the PR).
+#            This is the ONLY test gate before the deploy (the repo runs no PR CI) - a quality gate; the
+#            owner's approval is the security gate.
 #   merge  - the only job with write permission; runs no PR code. Right before merging it re-fetches
 #            the queue and re-checks the gate, checks main has not moved since verify and the PR head
 #            has not moved since the approval, then squash-merges. It re-checks the gate again before
 #            dispatching api-image.yml (a GITHUB_TOKEN merge fires no push workflow).
+# Scripts are written fresh from the pinned main commit (`bin`) in the step that runs them; git runs
+# through `g` (no hooks/fsmonitor/pager/external diff/global config/replace refs). No actions/cache.
 # A rebase conflict, red spec, forbidden path or refused merge labels the PR `ops-fix-blocked`.
 #
 # INERT until OPS_FIX_TOKEN, OPS_FIX_APPROVER and OPS_FIX_CLOUDFLARE_MAIN_ONLY='true' exist.
@@ -41,6 +44,7 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
+      base: ${{ steps.base.outputs.sha }}
       number: ${{ steps.find.outputs.number }}
       head: ${{ steps.find.outputs.head }}
       branch: ${{ steps.find.outputs.branch }}
@@ -74,9 +78,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Pristine worker scripts (main)
+      - name: Pin the main commit the scripts come from
+        id: base
         if: steps.guard.outputs.enabled == 'true'
-        run: cp -r scripts/ops-fix "$RUNNER_TEMP/ops-fix-bin"
+        run: |
+          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          echo "sha=$(g rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         if: steps.guard.outputs.enabled == 'true'
@@ -87,7 +94,12 @@ jobs:
         if: steps.guard.outputs.enabled == 'true'
         env:
           OPS_FIX_TOKEN: ${{ secrets.OPS_FIX_TOKEN }}
-        run: node "$RUNNER_TEMP/ops-fix-bin/queue-client.mjs" get "$RUNNER_TEMP/queue.json"
+          BASE: ${{ steps.base.outputs.sha }}
+        run: |
+          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          bin() { mkdir -p "$RUNNER_TEMP/bin"; for f in "$@"; do g show "$BASE:scripts/ops-fix/$f" > "$RUNNER_TEMP/bin/$f"; done; }
+          bin queue-client.mjs
+          node "$RUNNER_TEMP/bin/queue-client.mjs" get "$RUNNER_TEMP/queue.json"
 
       - name: Sync PR states to the app
         if: steps.guard.outputs.enabled == 'true'
@@ -95,8 +107,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           OPS_FIX_TOKEN: ${{ secrets.OPS_FIX_TOKEN }}
           APPROVER: ${{ vars.OPS_FIX_APPROVER }}
+          BASE: ${{ steps.base.outputs.sha }}
         run: |
-          Q="$RUNNER_TEMP/ops-fix-bin/queue-client.mjs"
+          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          bin() { mkdir -p "$RUNNER_TEMP/bin"; for f in "$@"; do g show "$BASE:scripts/ops-fix/$f" > "$RUNNER_TEMP/bin/$f"; done; }
+          bin queue-client.mjs
           jq -c '.items[] | select((.prUrl // "") != "") | {id, prUrl, prState}' "$RUNNER_TEMP/queue.json" | while read -r it; do
             id="$(jq -r .id <<<"$it")"; url="$(jq -r .prUrl <<<"$it")"; st="$(jq -r '.prState // ""' <<<"$it")"
             case "$st" in MERGED|CLOSED) continue ;; esac
@@ -108,14 +123,20 @@ jobs:
               elif .isDraft then "DRAFT"
               else "OPENED" end' <<<"$pr")"
             if [ "$new" != "$st" ]; then
-              node "$Q" status "$id" "$new" "$url" || echo "::warning::status POST failed for $id"
+              node "$RUNNER_TEMP/bin/queue-client.mjs" status "$id" "$new" "$url" || echo "::warning::status POST failed for $id"
             fi
           done
 
       - name: Merge gate (app-computed window)
         id: gate
         if: steps.guard.outputs.enabled == 'true'
-        run: node "$RUNNER_TEMP/ops-fix-bin/queue-client.mjs" merge-gate "$RUNNER_TEMP/queue.json"
+        env:
+          BASE: ${{ steps.base.outputs.sha }}
+        run: |
+          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          bin() { mkdir -p "$RUNNER_TEMP/bin"; for f in "$@"; do g show "$BASE:scripts/ops-fix/$f" > "$RUNNER_TEMP/bin/$f"; done; }
+          bin queue-client.mjs
+          node "$RUNNER_TEMP/bin/queue-client.mjs" merge-gate "$RUNNER_TEMP/queue.json"
 
       - name: Find one approved, green ops-fix PR
         id: find
@@ -123,7 +144,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           APPROVER: ${{ vars.OPS_FIX_APPROVER }}
+          BASE: ${{ steps.base.outputs.sha }}
         run: |
+          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          bin() { mkdir -p "$RUNNER_TEMP/bin"; for f in "$@"; do g show "$BASE:scripts/ops-fix/$f" > "$RUNNER_TEMP/bin/$f"; done; }
+          bin notify.mjs
           gh pr list --repo "$GITHUB_REPOSITORY" --state open --base main --limit 50 \
             --json number,headRefName,headRefOid,isDraft,url,body,labels > "$RUNNER_TEMP/prs.json"
           jq -c 'sort_by(.number)[] | select((.headRefName | startswith("ops-fix/")) and (.isDraft | not)
@@ -136,11 +161,13 @@ jobs:
             bad="$(gh pr view "$n" --repo "$GITHUB_REPOSITORY" --json statusCheckRollup | jq '[.statusCheckRollup[]?
               | select(((.status // "COMPLETED") != "COMPLETED") or (((.conclusion // .state) // "") | IN("SUCCESS","SKIPPED","NEUTRAL") | not))] | length')"
             [ "$bad" = "0" ] || { echo "#$n: $bad check(s) not green - skip"; continue; }
-            item="$(jq -r '.body' <<<"$pr" | node "$RUNNER_TEMP/ops-fix-bin/notify.mjs" marker)"
+            item="$(jq -r '.body' <<<"$pr" | node "$RUNNER_TEMP/bin/notify.mjs" marker)"
             [ -n "$item" ] || { echo "#$n: no ops-fix-item marker - skip"; continue; }
+            branch="$(jq -r .headRefName <<<"$pr")"
+            case "$branch" in *[!A-Za-z0-9._/-]*) echo "#$n: unexpected branch name - skip"; continue ;; esac
             {
               echo "number=$n"; echo "head=$head"; echo "item=$item"
-              echo "branch=$(jq -r .headRefName <<<"$pr")"; echo "url=$(jq -r .url <<<"$pr")"
+              echo "branch=$branch"; echo "url=$(jq -r .url <<<"$pr")"
             } >> "$GITHUB_OUTPUT"
             echo "candidate: #$n ($item)"
             break
@@ -153,6 +180,8 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+    env:
+      BASE: ${{ needs.select.outputs.base }}
     outputs:
       ok: ${{ steps.result.outputs.ok }}
       why: ${{ steps.result.outputs.why }}
@@ -161,6 +190,7 @@ jobs:
       - uses: step-security/harden-runner@0634a2670c59f64b4a01f0f96f84700a4088b9f0 # v2.12.0
         with:
           egress-policy: block
+          disable-sudo: true
           allowed-endpoints: >
             github.com:443 api.github.com:443 codeload.github.com:443 *.githubusercontent.com:443
             registry.npmjs.org:443 binaries.prisma.sh:443
@@ -171,43 +201,44 @@ jobs:
           fetch-depth: 0 # all branches, including the PR's
           persist-credentials: false
 
-      - name: Worker scripts from main (never from the PR)
-        run: cp -r scripts/ops-fix "$RUNNER_TEMP/ops-fix-bin"
-
       - name: Rebase the PR on main (local only)
         id: rebase
         env:
           BRANCH: ${{ needs.select.outputs.branch }}
           HEAD_SHA: ${{ needs.select.outputs.head }}
         run: |
+          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          bin() { mkdir -p "$RUNNER_TEMP/bin"; for f in "$@"; do g show "$BASE:scripts/ops-fix/$f" > "$RUNNER_TEMP/bin/$f"; done; }
+          bin pick-item.mjs
           fail() { echo "why=$1" >> "$GITHUB_OUTPUT"; echo "::warning::$1"; exit 0; }
-          main="$(git rev-parse HEAD)"; echo "main=$main" >> "$GITHUB_OUTPUT"
+          main="$(g rev-parse HEAD)"; echo "main=$main" >> "$GITHUB_OUTPUT"
           case "$BRANCH" in ops-fix/*) ;; *) fail "branch $BRANCH is not ops-fix/*" ;; esac
-          [ "$(git rev-parse "origin/$BRANCH")" = "$HEAD_SHA" ] || fail "branch moved after approval"
-          git switch -q -c ops-fix-merge-work "origin/$BRANCH"
-          git -c user.name=ops-fix -c user.email=ops-fix@users.noreply.github.com rebase -q "$main" \
-            || { git rebase --abort; fail "rebase on main has conflicts"; }
-          git diff --name-only --no-renames "$main" HEAD > "$RUNNER_TEMP/changed.txt"
-          cat "$RUNNER_TEMP/changed.txt"
-          bad="$(node "$RUNNER_TEMP/ops-fix-bin/pick-item.mjs" check-paths "$RUNNER_TEMP/changed.txt" | sed -n 's/^refused_list=//p')"
+          [ "$(g rev-parse "origin/$BRANCH")" = "$HEAD_SHA" ] || fail "branch moved after approval"
+          g switch -q -c ops-fix-merge-work "origin/$BRANCH"
+          g -c user.name=ops-fix -c user.email=ops-fix@users.noreply.github.com rebase -q "$main" \
+            || { g rebase --abort; fail "rebase on main has conflicts"; }
+          g diff -z --name-only --no-renames "$main" HEAD > "$RUNNER_TEMP/names.z"
+          node "$RUNNER_TEMP/bin/pick-item.mjs" zpaths "$RUNNER_TEMP/names.z" "$RUNNER_TEMP/changed.json" > /dev/null
+          bad="$(node "$RUNNER_TEMP/bin/pick-item.mjs" check-paths "$RUNNER_TEMP/changed.json" | sed -n 's/^refused_list=//p')"
           [ -z "$bad" ] || fail "forbidden path(s): $bad"
-          [ -s "$RUNNER_TEMP/changed.txt" ] || fail "empty diff after rebase"
+          [ -s "$RUNNER_TEMP/names.z" ] || fail "empty diff after rebase"
           echo "rebased=true" >> "$GITHUB_OUTPUT"
 
-      - name: Install (same steps as apps/api/Dockerfile)
+      - name: Install (as apps/api/Dockerfile; pnpm via npx, no sudo)
         if: steps.rebase.outputs.rebased == 'true'
         run: |
-          corepack enable
-          corepack prepare pnpm@10.33.0 --activate
-          pnpm install --frozen-lockfile --filter "@td/api..."
-          pnpm --filter @td/shared build
+          npx --yes pnpm@10.33.0 install --frozen-lockfile --filter "@td/api..."
+          npx --yes pnpm@10.33.0 --filter @td/shared build
           npx --no-install prisma generate --schema prisma/schema.prisma
 
       - name: Re-run the touched specs
         id: specs
         if: steps.rebase.outputs.rebased == 'true'
         run: |
-          node "$RUNNER_TEMP/ops-fix-bin/proof.mjs" specs "$RUNNER_TEMP/changed.txt" "$RUNNER_TEMP/specs.txt"
+          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          bin() { mkdir -p "$RUNNER_TEMP/bin"; for f in "$@"; do g show "$BASE:scripts/ops-fix/$f" > "$RUNNER_TEMP/bin/$f"; done; }
+          bin proof.mjs
+          node "$RUNNER_TEMP/bin/proof.mjs" specs "$RUNNER_TEMP/changed.json" "$RUNNER_TEMP/specs.txt"
           cat "$RUNNER_TEMP/specs.txt"
 
       - name: Result
@@ -232,6 +263,7 @@ jobs:
       pull-requests: write
       actions: write
     env:
+      BASE: ${{ needs.select.outputs.base }}
       N: ${{ needs.select.outputs.number }}
       HEAD_SHA: ${{ needs.select.outputs.head }}
       ITEM_ID: ${{ needs.select.outputs.item }}
@@ -249,11 +281,8 @@ jobs:
 
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: main
+          ref: ${{ needs.select.outputs.base }}
           persist-credentials: false
-
-      - name: Worker scripts from main
-        run: cp -r scripts/ops-fix "$RUNNER_TEMP/ops-fix-bin"
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -274,7 +303,11 @@ jobs:
         if: env.OK == 'true'
         env:
           OPS_FIX_TOKEN: ${{ secrets.OPS_FIX_TOKEN }}
-        run: node "$RUNNER_TEMP/ops-fix-bin/queue-client.mjs" gate-live
+        run: |
+          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          bin() { mkdir -p "$RUNNER_TEMP/bin"; for f in "$@"; do g show "$BASE:scripts/ops-fix/$f" > "$RUNNER_TEMP/bin/$f"; done; }
+          bin queue-client.mjs
+          node "$RUNNER_TEMP/bin/queue-client.mjs" gate-live
 
       - name: Squash-merge (main unmoved since verify, head unmoved since approval)
         id: merge
@@ -302,7 +335,11 @@ jobs:
         if: steps.merge.outputs.merged == 'true'
         env:
           OPS_FIX_TOKEN: ${{ secrets.OPS_FIX_TOKEN }}
-        run: node "$RUNNER_TEMP/ops-fix-bin/queue-client.mjs" gate-live
+        run: |
+          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          bin() { mkdir -p "$RUNNER_TEMP/bin"; for f in "$@"; do g show "$BASE:scripts/ops-fix/$f" > "$RUNNER_TEMP/bin/$f"; done; }
+          bin queue-client.mjs
+          node "$RUNNER_TEMP/bin/queue-client.mjs" gate-live
 
       - name: Build the API image for the new main (GITHUB_TOKEN merges fire no push workflows)
         id: dispatch
@@ -315,7 +352,11 @@ jobs:
         if: steps.merge.outputs.merged == 'true'
         env:
           OPS_FIX_TOKEN: ${{ secrets.OPS_FIX_TOKEN }}
-        run: node "$RUNNER_TEMP/ops-fix-bin/queue-client.mjs" status "$ITEM_ID" MERGED "$PR_URL"
+        run: |
+          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          bin() { mkdir -p "$RUNNER_TEMP/bin"; for f in "$@"; do g show "$BASE:scripts/ops-fix/$f" > "$RUNNER_TEMP/bin/$f"; done; }
+          bin queue-client.mjs
+          node "$RUNNER_TEMP/bin/queue-client.mjs" status "$ITEM_ID" MERGED "$PR_URL"
 
       - name: Tell the owner
         if: always() && (steps.merge.outputs.merged != '' || steps.block.outcome == 'success')
@@ -325,7 +366,10 @@ jobs:
           MERGED: ${{ steps.merge.outputs.merged }}
           DISPATCHED: ${{ steps.dispatch.outcome }}
         run: |
-          N_="$RUNNER_TEMP/ops-fix-bin/notify.mjs"
+          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          bin() { mkdir -p "$RUNNER_TEMP/bin"; for f in "$@"; do g show "$BASE:scripts/ops-fix/$f" > "$RUNNER_TEMP/bin/$f"; done; }
+          bin notify.mjs
+          N_="$RUNNER_TEMP/bin/notify.mjs"
           if [ "$MERGED" = "true" ] && [ "$DISPATCHED" = "success" ]; then
             node "$N_" MERGED --pr "$PR_URL" --reason "squash-merged in the all-venues-closed window; image build started, the VPS deploys it"
           elif [ "$MERGED" = "true" ]; then

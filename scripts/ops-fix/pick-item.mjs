@@ -5,14 +5,19 @@
 //
 // The workflows run a copy of this file taken from the pristine base commit (never the patched tree).
 //
+// Path lists are passed as JSON arrays (never newline text) and always produced from NUL-separated
+// git output (-z), so no file name can smuggle a separator.
+//
 // CLI (results go to GITHUB_OUTPUT and stdout):
-//   pick <queue.json> <skips.json> <item-out.json>        -> found, id, branch, severity, fingerprint
-//   classify <porcelain-z-file> <allowed.txt> <refused.txt>  split `git status --porcelain -z` paths
-//   check-paths <changed.txt>                               -> refused=<n>, refused_list=...
-//   decide <review.json> <round> <changed.txt> <proof> <edited> <refused.txt>
-//                                                           -> action, verdict, reason, report, trading
-//   skip <skips.json> <fingerprint> <id> <verdict>          park an item (worker fault / failed POST)
-//   trading <changed.txt>                                   -> trading=true|false
+//   pick <queue.json> <faults.ndjson> <item-out.json>     -> found, id, branch, severity, fingerprint
+//   classify <porcelain-z> <allowed.nul> <refused.json>   split `git status --porcelain=v1 -z` paths
+//   numstat <numstat-z> <changed.json>                    paths from `git apply --numstat -z`
+//   zpaths <name-only-z> <changed.json>                   paths from `git diff -z --name-only`
+//   check-paths <changed.json>                            -> refused=<n>, refused_list=...
+//   decide <review.json> <round> <changed.json> <proof> <edited> <refused.json>
+//                                                         -> action, verdict, reason, report, trading
+//   fault <out.json> <fingerprint> <id> <verdict>         one worker-fault record (uploaded as an artifact)
+//   trading <changed.json>                                -> trading=true|false
 
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -33,13 +38,21 @@ const TRADING_MODULES = [
 ];
 const TRADING_RE = new RegExp(`(^|/)modules/(${TRADING_MODULES.join('|')})(/|$)`);
 
-const norm = (p) => String(p ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+/** No trimming or rewriting: a path is checked exactly as git reported it. */
+const norm = (p) => String(p ?? '').replace(/^\.\//, '');
 
 /** Why a path may not be in an ops-fix diff, or null when it may. */
 export function refusedReason(path) {
-  const p = norm(path);
+  const raw = String(path ?? '');
+  if (!raw) return null;
+  // Non-ASCII, control characters, a git-quoted name, backslashes or edge spaces: never accepted, since
+  // the same name can be spelled or displayed in more than one way.
+  if (/[^\x20-\x7e]/.test(raw)) return 'non-ASCII or control character in the path';
+  if (raw.startsWith('"')) return 'quoted path';
+  if (raw.includes('\\')) return 'backslash in the path';
+  if (raw !== raw.trim()) return 'leading or trailing space in the path';
+  const p = norm(raw);
   const base = p.split('/').pop() ?? '';
-  if (!p) return null;
   if (/^(\.github|\.claude|scripts\/ops-fix)(\/|$)/.test(p)) return 'worker rails (.github/.claude/scripts/ops-fix)';
   if (/(^|\/)CLAUDE\.md$/.test(p)) return 'repo instructions (CLAUDE.md)';
   if (/^gha-creds/i.test(base)) return 'cloud credentials file';
@@ -51,8 +64,15 @@ export function refusedReason(path) {
 }
 
 export function refusedPaths(paths) {
-  return paths.map(norm).filter(Boolean).map((p) => ({ path: p, reason: refusedReason(p) })).filter((r) => r.reason);
+  return paths
+    .map((p) => String(p ?? ''))
+    .filter((p) => p.length > 0)
+    .map((p) => ({ path: p, reason: refusedReason(p) }))
+    .filter((r) => r.reason);
 }
+
+/** A path rendered safely for a message (JSON-escaped when it is not plain ASCII). */
+const show = (p) => (/^[\x21-\x7e]+$/.test(p) ? p : JSON.stringify(p));
 
 /** True when the diff touches a trading module or any path segment containing `risk`. */
 export function touchesTradingCode(paths) {
@@ -63,6 +83,26 @@ export function touchesTradingCode(paths) {
 export function itemFingerprint(item) {
   const basis = JSON.stringify({ id: item?.id ?? null, diagnosis: item?.diagnosis ?? null });
   return createHash('sha256').update(basis).digest('hex').slice(0, 16);
+}
+
+/**
+ * Worker-fault records from earlier runs: one JSON object per line (the `fault.json` of each
+ * `ops-fix-fault` artifact, read with `unzip -p`, never extracted). Parsed as data only; junk is dropped.
+ */
+export function parseFaults(ndjson) {
+  const out = [];
+  for (const line of String(ndjson ?? '').split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      const v = JSON.parse(line);
+      if (v && typeof v.fingerprint === 'string' && /^[0-9a-f]{16}$/.test(v.fingerprint) && typeof v.at === 'string') {
+        out.push({ fingerprint: v.fingerprint, at: v.at, verdict: String(v.verdict ?? '') });
+      }
+    } catch {
+      /* not JSON: ignore */
+    }
+  }
+  return out;
 }
 
 export function liveSkips(skips, now = Date.now()) {
@@ -146,7 +186,7 @@ export function decide(review, round, { changedFiles = [], proof = '', edited = 
     ...refusedPaths(changedFiles),
   ];
   if (bad.length) {
-    return rejected(`forbidden path(s) in the fix: ${[...new Set(bad.map((b) => `${b.path} (${b.reason})`))].join(', ')}`);
+    return rejected(`forbidden path(s) in the fix: ${[...new Set(bad.map((b) => `${show(b.path)} (${b.reason})`))].join(', ')}`);
   }
   const errs = reviewErrors(review);
   if (errs.length) return fault('INVALID_REVIEW', `review output unusable: ${errs.join('; ')}`);
@@ -184,9 +224,12 @@ function readJson(path, fallback) {
   }
 }
 
-export function readLines(path) {
+/** A JSON array of path strings; anything else is an error (fail closed), a missing file is []. */
+export function readPathList(path) {
   if (!path || !existsSync(path)) return [];
-  return readFileSync(path, 'utf8').split(/\r?\n/).map(norm).filter(Boolean);
+  const v = JSON.parse(readFileSync(path, 'utf8'));
+  if (!Array.isArray(v) || v.some((p) => typeof p !== 'string')) throw new Error(`${path}: not a JSON array of strings`);
+  return v;
 }
 
 /** Paths from `git status --porcelain=v1 -z --untracked-files=all` (no renames: nothing is staged yet). */
@@ -194,25 +237,33 @@ export function porcelainPaths(z) {
   return String(z)
     .split('\0')
     .filter((e) => e.length > 3)
-    .map((e) => norm(e.slice(3)));
+    .map((e) => e.slice(3));
 }
 
-/** Paths from `git apply --numstat` output ("added<TAB>deleted<TAB>path"). */
-export function numstatPaths(text) {
-  return String(text)
-    .split(/\r?\n/)
-    .map((l) => l.split('\t'))
-    .filter((c) => c.length >= 3)
-    .map((c) => norm(c.slice(2).join('\t')));
+/** Paths from `git apply --numstat -z` ("added<TAB>deleted<TAB>path<NUL>"; patches are made with --no-renames). */
+export function numstatZPaths(z) {
+  return String(z)
+    .split('\0')
+    .filter((e) => e.length > 0)
+    .map((e) => {
+      const m = /^(\d+|-)\t(\d+|-)\t([\s\S]*)$/.exec(e);
+      if (!m || !m[3]) throw new Error(`unexpected numstat entry ${JSON.stringify(e.slice(0, 80))}`);
+      return m[3];
+    });
+}
+
+/** Paths from `git diff -z --name-only`. */
+export function zPaths(z) {
+  return String(z).split('\0').filter((e) => e.length > 0);
 }
 
 function main(argv) {
   const [cmd, ...a] = argv;
   if (cmd === 'pick') {
-    const [queuePath, skipsPath, outPath] = a;
+    const [queuePath, faultsPath, outPath] = a;
     const queue = readJson(queuePath, null);
     if (!queue || !Array.isArray(queue.items)) throw new Error('queue file unreadable');
-    const item = pickItem(queue.items, { skips: readJson(skipsPath, { entries: [] }) });
+    const item = pickItem(queue.items, { skips: { entries: parseFaults(existsSync(faultsPath) ? readFileSync(faultsPath, 'utf8') : '') } });
     if (!item) return setOutput('found', 'false');
     writeFileSync(outPath, JSON.stringify(item, null, 2));
     setOutput('found', 'true');
@@ -227,33 +278,34 @@ function main(argv) {
     const paths = porcelainPaths(readFileSync(zPath, 'utf8'));
     const refused = paths.filter((p) => refusedReason(p));
     const allowed = paths.filter((p) => !refusedReason(p));
-    writeFileSync(allowedPath, allowed.join('\n') + (allowed.length ? '\n' : ''));
-    writeFileSync(refusedPath, refused.join('\n') + (refused.length ? '\n' : ''));
+    // NUL-separated for `git add --pathspec-from-file --pathspec-file-nul`.
+    writeFileSync(allowedPath, allowed.map((p) => `${p}\0`).join(''));
+    writeFileSync(refusedPath, JSON.stringify(refused));
     setOutput('changed', allowed.length);
     setOutput('refused', refused.length);
     return;
   }
-  if (cmd === 'numstat') {
-    // numstat <numstat.txt> <changed-out.txt>
-    const paths = numstatPaths(readFileSync(a[0], 'utf8'));
-    writeFileSync(a[1], paths.join('\n') + (paths.length ? '\n' : ''));
+  if (cmd === 'numstat' || cmd === 'zpaths') {
+    const z = readFileSync(a[0], 'utf8');
+    const paths = cmd === 'numstat' ? numstatZPaths(z) : zPaths(z);
+    writeFileSync(a[1], JSON.stringify(paths));
     setOutput('changed', paths.length);
     return;
   }
   if (cmd === 'check-paths') {
-    const bad = refusedPaths(readLines(a[0]));
+    const bad = refusedPaths(readPathList(a[0]));
     setOutput('refused', bad.length);
-    setOutput('refused_list', bad.map((b) => `${b.path} (${b.reason})`).join(', '));
+    setOutput('refused_list', bad.map((b) => `${show(b.path)} (${b.reason})`).join(', '));
     return;
   }
   if (cmd === 'decide') {
     const [reviewPath, round, filesPath, proof, edited, refusedPath] = a;
-    const changedFiles = readLines(filesPath);
+    const changedFiles = readPathList(filesPath);
     const d = decide(readJson(reviewPath, null), Number(round), {
       changedFiles,
       proof: proof ?? '',
       edited: edited === 'true',
-      refused: readLines(refusedPath),
+      refused: readPathList(refusedPath),
     });
     setOutput('action', d.action);
     setOutput('verdict', d.verdict);
@@ -262,18 +314,16 @@ function main(argv) {
     setOutput('trading', String(touchesTradingCode(changedFiles)));
     return;
   }
-  if (cmd === 'skip') {
-    const [skipsPath, fingerprint, id, verdict] = a;
-    const entries = liveSkips(readJson(skipsPath, { entries: [] }));
-    entries.push({ fingerprint, id, verdict, at: new Date().toISOString() });
-    writeFileSync(skipsPath, JSON.stringify({ entries }, null, 2));
+  if (cmd === 'fault') {
+    const [outPath, fingerprint, id, verdict] = a;
+    writeFileSync(outPath, JSON.stringify({ fingerprint, id, verdict, at: new Date().toISOString() }));
     return;
   }
   if (cmd === 'trading') {
-    setOutput('trading', String(touchesTradingCode(readLines(a[0]))));
+    setOutput('trading', String(touchesTradingCode(readPathList(a[0]))));
     return;
   }
-  throw new Error('usage: pick-item.mjs pick|classify|numstat|check-paths|decide|skip|trading ...');
+  throw new Error('usage: pick-item.mjs pick|classify|numstat|zpaths|check-paths|decide|fault|trading ...');
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {

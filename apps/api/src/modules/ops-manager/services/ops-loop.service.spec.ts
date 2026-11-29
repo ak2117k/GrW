@@ -1,4 +1,6 @@
-jest.mock('../contracts/window', () => ({ windowOpen: jest.fn(() => true) }), { virtual: true });
+// Not `virtual`: window.ts exists now, and a virtual mock of a real path is keyed differently from the import's
+// resolved path, so it silently stopped applying when another suite had resolved window.ts first in the same worker.
+jest.mock('../contracts/window', () => ({ windowOpen: jest.fn(() => true) }));
 jest.mock('../../../common/utils/ops-alert', () => ({ sendOpsAlert: jest.fn(async () => true) }));
 
 import { windowOpen } from '../contracts/window';

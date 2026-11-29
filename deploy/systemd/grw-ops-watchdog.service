@@ -1,0 +1,10 @@
+[Unit]
+Description=GrW ops-manager watchdog (heartbeat, disk, backup age -> Telegram)
+After=docker.service
+
+[Service]
+Type=oneshot
+User=grw
+# TELEGRAM_ALERT_BOT_TOKEN / TELEGRAM_ALERT_CHAT_ID; the script reads OPS_MANAGER from api.env itself.
+EnvironmentFile=/opt/grw/env/ops.env
+ExecStart=/bin/bash /opt/grw/app/scripts/ops/ops-watchdog.sh

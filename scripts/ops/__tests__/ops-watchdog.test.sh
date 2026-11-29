@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Hermetic tests for ops-watchdog.sh. `docker`, `curl` and `df` are stubbed on PATH:
+# no database, network or real disk is read. Run: bash scripts/ops/__tests__/ops-watchdog.test.sh
+set -uo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+script="$here/../ops-watchdog.sh"
+failures=0
+expect() { if [[ "$2" == "$3" ]]; then echo "ok   $1"; else echo "FAIL $1: got [$2] want [$3]"; failures=$((failures+1)); fi; }
+
+TOKEN="123456:SECRET-test-token-xyz"
+work="$(mktemp -d)"; bin="$work/bin"; mkdir -p "$bin"
+cat > "$bin/docker" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$DOCKER_LOG"
+[[ -n "${HB_FAIL:-}" ]] && { echo "Error: No such container" >&2; exit 1; }
+printf '%s\n' "${HB_AGE:-}"
+EOF
+cat > "$bin/curl" <<'EOF'
+#!/usr/bin/env bash
+# argv and stdin logged separately: the token must only ever reach stdin.
+printf '%s\n' "$*" >> "$CURL_ARGV_LOG"
+cat >> "$CURL_STDIN_LOG"
+[[ -n "${CURL_FAIL:-}" ]] && exit 22
+echo '{"ok":true}'
+EOF
+cat > "$bin/df" <<'EOF'
+#!/usr/bin/env bash
+printf '    Avail\n%s\n' "${DF_AVAIL:-50000000000}"
+EOF
+chmod +x "$bin/docker" "$bin/curl" "$bin/df"
+
+backups="$work/backups"; mkdir -p "$backups"; touch "$backups/grw-20261128T184525Z.dump"
+apienv="$work/api.env"
+reset() { rm -f "$work/state/last" "$work"/*.log; : > "$work/curl-argv.log"; : > "$work/curl-stdin.log"; : > "$work/docker.log"; }
+mode() { printf 'FOO=bar\nOPS_MANAGER=%s\nTELEGRAM_ALERT_BOT_TOKEN=%s\n' "$1" "$TOKEN" > "$apienv"; }
+run() { # extra env assignments as args; prints exit code
+  env PATH="$bin:$PATH" API_ENV="$apienv" STATE_FILE="$work/state/last" BACKUP_DIR="$backups" \
+    DOCKER_LOG="$work/docker.log" CURL_ARGV_LOG="$work/curl-argv.log" CURL_STDIN_LOG="$work/curl-stdin.log" \
+    TELEGRAM_ALERT_BOT_TOKEN="$TOKEN" TELEGRAM_ALERT_CHAT_ID="-100777" HB_AGE=120 "$@" \
+    bash "$script" > "$work/stdout" 2> "$work/stderr"
+  echo $?
+}
+sends() { grep -c 'chat_id=' "$work/curl-argv.log"; }
+
+# --- stale heartbeat: one send, then rate-limited ---------------------------
+reset; mode observe
+rc=$(run HB_AGE=1500.73)
+expect "stale heartbeat exits 0" "$rc" 0
+expect "stale heartbeat → one send" "$(sends)" 1
+expect "message names the stale heartbeat" "$(grep -c 'heartbeat 1500 s old' "$work/curl-argv.log")" 1
+expect "reads the heartbeat with psql -tA" \
+  "$(grep -c "exec grw-postgres psql -U grw -d grw -tA -c select extract(epoch from now() - at) from ops_heartbeat where id='ops-manager'" "$work/docker.log")" 1
+expect "state file written" "$(grep -cE '^[0-9]+$' "$work/state/last")" 1
+rc=$(run HB_AGE=1800)
+expect "second run within 60 min → no send" "$(sends)" 1
+echo $(( $(date +%s) - 3601 )) > "$work/state/last"
+rc=$(run HB_AGE=1800)
+expect "run after 60 min → sends again" "$(sends)" 2
+
+# --- the token never in argv -------------------------------------------------
+expect "token never in curl argv" "$(grep -c "$TOKEN" "$work/curl-argv.log")" 0
+expect "token reaches curl on stdin (-K -)" "$(grep -c "url = https://api.telegram.org/bot$TOKEN/sendMessage" "$work/curl-stdin.log")" 2
+expect "curl reads config from stdin" "$(grep -c -- '-K -' "$work/curl-argv.log")" 2
+expect "token never printed" "$(cat "$work/stdout" "$work/stderr" | grep -c "$TOKEN")" 0
+
+# --- mode off / unknown / missing → silent, no checks ------------------------
+for m in off OFF garbage ""; do
+  reset; mode "$m"
+  rc=$(run HB_AGE=99999 DF_AVAIL=1)
+  expect "mode '$m' → exit 0" "$rc" 0
+  expect "mode '$m' → no send" "$(sends)" 0
+  expect "mode '$m' → database not queried" "$(wc -l < "$work/docker.log" | tr -d ' ')" 0
+  expect "mode '$m' → silent" "$(cat "$work/stdout" "$work/stderr")" ""
+done
+reset; printf 'FOO=bar\n' > "$apienv"
+rc=$(run HB_AGE=99999)
+expect "no OPS_MANAGER line → no send" "$(sends)" 0
+reset; rc=$(run HB_AGE=99999 API_ENV="$work/nope.env")
+expect "unreadable api.env → no send" "$(sends)" 0
+reset; printf 'OPS_MANAGER="on"  # live\n' > "$apienv"
+rc=$(run HB_AGE=99999)
+expect "quoted mode with comment ('on') is honoured" "$(sends)" 1
+
+# --- healthy → nothing --------------------------------------------------------
+reset; mode on
+rc=$(run HB_AGE=60)
+expect "healthy → exit 0" "$rc" 0
+expect "healthy → no send" "$(sends)" 0
+expect "healthy → no state file" "$([[ -e "$work/state/last" ]] && echo yes || echo no)" no
+
+# --- heartbeat missing ----------------------------------------------------------
+reset; mode on
+rc=$(run HB_AGE="")
+expect "no heartbeat row → one send" "$(sends)" 1
+expect "message says missing" "$(grep -c 'heartbeat missing' "$work/curl-argv.log")" 1
+reset; rc=$(run HB_FAIL=1)
+expect "database unreachable → one send" "$(sends)" 1
+
+# --- host-only contracts ---------------------------------------------------------
+reset; mode on
+rc=$(run DF_AVAIL=$((2 * 1024 * 1024 * 1024 - 1)))
+expect "disk free < 2 GB → one send" "$(sends)" 1
+expect "message names the disk" "$(grep -c 'disk free on / 2047 MB' "$work/curl-argv.log")" 1
+reset; rc=$(run DF_AVAIL=$((2 * 1024 * 1024 * 1024)))
+expect "disk free = 2 GB → no send" "$(sends)" 0
+
+reset; touch -d '27 hours ago' "$backups/grw-20261128T184525Z.dump"
+rc=$(run)
+expect "backup older than 26 h → one send" "$(sends)" 1
+expect "message names the backup" "$(grep -c 'last backup grw-20261128T184525Z.dump is 27 h old' "$work/curl-argv.log")" 1
+reset; touch -d '25 hours ago' "$backups/grw-20261128T184525Z.dump"
+rc=$(run)
+expect "backup 25 h old → no send" "$(sends)" 0
+reset; empty="$work/empty"; mkdir -p "$empty"
+rc=$(run BACKUP_DIR="$empty")
+expect "no backup file → one send" "$(sends)" 1
+reset; touch "$backups/grw-20261128T184525Z.dump"
+
+reset; rc=$(run HB_AGE=5000 DF_AVAIL=1)
+expect "several problems → still one send" "$(sends)" 1
+rc=$(run HB_AGE=5000 DF_AVAIL=1)
+expect "several problems, second run → rate-limited" "$(sends)" 1
+
+# --- send failures ----------------------------------------------------------------
+reset; rc=$(run HB_AGE=5000 CURL_FAIL=1)
+expect "failed send → exit 1" "$rc" 1
+expect "failed send → no state (retried next run)" "$([[ -e "$work/state/last" ]] && echo yes || echo no)" no
+reset; rc=$(run HB_AGE=5000 TELEGRAM_ALERT_BOT_TOKEN="")
+expect "no token → exit 1" "$rc" 1
+expect "no token → curl not called" "$(sends)" 0
+
+rm -rf "$work"
+if (( failures > 0 )); then echo "$failures FAILED"; exit 1; fi
+echo "all ops-watchdog tests passed"

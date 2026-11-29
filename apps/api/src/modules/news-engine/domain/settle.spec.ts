@@ -41,4 +41,13 @@ describe('settleEndOf (trading calendar)', () => {
     // eia 20:00 IST Wed, MCX still open at 22:00 → +2 h
     expect(iso(settleEndOf('eia_petroleum', new Date('2026-12-09T14:30:00Z'), clock, 'MCX'))).toBe('2026-12-09T16:30:00.000Z');
   });
+
+  it('all-day rows (results dated by day, stamped IST midnight) settle at the close of the session AFTER the event day', () => {
+    // results dated Thu 24 Dec (00:00 IST) → not Thu's own close → Mon 28 Dec close (Christmas Friday skipped)
+    expect(iso(settleEndOf('results', new Date('2026-12-23T18:30:00Z'), clock, 'NSE', true))).toBe('2026-12-28T10:00:00.000Z');
+    // dated Tue 1 Dec → Wed 2 Dec close
+    expect(iso(settleEndOf('results', new Date('2026-11-30T18:30:00Z'), clock, 'NSE', true))).toBe('2026-12-02T10:00:00.000Z');
+    // without the flag the same midnight stamp settles at that day's own close (callers without allDay keep today's behaviour)
+    expect(iso(settleEndOf('results', new Date('2026-11-30T18:30:00Z'), clock))).toBe('2026-12-01T10:00:00.000Z');
+  });
 });

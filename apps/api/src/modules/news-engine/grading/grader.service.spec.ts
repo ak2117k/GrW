@@ -53,8 +53,8 @@ describe('calendar helpers', () => {
     expect(settleEndFor(withMondayHoliday(), 'NSE', { kind: 'rbi_mpc', startsAt: ist('2026-12-04T10:00:00'), allDay: false })).toEqual(ist('2026-12-08T15:30:00'));
   });
 
-  it('results dated Christmas (Fri holiday) settle at Monday close', () => {
-    expect(settleEndFor(clock, 'NSE', { kind: 'results', startsAt: ist('2026-12-25T00:00:00'), allDay: true })).toEqual(ist('2026-12-28T15:30:00'));
+  it('N3: results dated 24 Dec (all-day) settle at the close of the session after the event day: Mon 28 Dec (Christmas Friday)', () => {
+    expect(settleEndFor(clock, 'NSE', { kind: 'results', startsAt: ist('2026-12-24T00:00:00'), allDay: true })).toEqual(ist('2026-12-28T15:30:00'));
   });
 
   it('+2 h settle outside the NSE session moves to the next session close; on MCX it stays', () => {
@@ -187,8 +187,8 @@ describe('GraderService.tick', () => {
     expect(r.graded).toBe(1);
     expect(h.grades[0]).toMatchObject({ viewId: 'v1', underlying: 'BANKNIFTY', kind: 'rates', horizonEnd: ist('2026-12-07T15:30:00'), moveAtr: 1.2, directionHit: true, backfilled: false });
     expect(h.grades[0].gradedAt).toEqual(ist('2026-12-07T16:00:00')); // graded_at = write time
-    // M1: the reference bar is the first one closing after the view, and may not be older than the view
-    expect(h.market.close15mAt).toHaveBeenCalledWith('BANKNIFTY', ist('2026-11-30T09:30:00'), ist('2026-11-29T15:20:00'));
+    // N2: event-linked → the reference is the last close at or before the view (Friday close for a Sunday view), leak-safe
+    expect(h.market.close15mAt).toHaveBeenCalledWith('BANKNIFTY', ist('2026-11-29T15:20:00'), ist('2026-11-22T15:20:00'));
     // daily ATR from the sessions before the story's IST day
     expect(h.market.dailyAtr).toHaveBeenCalledWith('BANKNIFTY', ist('2026-11-29T00:00:00'));
   });
@@ -346,6 +346,69 @@ describe('GraderService.tick', () => {
     expect(h.sources.tradesByIds).toHaveBeenCalledWith(['c']);
     expect(r.tradesRefreshed).toBe(1);
     expect(h.grades[1].tradePnl).toBe(-800);
+  });
+
+  it('N2: a non-event view keeps the next-bar reference (never a bar before the view)', async () => {
+    const h = harness({
+      threads: [thread()],
+      views: [{ id: 'v1', threadId: 't1', madeAt: ist('2026-12-01T10:07:00'), views: [tv('NIFTY', ist('2026-12-02T15:30:00'))] }],
+    });
+    await h.svc.tick(ist('2026-12-02T16:00:00'));
+    expect(h.market.close15mAt).toHaveBeenCalledWith('NIFTY', ist('2026-12-01T10:15:00'), ist('2026-12-01T10:07:00'));
+    expect(h.market.close15mAt).toHaveBeenCalledWith('NIFTY', ist('2026-12-02T15:30:00'), ist('2026-12-01T10:30:00'));
+  });
+
+  it('N1: a shrunk horizon is decided at its own gradeAt — both revisions graded, neither closed', async () => {
+    const h = harness({
+      threads: [thread()],
+      views: [
+        { id: 'long', threadId: 't1', madeAt: ist('2026-11-30T08:45:00'), views: [tv('BANKNIFTY', ist('2026-12-04T15:30:00'))] },
+        { id: 'short', threadId: 't1', madeAt: ist('2026-12-02T10:00:00'), views: [tv('BANKNIFTY', ist('2026-12-02T15:30:00'))] },
+      ],
+    });
+    await h.svc.tick(ist('2026-12-02T16:00:00'));
+    expect(h.grades.map((g) => g.viewId)).toEqual(['short']);
+    await h.svc.tick(ist('2026-12-04T16:00:00'));
+    expect(h.grades.map((g) => g.viewId)).toEqual(['short', 'long']);
+    expect(h.repo.markGradesComplete).not.toHaveBeenCalled();
+  });
+
+  it('N5: three revisions graded in one tick (gradeAt order, grades read fresh) — each trade attributed once', async () => {
+    const h = harness({
+      threads: [thread()],
+      views: [
+        { id: 'a', threadId: 't1', madeAt: ist('2026-11-30T09:00:00'), views: [tv('NIFTY', ist('2026-12-01T15:30:00'))] },
+        { id: 'c', threadId: 't1', madeAt: ist('2026-12-01T09:00:00'), views: [tv('NIFTY', ist('2026-12-03T15:30:00'))] },
+        { id: 'b', threadId: 't1', madeAt: ist('2026-12-01T08:00:00'), views: [tv('NIFTY', ist('2026-12-02T15:30:00'))] },
+      ],
+    });
+    const trades = [
+      { id: 'tA', at: ist('2026-11-30T11:00:00') },
+      { id: 'tB', at: ist('2026-12-02T11:00:00') },
+      { id: 'tC', at: ist('2026-12-03T11:00:00') },
+      { id: 'tLate', at: ist('2026-12-03T16:00:00') }, // after the last gradeAt: waits for a later grade
+    ];
+    h.sources.newsLeadTrades.mockImplementation(async (_t, _u, from, to, exclude) => {
+      const ids = trades.filter((x) => x.at > from && x.at <= to && !exclude.includes(x.id)).map((x) => x.id);
+      return ids.length ? { ids, netPnl: 100 * ids.length, closed: true } : null;
+    });
+    const r = await h.svc.tick(ist('2026-12-04T10:00:00'));
+    expect(r.graded).toBe(3);
+    const byView = Object.fromEntries(h.grades.map((g) => [g.viewId, g.paperTradeId]));
+    expect(byView).toEqual({ a: 'tA', b: 'tB', c: 'tC' });
+    const all = h.grades.flatMap((g) => (g.paperTradeId ?? '').split(',').filter(Boolean));
+    expect(new Set(all).size).toBe(all.length);
+    expect(all).not.toContain('tLate');
+  });
+
+  it('a thread whose only revisions are post-event closes them post-event (intended: nothing was called before it)', async () => {
+    const h = harness({
+      threads: [thread({ eventId: 'mpc', horizonEnd: ist('2026-12-07T15:30:00') })],
+      views: [{ id: 'v1', threadId: 't1', madeAt: ist('2026-12-04T10:30:00'), views: [tv('BANKNIFTY', ist('2026-12-07T15:30:00'))] }],
+    });
+    await h.svc.tick(ist('2026-12-07T16:00:00'));
+    expect(h.repo.markGradesComplete).toHaveBeenCalledWith('v1', 'post-event');
+    expect(h.repo.createGrade).not.toHaveBeenCalled();
   });
 
   it('a backfilled view is graded as backfilled (never counted by promotion)', async () => {

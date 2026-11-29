@@ -38,11 +38,17 @@ function nextSessionClose(clock: SessionClock, exchange: string, at: Date): Date
   return new Date(day.getTime() - IST_OFFSET_MS + (15 * 60 + 30) * 60_000);
 }
 
-export function settleEndOf(eventKind: string, startsAt: Date, clock?: SessionClock, exchange = 'NSE'): Date {
+/**
+ * `allDay` (optional, default false): a row dated by day only (company results, stamped IST midnight) may land at
+ * any time that day, so it settles at the close of the session AFTER the event's IST day, never that day's own close.
+ * Callers that do not pass it keep the timed behaviour.
+ */
+export function settleEndOf(eventKind: string, startsAt: Date, clock?: SessionClock, exchange = 'NSE', allDay = false): Date {
   const c = clockOrDefault(clock);
   if (HOUR_SETTLE.test(eventKind)) {
     const t = new Date(startsAt.getTime() + 2 * 3_600_000);
     return c.isOpen(exchange, t) ? t : nextSessionClose(c, exchange, t);
   }
+  if (allDay) return nextSessionClose(c, exchange, new Date(istMidnightOf(startsAt.getTime()) + 24 * 3_600_000));
   return nextSessionClose(c, exchange, startsAt);
 }

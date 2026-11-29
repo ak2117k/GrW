@@ -17,7 +17,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { isNewsKind, NEWS_KINDS, type NewsKindStatusRow } from '../domain/news-engine.types';
 import { NEWS_KIND_STATUS } from '../news-engine.tokens';
-import type { EvaluateResult, PromotionService } from './promotion';
+import type { EvaluateResult, LiveBarFacts, PromotionService } from './promotion';
 
 type ReqUser = { userId?: string; role?: string };
 
@@ -44,10 +44,11 @@ export class NewsEngineOwnerGuard implements CanActivate {
 }
 
 /**
- * POST /api/news-engine/kinds/:kind/approve-live — the owner's OK for a kind in `paper` to go live (Task 6), valid
- * only after the live-bar question went out on Telegram (the "awaiting owner OK" note). Stamps owner_ok_at and the
- * approver, then re-evaluates at once: the kind goes live only if its rolling record still clears the live bar.
- * Owner JWT only (global JwtAuthGuard, then NewsEngineOwnerGuard); a kind not awaiting an OK → 409.
+ * POST /api/news-engine/kinds/:kind/approve-live — the owner's OK for a kind in `paper` to go live (Task 6). Accepted
+ * whenever the live bar holds at that moment (whether or not the Telegram question went out); stamps owner_ok_at and
+ * the approver, then re-evaluates (promotes at once). The bar facts checked are returned either way; a kind not in
+ * paper, or whose live bar is not met (or waiting on open paper trades) → 409 with those facts.
+ * Owner JWT only (global JwtAuthGuard, then NewsEngineOwnerGuard).
  */
 @Controller('api/news-engine/kinds')
 @UseGuards(NewsEngineOwnerGuard)
@@ -56,10 +57,15 @@ export class KindStatusController {
 
   @Post(':kind/approve-live')
   @HttpCode(HttpStatus.OK)
-  async approveLive(@Param('kind') kind: string, @Req() req: { user?: ReqUser }): Promise<{ status: NewsKindStatusRow; result: EvaluateResult }> {
+  async approveLive(
+    @Param('kind') kind: string,
+    @Req() req: { user?: ReqUser },
+  ): Promise<{ status: NewsKindStatusRow; result: EvaluateResult; facts: LiveBarFacts }> {
     if (!isNewsKind(kind)) throw new BadRequestException(`unknown kind "${kind}" (one of ${NEWS_KINDS.join(', ')})`);
     const out = await this.promotion.approveLive(kind, new Date(), req.user?.userId ?? 'owner');
-    if (!out) throw new ConflictException(`kind "${kind}" is not awaiting an owner OK (only a paper kind whose live-bar question went out can be approved)`);
-    return out;
+    if (!out.approved) {
+      throw new ConflictException({ message: `kind "${kind}" cannot be approved for live: ${out.reason}`, reason: out.reason, facts: out.facts });
+    }
+    return { status: out.status, result: out.result, facts: out.facts };
   }
 }

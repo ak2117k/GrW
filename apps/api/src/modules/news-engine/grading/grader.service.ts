@@ -25,34 +25,42 @@ import { PromotionService, tradeIds } from './promotion';
  * When an underlying of a view is graded (all calendar math through the SessionClock of the underlying's exchange —
  * weekends, NSE/BSE holidays, MCX's own calendar):
  *  - hold = max(view horizonEnd, and for an event-linked thread: event + settle window and thread.horizonEnd).
- *    Settle = the shared settleEndOf (domain/settle.ts) on the underlying's exchange: cpi / nfp / eia +2 h (else the
- *    next session's close); every other kind the close of the next trading session after the event (MPC Fri 10:00
- *    → Mon 15:30 IST). Never graded before event + settle. An event-linked thread whose event cannot be read is held, and
- *    closed 'no-event' 5 days after the horizon.
- *  - reference = close of the first 15 m bar that closes after the view was made (the standard graded trade's
- *    entry); never a bar that ended before the view. gradeAt = max(hold, the close of the bar after the reference),
- *    so a horizon over a weekend/holiday still sees a session bar. Graded GRADE_DATA_LAG_MS after gradeAt.
+ *    Settle = the shared settleEndOf (domain/settle.ts) on the underlying's exchange, with the event row's allDay:
+ *    cpi / nfp / eia +2 h (else the next session's close); other kinds the close of the next trading session after
+ *    the event (MPC Fri 10:00 → Mon 15:30 IST); an all-day row the close of the session after the event day. Never
+ *    graded before event + settle. An event-linked thread whose event cannot be read is held, then closed 'no-event'
+ *    5 days after the horizon.
+ *  - reference price:
+ *      event-linked thread: the last 15 m close at or before the view was made (known then, so leak-safe), so an
+ *      overnight / after-hours event's gap is measured;
+ *      other threads: the close of the first 15 m bar that closes after the view (the standard graded trade's entry),
+ *      never a bar that ended before the view.
+ *    gradeAt = max(hold, the close of the next bar after the reference), so a horizon over a weekend/holiday still
+ *    sees a session bar. Graded GRADE_DATA_LAG_MS after gradeAt.
  *
- * Revision in force (controller ruling, round 2), per underlying, same backfilled flag:
- *  - event-linked thread: the newest revision made BEFORE the event starts; a revision made at/after the event start
- *    is closed 'post-event' (it could see the outcome);
- *  - other threads: the newest revision made at least one trading session (the exchange's session length, counted
- *    in session time) before gradeAt; when none is that old, the newest one made before gradeAt.
- *  Older (or too-young) revisions are closed 'superseded' as soon as that is certain — before their own hold ends —
- *  and a held view's due time is pushed to when it can next be graded (repo.deferView), so held views do not fill
- *  the viewsDue page. No view stays open forever: 'bad-horizon' (unparseable horizonEnd), 'no-data' (prices / ATR
- *  missing 5 days after gradeAt), 'calendar-gap' (no session found, 10 days after the horizon), 'no-event',
- *  'no-thread'.
+ * Revision in force (controller rulings), per (thread, underlying, backfilled), decided ONCE per gradeAt among the
+ * revisions gradable at that gradeAt (unresolved, same gradeAt) — so it never closes all of them:
+ *  - event-linked thread: the newest of them made BEFORE the event start; a revision made at/after the event start is
+ *    closed 'post-event' (it could see the outcome). A thread whose only revisions are post-event therefore closes
+ *    them all 'post-event' — intended: nothing was called before the event.
+ *  - other threads: the newest of them made at least one trading session (the exchange's session length, counted in
+ *    session time) before gradeAt; when none is that old, the newest of them.
+ *  The others are closed 'superseded' (also early, before the hold ends, when a newer revision of the same gradeAt
+ *  is already eligible). A revision with a different (e.g. shrunk) horizon has its own gradeAt and is decided at it.
+ *  Grading runs in gradeAt order inside a tick and reads grades fresh, so a second revision of the same gradeAt is
+ *  seen as already decided. A held view's due time is pushed to when it can next be graded (repo.deferView). No view
+ *  stays open forever: 'bad-horizon', 'no-data' (prices / ATR missing 5 days after gradeAt), 'calendar-gap' (no
+ *  session, 10 days after the horizon), 'no-event', 'no-thread'.
  *
  * Grade: move = (close@gradeAt − close@reference) / DAILY ATR14 from the sessions before the story's IST day
  * (thread.firstSeen; the same yardstick as MarketCheckService). The ±0.3 band is in daily ATRs: |move| ≤ 0.3 → in
  * band, directionHit null; else hit = the move's sign matches the call. graded_at = when the row is written (never
  * the horizon end: history/backfill leak safety); horizon_end = the gradeAt instant measured.
  *
- * Trade P&L: every NEWS_LEAD paper trade of the thread on that underlying, over the whole thread (from firstSeen, or
- * from the previous grade's gradeAt for the same thread + underlying), each trade attributed to one grade only.
- * paper_trade_id stores every attributed id, comma-joined; trade_pnl = Σ (pnl − fees) once all are closed (filled
- * in on a later tick while any is open).
+ * Trade P&L: every NEWS_LEAD PAPER trade of the thread on that underlying (Task 7 brands only the paper path), from the
+ * thread's first sighting, in windows (previous grade's gradeAt, this gradeAt] — a trade opened after the last graded
+ * gradeAt waits for the next grade — each trade attributed to one grade only. paper_trade_id stores every attributed
+ * id, comma-joined; trade_pnl = Σ (pnl − fees) once all are closed (filled in on a later tick while any is open).
  */
 
 export const GRADE_BAND_ATR = 0.3;
@@ -169,7 +177,7 @@ export function oneSessionBefore(clock: SessionClock, exchange: string, at: Date
 
 /** Event + settle window on the underlying exchange's calendar: the shared settleEndOf (domain/settle.ts). */
 export function settleEndFor(clock: SessionClock, exchange: string, event: GradeEvent): Date | null {
-  return settleEndOf(event.kind, event.startsAt, clock, exchange);
+  return settleEndOf(event.kind, event.startsAt, clock, exchange, event.allDay);
 }
 
 export interface GradeMove {
@@ -201,12 +209,34 @@ export interface GradeTickResult {
 type Outcome = { kind: 'graded' } | { kind: 'held'; until: number } | { kind: 'close'; reason: string };
 type EventRead = { event: GradeEvent | null; failed: boolean };
 
+/** When and against what one (view, underlying) is graded. */
+interface Timing {
+  ex: 'NSE' | 'BSE' | 'MCX';
+  event: GradeEvent | null;
+  /** Price lookup for the reference: close15mAt(u, refAt, refNotBefore). */
+  refAt: Date;
+  refNotBefore: Date;
+  /** The first bar after the reference: the p1 bar may not be older than it. */
+  afterRef: Date;
+  gradeAt: Date;
+}
+
+interface Entry {
+  view: NewsThreadViewRow;
+  tv: ThreadView;
+  thread: NewsThreadRow;
+  timing: Timing;
+}
+
 interface TickCtx {
   thread(id: string): Promise<NewsThreadRow | null>;
   revisions(threadId: string): Promise<NewsThreadViewRow[]>;
   event(id: string): Promise<EventRead>;
-  grades(viewId: string): Promise<NewsViewGradeRow[]>;
+  /** Views closed during this tick (the memoised revisions do not see it). */
+  closed: Set<string>;
 }
+
+const REF_LOOKBACK_MS = 7 * DAY_MS;
 
 /** Token NEWS_GRADER. Cron every 15 min (`news-engine-grade`); Task 10 mounts it only when NEWS_ENGINE ≠ off. */
 @Injectable()
@@ -246,7 +276,7 @@ export class GraderService {
         if (!m.has(k)) m.set(k, f());
         return m.get(k) as Promise<T>;
       };
-      const [threads, revisions, events, grades] = [new Map(), new Map(), new Map(), new Map()];
+      const [threads, revisions, events] = [new Map(), new Map(), new Map()];
       const ctx: TickCtx = {
         thread: (id) => memo(threads, id, () => this.repo.getThread(id)),
         revisions: (id) => memo(revisions, id, () => this.repo.viewsOf(id)),
@@ -260,19 +290,79 @@ export class GraderService {
               },
             ),
           ),
-        grades: (viewId) => memo(grades, viewId, () => this.repo.gradesOf(viewId)),
+        closed: new Set<string>(),
       };
+
+      // Phase 1: when each due entry can be graded (or why not).
+      const plans: Array<{ view: NewsThreadViewRow; notYet: number[]; bad: boolean; outcomes: Map<ThreadView, Outcome> }> = [];
+      const ready: Entry[] = [];
       for (const { view, due } of await this.repo.viewsDue(now)) {
         try {
-          const r = await this.gradeView(view, due, now, ctx);
-          res.graded += r.graded;
-          res.held += r.held;
-          res.closed += r.closed ? 1 : 0;
+          const thread = await ctx.thread(view.threadId);
+          if (!thread) {
+            await this.repo.markGradesComplete(view.id, 'no-thread');
+            ctx.closed.add(view.id);
+            res.closed++;
+            continue;
+          }
+          const badOnes = view.views.filter((v) => !Number.isFinite(Date.parse(v.horizonEnd)));
+          for (const b of badOnes) this.logger.warn(`[news-engine] view ${view.id} ${b.underlying}: unparseable horizonEnd ${JSON.stringify(b.horizonEnd)}`);
+          const notYet = view.views.map((v) => Date.parse(v.horizonEnd)).filter((t) => Number.isFinite(t) && t > now.getTime());
+          const plan = { view, notYet, bad: badOnes.length > 0, outcomes: new Map<ThreadView, Outcome>() };
+          plans.push(plan);
+          for (const tv of due) {
+            const t = await this.timingOf(view, tv, thread, now, ctx);
+            if ('kind' in t) {
+              plan.outcomes.set(tv, t);
+              continue;
+            }
+            const early = await this.earlySuperseded(view, tv, t, now, ctx);
+            if (early) plan.outcomes.set(tv, { kind: 'close', reason: early });
+            else if (now.getTime() < t.gradeAt.getTime() + GRADE_DATA_LAG_MS) plan.outcomes.set(tv, { kind: 'held', until: t.gradeAt.getTime() + GRADE_DATA_LAG_MS });
+            else ready.push({ view, tv, thread, timing: t });
+          }
         } catch (err) {
           res.errors++;
-          this.logger.warn(`[news-engine] grading view ${view.id} failed: ${err instanceof Error ? err.message : String(err)}`);
+          this.logger.warn(`[news-engine] planning view ${view.id} failed: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
+
+      // Phase 2: decide and grade in gradeAt order (trade windows and same-gradeAt decisions depend on it).
+      ready.sort((a, b) => a.timing.gradeAt.getTime() - b.timing.gradeAt.getTime() || a.view.revision - b.view.revision);
+      for (const e of ready) {
+        const plan = plans.find((p) => p.view.id === e.view.id);
+        try {
+          const o = await this.resolve(e, now, ctx);
+          plan?.outcomes.set(e.tv, o);
+          if (o.kind === 'graded') res.graded++;
+        } catch (err) {
+          res.errors++;
+          plan?.outcomes.set(e.tv, { kind: 'held', until: now.getTime() + RETRY_MS });
+          this.logger.warn(`[news-engine] grading view ${e.view.id} ${e.tv.underlying} failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
+      // Phase 3: close a view once nothing in it can still be graded; else push its due time.
+      for (const p of plans) {
+        try {
+          const outs = [...p.outcomes.values()];
+          const holds = outs.flatMap((o) => (o.kind === 'held' ? [o.until] : []));
+          res.held += holds.length;
+          const reasons = [...new Set([...outs.flatMap((o) => (o.kind === 'close' ? [o.reason] : [])), ...(p.bad ? ['bad-horizon'] : [])])];
+          if (p.notYet.length === 0 && holds.length === 0 && reasons.length > 0) {
+            await this.repo.markGradesComplete(p.view.id, reasons.join(','));
+            ctx.closed.add(p.view.id);
+            res.closed++;
+            continue;
+          }
+          const next = Math.min(...holds, ...p.notYet);
+          if (Number.isFinite(next) && next > now.getTime()) await this.repo.deferView(p.view.id, new Date(next));
+        } catch (err) {
+          res.errors++;
+          this.logger.warn(`[news-engine] closing view ${p.view.id} failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
       res.tradesRefreshed = await this.refreshTradePnl(now).catch(() => 0);
       for (const kind of NEWS_KINDS) {
         await this.promotion.evaluate(kind, now).catch((err) => {
@@ -286,38 +376,11 @@ export class GraderService {
     }
   }
 
-  private async gradeView(view: NewsThreadViewRow, due: ThreadView[], now: Date, ctx: TickCtx): Promise<{ graded: number; held: number; closed: boolean }> {
-    const thread = await ctx.thread(view.threadId);
-    if (!thread) {
-      await this.repo.markGradesComplete(view.id, 'no-thread');
-      return { graded: 0, held: 0, closed: true };
-    }
-    const bad = view.views.filter((v) => !Number.isFinite(Date.parse(v.horizonEnd)));
-    for (const b of bad) this.logger.warn(`[news-engine] view ${view.id} ${b.underlying}: unparseable horizonEnd ${JSON.stringify(b.horizonEnd)}`);
-    const notYet = view.views.map((v) => Date.parse(v.horizonEnd)).filter((t) => Number.isFinite(t) && t > now.getTime());
-
-    const outcomes: Outcome[] = [];
-    for (const tv of due) outcomes.push(await this.gradeOne(view, tv, thread, now, ctx));
-
-    const graded = outcomes.filter((o) => o.kind === 'graded').length;
-    const holds = outcomes.flatMap((o) => (o.kind === 'held' ? [o.until] : []));
-    const reasons = [...new Set([...outcomes.flatMap((o) => (o.kind === 'close' ? [o.reason] : [])), ...(bad.length ? ['bad-horizon'] : [])])];
-    if (notYet.length === 0 && holds.length === 0 && reasons.length > 0) {
-      await this.repo.markGradesComplete(view.id, reasons.join(','));
-      return { graded, held: 0, closed: true };
-    }
-    const next = Math.min(...holds, ...notYet);
-    if (Number.isFinite(next) && next > now.getTime()) await this.repo.deferView(view.id, new Date(next));
-    return { graded, held: holds.length, closed: false };
-  }
-
-  private async gradeOne(view: NewsThreadViewRow, tv: ThreadView, thread: NewsThreadRow, now: Date, ctx: TickCtx): Promise<Outcome> {
+  /** gradeAt and the reference of one (view, underlying), or why it cannot be timed yet. */
+  private async timingOf(view: NewsThreadViewRow, tv: ThreadView, thread: NewsThreadRow, now: Date, ctx: TickCtx): Promise<Timing | Outcome> {
     const t = now.getTime();
     const horizon = Date.parse(tv.horizonEnd);
-    const retry: Outcome = { kind: 'held', until: t + RETRY_MS };
     const ex = exchangeOfUnderlying(tv.underlying);
-
-    // Event + settle hold.
     const holds = [horizon];
     let event: GradeEvent | null = null;
     if (thread.eventId) {
@@ -327,7 +390,7 @@ export class GraderService {
           this.logger.warn(`[news-engine] view ${view.id} ${tv.underlying}: event ${thread.eventId} ${read.failed ? 'unreadable' : 'missing'} 5 days after the horizon: closed no-event`);
           return { kind: 'close', reason: 'no-event' };
         }
-        return retry;
+        return { kind: 'held', until: t + RETRY_MS };
       }
       event = read.event;
       if (thread.horizonEnd) holds.push(thread.horizonEnd.getTime());
@@ -335,47 +398,93 @@ export class GraderService {
       if (!settle) return this.calendarGap(view, tv, horizon, t);
       holds.push(settle.getTime());
     }
+    if (event) {
+      // Leak-safe reference known when the view was made: the last close at or before it (gaps after it count).
+      const afterRef = nextBarCloseAfter(this.clock, ex, view.madeAt);
+      if (!afterRef) return this.calendarGap(view, tv, horizon, t);
+      return { ex, event, refAt: view.madeAt, refNotBefore: new Date(view.madeAt.getTime() - REF_LOOKBACK_MS), afterRef, gradeAt: new Date(Math.max(...holds, afterRef.getTime())) };
+    }
     const reference = nextBarCloseAfter(this.clock, ex, view.madeAt);
     const afterRef = reference ? nextBarCloseAfter(this.clock, ex, reference) : null;
     if (!reference || !afterRef) return this.calendarGap(view, tv, horizon, t);
-    const gradeAt = new Date(Math.max(...holds, afterRef.getTime()));
+    return { ex, event: null, refAt: reference, refNotBefore: view.madeAt, afterRef, gradeAt: new Date(Math.max(...holds, afterRef.getTime())) };
+  }
 
-    // Revision in force (decided before the time hold, so a superseded revision is closed early).
-    const revs = (await ctx.revisions(view.threadId)).filter((r) => r.backfilled === view.backfilled && r.views.some((x) => x.underlying === tv.underlying));
-    if (event) {
-      const start = event.startsAt.getTime();
-      if (view.madeAt.getTime() >= start) return { kind: 'close', reason: 'post-event' };
-      const newer = revs.some((r) => r.revision > view.revision && r.madeAt.getTime() < start);
-      if (newer) return { kind: 'close', reason: 'superseded' };
-    } else {
-      const cutoff = oneSessionBefore(this.clock, ex, gradeAt);
-      const old = cutoff ? revs.filter((r) => r.madeAt.getTime() <= cutoff.getTime()) : [];
-      if (old.length) {
-        if (newestOf(old)?.id !== view.id) return { kind: 'close', reason: 'superseded' };
-      } else if (t >= gradeAt.getTime()) {
-        // Fallback: none is a session old — the newest one made before gradeAt (final once gradeAt has passed).
-        const inForce = newestOf(revs.filter((r) => r.madeAt.getTime() <= gradeAt.getTime()));
-        if (inForce && inForce.id !== view.id) return { kind: 'close', reason: 'superseded' };
-      }
+  /** The thread's revisions calling `u` with the same backfilled flag, each with its timing (when timeable). */
+  private async group(view: NewsThreadViewRow, u: string, thread: NewsThreadRow, now: Date, ctx: TickCtx): Promise<Array<{ r: NewsThreadViewRow; tv: ThreadView; timing: Timing | null }>> {
+    const revs = (await ctx.revisions(view.threadId)).filter((r) => r.backfilled === view.backfilled);
+    const out: Array<{ r: NewsThreadViewRow; tv: ThreadView; timing: Timing | null }> = [];
+    for (const r of revs) {
+      const tv = r.views.find((x) => x.underlying === u && Number.isFinite(Date.parse(x.horizonEnd)));
+      if (!tv) continue;
+      const t = await this.timingOf(r, tv, thread, now, ctx);
+      out.push({ r, tv, timing: 'kind' in t ? null : t });
     }
+    return out;
+  }
 
-    if (t < gradeAt.getTime() + GRADE_DATA_LAG_MS) return { kind: 'held', until: gradeAt.getTime() + GRADE_DATA_LAG_MS };
+  /** Certain before the hold ends: a revision made at/after the event, or a newer eligible one at the same gradeAt. */
+  private async earlySuperseded(view: NewsThreadViewRow, tv: ThreadView, t: Timing, now: Date, ctx: TickCtx): Promise<string | null> {
+    if (t.event && view.madeAt.getTime() >= t.event.startsAt.getTime()) return 'post-event';
+    const thread = (await ctx.thread(view.threadId)) as NewsThreadRow;
+    const g = t.gradeAt.getTime();
+    const limit = t.event ? t.event.startsAt.getTime() - 1 : (oneSessionBefore(this.clock, t.ex, t.gradeAt)?.getTime() ?? -Infinity);
+    const peers = await this.group(view, tv.underlying, thread, now, ctx);
+    const newer = peers.some(
+      (p) => p.r.id !== view.id && !ctx.closed.has(p.r.id) && !p.r.gradesComplete && p.r.revision > view.revision && p.timing?.gradeAt.getTime() === g && p.r.madeAt.getTime() <= limit,
+    );
+    return newer ? 'superseded' : null;
+  }
 
+  /** Decide the revision in force for this entry's (thread, underlying, gradeAt) and grade it if it is this one. */
+  private async resolve(e: Entry, now: Date, ctx: TickCtx): Promise<Outcome> {
+    const { view, tv, thread, timing } = e;
+    const g = timing.gradeAt.getTime();
+    const peers = await this.group(view, tv.underlying, thread, now, ctx);
+    // Fresh grades (never cached in a tick): an earlier entry of this tick may have graded a peer just now.
+    const gradesBy = new Map<string, NewsViewGradeRow | undefined>();
+    for (const p of peers) gradesBy.set(p.r.id, (await this.repo.gradesOf(p.r.id)).find((x) => x.underlying === tv.underlying));
+    // Already decided at this gradeAt (a peer graded at the same instant): this one is superseded.
+    if (peers.some((p) => p.r.id !== view.id && gradesBy.get(p.r.id)?.horizonEnd.getTime() === g)) return { kind: 'close', reason: 'superseded' };
+    const epoch = peers.filter(
+      (p) => p.r.id === view.id || (!gradesBy.get(p.r.id) && !ctx.closed.has(p.r.id) && !p.r.gradesComplete && p.timing?.gradeAt.getTime() === g),
+    );
+    let chosen: NewsThreadViewRow | null;
+    if (timing.event) {
+      const start = timing.event.startsAt.getTime();
+      if (view.madeAt.getTime() >= start) return { kind: 'close', reason: 'post-event' };
+      chosen = newestOf(epoch.filter((p) => p.r.madeAt.getTime() < start).map((p) => p.r));
+    } else {
+      const cutoff = oneSessionBefore(this.clock, timing.ex, timing.gradeAt);
+      const old = cutoff ? epoch.filter((p) => p.r.madeAt.getTime() <= cutoff.getTime()).map((p) => p.r) : [];
+      chosen = newestOf(old.length ? old : epoch.map((p) => p.r));
+    }
+    if (chosen && chosen.id !== view.id) return { kind: 'close', reason: 'superseded' };
+    return this.grade(e, now, peers.map((p) => p.r), gradesBy);
+  }
+
+  private async grade(e: Entry, now: Date, peers: NewsThreadViewRow[], gradesBy: Map<string, NewsViewGradeRow | undefined>): Promise<Outcome> {
+    const { view, tv, thread, timing } = e;
+    const t = now.getTime();
     const [p0, p1, atr] = await Promise.all([
-      this.market.close15mAt(tv.underlying, reference, view.madeAt).catch(() => null),
-      this.market.close15mAt(tv.underlying, gradeAt, afterRef).catch(() => null),
+      this.market.close15mAt(tv.underlying, timing.refAt, timing.refNotBefore).catch(() => null),
+      this.market.close15mAt(tv.underlying, timing.gradeAt, timing.afterRef).catch(() => null),
       this.market.dailyAtr(tv.underlying, new Date(istMidnight(thread.firstSeen.getTime()))).catch(() => null),
     ]);
     const ok = (x: number | null): x is number => x !== null && Number.isFinite(x) && x > 0;
     if (!ok(p0) || !ok(p1) || !ok(atr)) {
-      if (t > gradeAt.getTime() + GRADE_NO_DATA_GIVEUP_MS) {
-        this.logger.warn(`[news-engine] view ${view.id} ${tv.underlying}: no price/ATR (p0=${p0}, p1=${p1}, atr=${atr}) 5 days after ${gradeAt.toISOString()}: closed no-data`);
+      if (t > timing.gradeAt.getTime() + GRADE_NO_DATA_GIVEUP_MS) {
+        this.logger.warn(`[news-engine] view ${view.id} ${tv.underlying}: no price/ATR (p0=${p0}, p1=${p1}, atr=${atr}) 5 days after ${timing.gradeAt.toISOString()}: closed no-data`);
         return { kind: 'close', reason: 'no-data' };
       }
-      return retry;
+      return { kind: 'held', until: t + RETRY_MS };
     }
     const move = gradeMove(tv.direction, p0, p1, atr);
-    const trades = await this.tradesFor(view, tv.underlying, thread, gradeAt, revs, ctx).catch(() => null);
+    const others = peers.filter((r) => r.id !== view.id).flatMap((r) => (gradesBy.get(r.id) ? [gradesBy.get(r.id) as NewsViewGradeRow] : []));
+    const used = others.flatMap((g) => tradeIds(g.paperTradeId));
+    const prev = others.map((g) => g.horizonEnd.getTime()).filter((x) => x < timing.gradeAt.getTime());
+    const from = new Date(Math.max(thread.firstSeen.getTime() - 1, ...prev));
+    const trades = await this.sources.newsLeadTrades(thread.id, tv.underlying, from, timing.gradeAt, used).catch(() => null);
     await this.repo.createGrade({
       viewId: view.id,
       underlying: tv.underlying,
@@ -383,7 +492,7 @@ export class GraderService {
       direction: tv.direction,
       probability: tv.probability,
       gradedAt: now,
-      horizonEnd: gradeAt,
+      horizonEnd: timing.gradeAt,
       directionHit: move.directionHit,
       moveAtr: move.moveAtr,
       inBand: move.inBand,
@@ -400,15 +509,6 @@ export class GraderService {
       return { kind: 'close', reason: 'calendar-gap' };
     }
     return { kind: 'held', until: t + DAY_MS };
-  }
-
-  /** The thread's NEWS_LEAD trades on this underlying since the previous grade (or firstSeen), each counted once. */
-  private async tradesFor(view: NewsThreadViewRow, underlying: string, thread: NewsThreadRow, gradeAt: Date, revs: NewsThreadViewRow[], ctx: TickCtx): Promise<NewsLeadTrades | null> {
-    const others = (await Promise.all(revs.filter((r) => r.id !== view.id).map((r) => ctx.grades(r.id)))).flat().filter((g) => g.underlying === underlying);
-    const used = others.flatMap((g) => tradeIds(g.paperTradeId));
-    const prev = others.map((g) => g.horizonEnd.getTime()).filter((x) => x < gradeAt.getTime());
-    const from = new Date(Math.max(thread.firstSeen.getTime() - 1, ...prev));
-    return this.sources.newsLeadTrades(thread.id, underlying, from, gradeAt, used);
   }
 
   /** Grades whose NEWS_LEAD paper trades were still open when graded: fill the P&L once all are closed. */

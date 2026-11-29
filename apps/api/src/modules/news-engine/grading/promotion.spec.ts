@@ -3,6 +3,7 @@ import type { NewsKindStatusRow, NewsViewGradeRow } from '../domain/news-engine.
 import {
   awaitingSince,
   bucketsCalibrated,
+  liveBarOf,
   decidePromotion,
   kindRecord,
   meetsLiveBar,
@@ -107,6 +108,7 @@ describe('promotion bars', () => {
 
 describe('decidePromotion', () => {
   const ready = () => kindRecord(withTrades(calibrated30(), 100));
+  const fresh = { stale: false, freshGrades: 99 };
 
   it('context → paper with a Telegram line whose key names the transition', () => {
     const d = decidePromotion(status(), kindRecord(batch(10, 0.7, 8)), NOW);
@@ -114,19 +116,24 @@ describe('decidePromotion', () => {
     expect(d.alert?.key).toBe(`news-engine:kind:rates:context->paper:${NOW.getTime()}`);
   });
 
-  it('paper meeting the live bar asks the owner; the awaiting note is only written if Telegram accepted (ask.noteIfSent)', () => {
+  it('N4b: the live bar met writes the awaiting note at once (asked=no) and asks; asked=yes stops the asking', () => {
     const d = decidePromotion(status({ state: 'paper', stored: true }), ready(), NOW);
     expect(d.state).toBe('paper');
-    expect(d.note).toBeNull();
+    expect(awaitingSince(d.note)).toEqual(NOW);
+    expect(d.note).toContain('asked=no');
     expect(d.ask?.text).toContain('approve-live');
-    expect(awaitingSince(d.ask?.noteIfSent ?? null)).toEqual(NOW);
-    const again = decidePromotion(status({ state: 'paper', stored: true, note: d.ask!.noteIfSent }), ready(), NOW);
-    expect(again.ask).toBeNull();
+    expect(d.ask?.noteIfSent).toContain('asked=yes');
+    // not yet accepted by Telegram: asked again next tick, same awaiting time
+    const retry = decidePromotion(status({ state: 'paper', stored: true, note: d.note }), ready(), new Date(NOW.getTime() + 900_000));
+    expect(retry.note).toBe(d.note);
+    expect(retry.ask).not.toBeNull();
+    const done = decidePromotion(status({ state: 'paper', stored: true, note: d.ask!.noteIfSent }), ready(), NOW);
+    expect(done.ask).toBeNull();
   });
 
   it('M2: an owner OK counts only if given after the awaiting note', () => {
     const asked = new Date('2026-12-05T00:00:00Z');
-    const note = `awaiting owner OK since ${asked.toISOString()}`;
+    const note = `awaiting owner OK since ${asked.toISOString()}; asked=yes`;
     const early = decidePromotion(status({ state: 'paper', stored: true, note, ownerOkAt: new Date('2026-12-04T00:00:00Z') }), ready(), NOW);
     expect(early.state).toBe('paper');
     const ok = decidePromotion(
@@ -138,21 +145,45 @@ describe('decidePromotion', () => {
     expect(ok.note).toContain('by u1');
   });
 
-  it('demotion: live → paper clears the OK; paper → context', () => {
-    const live = decidePromotion(status({ state: 'live', ownerOkAt: NOW, stored: true }), kindRecord(withTrades(calibrated30(), -10)), NOW);
+  it('N4: open paper trades mean wait — no promotion, no demotion, the awaiting note and OK untouched', () => {
+    const open = kindRecord([...withTrades(calibrated30().slice(0, 5), 100), ...withTrades(calibrated30().slice(5, 6), null, true), ...calibrated30().slice(6)]);
+    expect(liveBarOf(open)).toBe('wait');
+    const note = 'awaiting owner OK since 2026-12-05T00:00:00.000Z; asked=yes';
+    const d = decidePromotion(status({ state: 'paper', stored: true, note, ownerOkAt: null }), open, NOW);
+    expect(d).toMatchObject({ state: 'paper', changed: false, clearOwnerOk: false, note, ask: null });
+    // a real break (calibration gone) clears the question
+    const broken = decidePromotion(status({ state: 'paper', stored: true, note }), kindRecord(withTrades(batch(30, 0.85, 22), 100)), NOW);
+    expect(broken.note).toBeNull();
+  });
+
+  it('a live kind is re-checked on calibration only (its leads are real trades, not paper P&L)', () => {
+    const noPaper = kindRecord(calibrated30());
+    expect(decidePromotion(status({ state: 'live', stored: true, ownerOkAt: NOW }), noPaper, NOW)).toMatchObject({ state: 'live', changed: false });
+    const openOnly = kindRecord(withTrades(calibrated30(), null, true));
+    expect(decidePromotion(status({ state: 'live', stored: true }), openOnly, NOW).state).toBe('live');
+  });
+
+  it('demotion: live → paper on a calibration break clears the OK; paper → context', () => {
+    const live = decidePromotion(status({ state: 'live', ownerOkAt: NOW, stored: true }), kindRecord(batch(30, 0.85, 18)), NOW);
     expect(live).toMatchObject({ state: 'paper', changed: true, clearOwnerOk: true });
     expect(live.alert?.text).toContain('DEMOTED');
     const paper = decidePromotion(status({ state: 'paper', stored: true }), kindRecord(batch(30, 0.8, 12)), NOW);
     expect(paper).toMatchObject({ state: 'context', changed: true, clearOwnerOk: true });
   });
 
-  it('M6: stale (no grade for 15 trading days) demotes one step', () => {
-    expect(decidePromotion(status({ state: 'live', stored: true }), ready(), NOW, true)).toMatchObject({ state: 'paper', changed: true });
-    expect(decidePromotion(status({ state: 'paper', stored: true }), ready(), NOW, true)).toMatchObject({ state: 'context', changed: true });
+  it('M6: stale demotes one step; afterwards the same record needs ≥ 5 new grades before promoting / asking', () => {
+    const stale = { stale: true, freshGrades: 0 };
+    const fromLive = decidePromotion(status({ state: 'live', stored: true }), ready(), NOW, stale);
+    expect(fromLive).toMatchObject({ state: 'paper', changed: true });
+    expect(decidePromotion(status({ state: 'paper', stored: true }), ready(), NOW, stale)).toMatchObject({ state: 'context', changed: true });
+    const again = decidePromotion(status({ state: 'paper', stored: true, note: fromLive.note }), ready(), NOW, { stale: false, freshGrades: 4 });
+    expect(again.ask).toBeNull();
+    expect(decidePromotion(status({ state: 'paper', stored: true, note: fromLive.note }), ready(), NOW, { stale: false, freshGrades: 5 }).ask).not.toBeNull();
+    expect(decidePromotion(status({ state: 'context', stored: true, note: fromLive.note }), kindRecord(batch(10, 0.7, 8)), NOW, { stale: false, freshGrades: 2 }).changed).toBe(false);
   });
 
   it('live keeps live while the bar holds', () => {
-    expect(decidePromotion(status({ state: 'live', stored: true }), ready(), NOW)).toMatchObject({ state: 'live', changed: false, alert: null });
+    expect(decidePromotion(status({ state: 'live', stored: true }), ready(), NOW, fresh)).toMatchObject({ state: 'live', changed: false, alert: null });
   });
 });
 
@@ -166,6 +197,7 @@ describe('tradingDaysBetween', () => {
   });
 });
 
+
 describe('PromotionService', () => {
   /** In-memory news_kind_status with the repository's compare-and-set semantics. */
   const make = (st: NewsKindStatusRow, grades: NewsViewGradeRow[], alertOk = true) => {
@@ -175,10 +207,6 @@ describe('PromotionService', () => {
     const repo = {
       kindStatus: jest.fn(async () => ({ ...current })),
       listGrades: jest.fn(async () => grades),
-      upsertKindStatus: jest.fn(async (_k: string, patch: Partial<NewsKindStatusRow>) => {
-        current = { ...current, ...patch, stored: true };
-        return current;
-      }),
       casKindStatus: jest.fn(async (_k: string, exp: NewsKindStatusRow, patch: Partial<NewsKindStatusRow>) => {
         const h = hooks.beforeCas;
         hooks.beforeCas = undefined;
@@ -192,6 +220,7 @@ describe('PromotionService', () => {
     const alert = jest.fn(async () => alertOk);
     return { svc: new PromotionService(repo as never, alert, makeSentinelClock('')), repo, alert, get: () => current, hooks };
   };
+  const readyGrades = () => withTrades(calibrated30(), 100).map((x) => ({ ...x, gradedAt: NOW }));
 
   it('evaluate reads live-made grades only and stores the record', async () => {
     const { svc, repo, alert } = make(status(), batch(10, 0.7, 8, { gradedAt: NOW }));
@@ -208,29 +237,30 @@ describe('PromotionService', () => {
     expect(repo.casKindStatus).not.toHaveBeenCalled();
   });
 
-  it('I7: the awaiting note is written only when Telegram accepted the question', async () => {
-    const g = withTrades(calibrated30(), 100).map((x) => ({ ...x, gradedAt: NOW }));
-    const failed = make(status({ state: 'paper', stored: true, since: new Date('2026-12-01T00:00:00Z') }), g, false);
+  it('N4b: the awaiting note is written even when Telegram refused; asked=yes only once it accepted', async () => {
+    const failed = make(status({ state: 'paper', stored: true, since: new Date('2026-12-01T00:00:00Z') }), readyGrades(), false);
     await failed.svc.evaluate('rates', NOW);
     expect(failed.alert).toHaveBeenCalledTimes(1);
-    expect(failed.get().note).toBeNull();
+    expect(awaitingSince(failed.get().note)).toEqual(NOW);
+    expect(failed.get().note).toContain('asked=no');
+    await failed.svc.evaluate('rates', new Date(NOW.getTime() + 900_000)); // retried next tick
+    expect(failed.alert).toHaveBeenCalledTimes(2);
+    expect(awaitingSince(failed.get().note)).toEqual(NOW);
 
-    const sent = make(status({ state: 'paper', stored: true, since: new Date('2026-12-01T00:00:00Z') }), g, true);
+    const sent = make(status({ state: 'paper', stored: true, since: new Date('2026-12-01T00:00:00Z') }), readyGrades(), true);
     await sent.svc.evaluate('rates', NOW);
-    expect(awaitingSince(sent.get().note)).toEqual(NOW);
+    expect(sent.get().note).toContain('asked=yes');
   });
 
   it('I1: approveLive landing between evaluate’s read and write is not overwritten (CAS retry keeps the OK)', async () => {
     const asked = new Date('2026-12-05T00:00:00Z');
-    const g = withTrades(calibrated30(), 100).map((x) => ({ ...x, gradedAt: NOW }));
-    const h = make(status({ state: 'paper', stored: true, since: new Date('2026-12-01T00:00:00Z'), note: `awaiting owner OK since ${asked.toISOString()}` }), g);
-    // the owner's approval commits right before evaluate's first write
+    const h = make(status({ state: 'paper', stored: true, since: new Date('2026-12-01T00:00:00Z'), note: `awaiting owner OK since ${asked.toISOString()}; asked=yes` }), readyGrades());
     h.hooks.beforeCas = () => {
       const c = h.get();
       Object.assign(c, { ownerOkAt: new Date('2026-12-06T00:00:00Z'), note: `${c.note}; OK by u1 at 2026-12-06T00:00:00.000Z` });
     };
     const r = await h.svc.evaluate('rates', NOW);
-    expect(h.repo.casKindStatus).toHaveBeenCalledTimes(2); // lost once, re-read, re-decided
+    expect(h.repo.casKindStatus).toHaveBeenCalledTimes(2);
     expect(r.state).toBe('live');
     expect(h.get().ownerOkAt).toEqual(new Date('2026-12-06T00:00:00Z'));
   });
@@ -239,7 +269,7 @@ describe('PromotionService', () => {
     const h = make(status({ state: 'paper', stored: true, ownerOkAt: new Date('2026-12-06T00:00:00Z') }), batch(12, 0.7, 9, { gradedAt: NOW }));
     await h.svc.evaluate('rates', NOW);
     const patch = h.repo.casKindStatus.mock.calls[0][2] as Partial<NewsKindStatusRow>;
-    expect('ownerOkAt' in patch && patch.ownerOkAt !== undefined).toBe(false);
+    expect(patch.ownerOkAt).toBeUndefined();
   });
 
   it('M6: a paper kind with no grade for 15 trading days is demoted', async () => {
@@ -248,15 +278,17 @@ describe('PromotionService', () => {
     expect((await h.svc.evaluate('rates', NOW)).state).toBe('context');
   });
 
-  it('approveLive: only a paper kind awaiting an OK; stores who approved and promotes when the bar holds', async () => {
-    expect(await make(status({ state: 'context', stored: true }), []).svc.approveLive('rates', NOW)).toBeNull();
-    expect(await make(status({ state: 'paper', stored: true }), []).svc.approveLive('rates', NOW)).toBeNull(); // not asked yet
+  it('N4b: approveLive accepts whenever the live bar holds (no prior ask needed) and returns the facts it checked', async () => {
+    const ctx = await make(status({ state: 'context', stored: true }), []).svc.approveLive('rates', NOW);
+    expect(ctx).toMatchObject({ approved: false, reason: 'not-paper' });
 
-    const g = withTrades(calibrated30(), 100).map((x) => ({ ...x, gradedAt: NOW }));
-    const p = make(status({ state: 'paper', since: new Date('2026-12-01T00:00:00Z'), stored: true, note: 'awaiting owner OK since 2026-12-05T00:00:00.000Z' }), g);
+    const notMet = await make(status({ state: 'paper', stored: true }), batch(12, 0.7, 9, { gradedAt: NOW })).svc.approveLive('rates', NOW);
+    expect(notMet).toMatchObject({ approved: false, reason: 'live-bar-not-met', facts: { liveBar: 'broken', record: { n: 12 } } });
+
+    const p = make(status({ state: 'paper', since: new Date('2026-12-01T00:00:00Z'), stored: true }), readyGrades());
     const out = await p.svc.approveLive('rates', NOW, 'u1');
-    expect(out?.result.state).toBe('live');
-    expect(p.get().note).toContain('by u1');
+    expect(out).toMatchObject({ approved: true, facts: { liveBar: 'met', record: { n: 30, closedTrades: 30 } }, result: { state: 'live' } });
     expect(p.get().ownerOkAt).toEqual(NOW);
+    expect(p.get().note).toContain('by u1');
   });
 });

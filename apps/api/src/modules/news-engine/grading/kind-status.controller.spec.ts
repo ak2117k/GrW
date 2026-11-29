@@ -27,18 +27,21 @@ describe('KindStatusController', () => {
     expect(() => new NewsEngineOwnerGuard(config('')).canActivate(ctxOf({ userId: 'u1', role: 'ADMIN' }))).toThrow(ForbiddenException);
   });
 
-  it('unknown kind → 400; kind not awaiting an OK → 409; awaiting → approve and return the status', async () => {
+  it('unknown kind → 400; live bar not met / not paper → 409 carrying the facts checked; met → approved with the facts', async () => {
     const promotion = { approveLive: jest.fn() };
     const c = new KindStatusController(promotion as never);
     await expect(c.approveLive('nonsense', { user: { userId: 'u1' } })).rejects.toBeInstanceOf(BadRequestException);
     expect(promotion.approveLive).not.toHaveBeenCalled();
 
-    promotion.approveLive.mockResolvedValueOnce(null);
-    await expect(c.approveLive('rates', { user: { userId: 'u1' } })).rejects.toBeInstanceOf(ConflictException);
+    const facts = { state: 'paper', liveBar: 'wait', record: { n: 30, openTrades: 1 } };
+    promotion.approveLive.mockResolvedValueOnce({ approved: false, reason: 'live-bar-not-met', facts });
+    const err = await c.approveLive('rates', { user: { userId: 'u1' } }).catch((e) => e);
+    expect(err).toBeInstanceOf(ConflictException);
+    expect(err.getResponse()).toMatchObject({ reason: 'live-bar-not-met', facts });
 
-    const out = { status: { kind: 'rates', state: 'live' }, result: { kind: 'rates', state: 'live', changed: true } };
+    const out = { approved: true, facts: { ...facts, liveBar: 'met' }, status: { kind: 'rates', state: 'live' }, result: { kind: 'rates', state: 'live', changed: true } };
     promotion.approveLive.mockResolvedValueOnce(out);
-    await expect(c.approveLive('rates', { user: { userId: 'u1' } })).resolves.toBe(out);
+    await expect(c.approveLive('rates', { user: { userId: 'u1' } })).resolves.toEqual({ status: out.status, result: out.result, facts: out.facts });
     expect(promotion.approveLive).toHaveBeenLastCalledWith('rates', expect.any(Date), 'u1');
   });
 });

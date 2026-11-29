@@ -75,6 +75,8 @@ interface RunState {
   errors: number;
   /** Backward windows Angel refused with AB1012 (= before the contract's history), counted as empty. */
   badRequestEnd: number;
+  /** Forward windows Angel refused with AB1012 on a contract with NO stored rows (no OI yet), counted as empty. */
+  fwdNoData: number;
   /** Consecutive contract-level broker errors. */
   errorRun: number;
   lastError?: string;
@@ -173,7 +175,7 @@ export class OiHistoryBackfillService implements OnModuleInit {
 
   private async backfill(trigger: string): Promise<BackfillSummary> {
     const started = this.now();
-    const st: RunState = { calls: 0, rows: 0, empty: 0, throttled: 0, errors: 0, errorRun: 0, badRequestEnd: 0 };
+    const st: RunState = { calls: 0, rows: 0, empty: 0, throttled: 0, errors: 0, errorRun: 0, badRequestEnd: 0, fwdNoData: 0 };
     const probe: string[] = [];
     let interval: string | null = null;
     let chunkDays = 0;
@@ -318,6 +320,15 @@ export class OiHistoryBackfillService implements OnModuleInit {
           st.badRequestEnd++;
           return [];
         }
+        // Prod nightly to 2026-11-29: far-month contracts Angel has no OI for yet answer AB1012 going
+        // FORWARD too; 10 of them in a row ended every run as stopped=error. A contract with no stored
+        // rows has no history to fail on: count the window as empty. Once it has rows, AB1012 forward is
+        // a real failure and stays an error.
+        if (!backward && p.rows === 0 && !p.latestTs && /AB1012/.test(errText(e))) {
+          p.calls++;
+          st.fwdNoData++;
+          return [];
+        }
         st.errors++;
         st.lastError = `${c.symbol}: ${errText(e).slice(0, 160)}`;
         // A session that cannot answer at all must not burn the whole budget one contract at a time.
@@ -427,7 +438,7 @@ export class OiHistoryBackfillService implements OnModuleInit {
       ` contracts=${n} (FUT ${kinds.FUT}, CE ${kinds.CE}, PE ${kinds.PE}; expiries ${r.selection?.expiries ?? 0}; capped ${r.selection?.capped ?? 0}; walked ${r.walked})` +
       ` calls=${st.calls}/${this.cfg.maxCalls} rows=${st.rows} interval=${r.interval ?? 'none'} probe={${r.probe.join(', ')}}` +
       ` chunk=${r.chunkDays}d earliest=${earliest} per-kind={${perKind}}${done}` +
-      ` empty=${st.empty} endAB1012=${st.badRequestEnd} throttled=${st.throttled} errors=${st.errors} spot=${r.spot || 'n/a'}` +
+      ` empty=${st.empty} endAB1012=${st.badRequestEnd} fwdNoData=${st.fwdNoData} throttled=${st.throttled} errors=${st.errors} spot=${r.spot || 'n/a'}` +
       ` elapsed=${Math.round((this.now().getTime() - started.getTime()) / 1000)}s` +
       (st.lastError ? ` lastError="${st.lastError}"` : '')
     );

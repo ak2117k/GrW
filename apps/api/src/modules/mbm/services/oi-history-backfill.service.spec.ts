@@ -26,6 +26,8 @@ interface World {
   throttle?: boolean;
   /** Angel's prod answer (2026-10-23) for a window wholly before the contract's history. */
   badRequestBeforeListing?: boolean;
+  /** Tokens Angel answers AB1012 for on EVERY window (prod: far-month contracts with no OI yet). */
+  badRequestTokens?: Set<string>;
 }
 
 function memRepo() {
@@ -88,6 +90,9 @@ function build(opts: { now?: () => Date; env?: NodeJS.ProcessEnv; world?: World 
     fetchOIWindow: jest.fn(async (_u: string, ref: { token: string }, iv: string, from: Date, to: Date): Promise<OiPoint[]> => {
       if (world.throttle) throw new AngelThrottleError('Angel One getOIData throttled');
       if (!(world.intervals ?? ['ONE_MINUTE', 'THREE_MINUTE', 'FIVE_MINUTE']).includes(iv)) return [];
+      if (world.badRequestTokens?.has(ref.token)) {
+        throw new Error('Angel One getOIData token=x interval=y failed: status false Invalid Bad Request errorcode=AB1012');
+      }
       if (world.badRequestBeforeListing && sessionsIn(cal, from, to).every((d) => d < LISTED[ref.token])) {
         throw new Error('Angel One getOIData token=x interval=y failed: status false Invalid Bad Request errorcode=AB1012');
       }
@@ -143,7 +148,39 @@ describe('OiHistoryBackfillService', () => {
     expect(r.line).toMatch(/per-kind=\{CE: 2026-09-01.*FUT: 2026-07-27.*PE: 2026-09-01/);
   });
 
-  it('AB1012 on a window before the history ends the walk (done), not an error; forward AB1012 stays an error', async () => {
+  it('forward AB1012 on a contract with NO stored rows is an empty window (fwdNoData), not an error', async () => {
+    // Prod nightly: far-month contracts Angel has no OI for yet answer AB1012 going forward too;
+    // 10 in a row used to end the run as stopped=error and leave them never done.
+    let now = new Date(NIGHT);
+    const { svc, repo } = build({ now: () => now, world: { badRequestTokens: new Set(['F2']) } });
+    await svc.run('test');
+    expect(repo.prog.get('F2|ONE_MINUTE')).toMatchObject({ rows: 0, latestTs: null });
+    now = new Date(Date.parse(NIGHT) + 3 * DAY);
+    const r = await svc.run('nightly');
+    expect(r.stopped).toBe('complete');
+    expect(r.line).toMatch(/ errors=0 /);
+    expect(r.line).toMatch(/ fwdNoData=1 /);
+    expect(r.line).not.toContain('lastError');
+    expect(repo.prog.get('F2|ONE_MINUTE')).toMatchObject({ done: true, coveredTo: now, rows: 0 });
+  });
+
+  it('forward AB1012 on a contract that already HAS rows stays an error', async () => {
+    let now = new Date(NIGHT);
+    const world: World = { badRequestTokens: new Set() };
+    const { svc, repo } = build({ now: () => now, world });
+    await svc.run('test');
+    const before = repo.prog.get('F2|ONE_MINUTE');
+    expect(before?.rows).toBeGreaterThan(0);
+    world.badRequestTokens!.add('F2');
+    now = new Date(Date.parse(NIGHT) + 3 * DAY);
+    const r = await svc.run('nightly');
+    expect(r.line).toMatch(/ errors=1 /);
+    expect(r.line).toMatch(/ fwdNoData=0 /);
+    expect(r.line).toContain('lastError="NIFTY24NOV26FUT: ');
+    expect(repo.prog.get('F2|ONE_MINUTE')?.coveredTo).toEqual(before?.coveredTo); // not advanced past the failure
+  });
+
+  it('AB1012 on a window before the history ends the walk (done), not an error', async () => {
     const { svc, repo } = build({ world: { badRequestBeforeListing: true } });
     const r = await svc.run('test');
     expect(r.line).toMatch(/errors=0/);

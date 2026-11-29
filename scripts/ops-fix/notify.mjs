@@ -119,7 +119,7 @@ export function buildPrBody({ item, review, summary = '', proof = '', draft = fa
       ? '> **Draft:** the review did not settle after 2 rounds. Both options are laid out below; pick one.'
       : '> Reviewed by the ops-fix-review skill. Approve on GitHub to merge in the next all-venues-closed window.',
     trading ? '> **trading-code:** touches trading/exit/order/risk code. No numeric limit, size, threshold or hold-list change is allowed.' : '',
-    `**Queue item:** \`${item?.id}\` · contract \`${item?.contractId ?? '-'}\` · severity ${item?.severity ?? '-'}`,
+    `**Queue item:** \`${clip(itemId, 120)}\` · contract \`${item?.contractId ?? '-'}\` · severity ${item?.severity ?? '-'}`,
     '## Fix (from the fixer)',
     summary.trim() || '_no OPS_FIX_SUMMARY.md written_',
     `## Review - verdict \`${review?.verdict ?? '?'}\``,

@@ -252,6 +252,9 @@ test('pr body: marker comes from the picked id; public-safe body carries no numb
   assert.match(safe, /fix the key at the writer/);
   const full = buildPrBody({ item, review: goodReview(), summary: 'SUMMARY-WITH-98765', proof: 'PROOF=OK', id: 'picked-id', publicSafe: false });
   assert.ok(full.includes('EVIDENCE-ROW-7') && full.includes('SUMMARY-WITH'));
+  assert.equal(parseItemMarker(full), 'picked-id');
+  assert.match(full, /\*\*Queue item:\*\* `picked-id`/);
+  assert.ok(!full.includes('artifact-id'), 'full body never shows the artifact id');
   const tg = buildMessage({ kind: 'PR_READY', item, review: goodReview(), prUrl: 'u' });
   for (const s of ['98765', 'SECRETLOGLINE', 'EVIDENCE-ROW-7']) assert.ok(!tg.includes(s), `telegram: ${s}`);
 });
@@ -382,7 +385,7 @@ test('workflows: every script is written from the pinned base by `bin` in the sa
 });
 
 test('workflows: git in run steps only through the hardened `g` wrapper', () => {
-  const G = 'g() { env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_EXEC_PATH -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }';
+  const G = 'g() { env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_EXEC_PATH -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT -u GIT_EXTERNAL_DIFF -u GIT_PAGER GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }';
   for (const w of all) {
     for (const { s } of steps(w)) {
       for (const line of (s.run ?? '').split('\n')) {
@@ -454,9 +457,15 @@ test('workflows: merge re-checks the approval on the head right before gh pr mer
   const run = merge.doc.jobs.merge.steps.find((s) => s.id === 'merge').run;
   assert.ok(run.indexOf('pulls/$N/reviews') > -1 && run.indexOf('pulls/$N/reviews') < run.indexOf('gh pr merge'));
   assert.match(run, /"APPROVED \$HEAD_SHA"/);
+  // the check runs inside the retry loop, before every attempt
+  const loop = run.slice(run.indexOf('for i in'));
+  assert.ok(loop.indexOf('still_ok || exit 0') > -1 && loop.indexOf('still_ok || exit 0') < loop.indexOf('gh pr merge'));
+  assert.ok(run.indexOf('still_ok()') < run.indexOf('for i in') && /pulls\/\$N\/reviews/.test(run.slice(run.indexOf('still_ok()'), run.indexOf('for i in'))));
   assert.match(merge.doc.jobs.select.steps.find((s) => s.id === 'find').run, /isCrossRepository == false/);
   const faults = fix.doc.jobs.pick.steps.find((s) => /ops-fix-fault/.test(s.run ?? '')).run;
-  assert.match(faults, /workflows\/ops-fix\.yml\/runs\?branch=main/);
+  assert.match(faults, /gh api --paginate "repos\/\$GITHUB_REPOSITORY\/actions\/workflows\/ops-fix\.yml\/runs\?branch=main&per_page=100&created=%3E%3D\$since"/);
+  assert.match(faults, /date -u -d '7 days ago'/);
+  assert.match(faults, /gh api --paginate "repos\/\$GITHUB_REPOSITORY\/actions\/artifacts\?name=ops-fix-fault/);
   assert.match(faults, /head_branch == "main"/);
   const verify = fix.doc.jobs.publish.steps.find((s) => s.id === 'verify').run;
   assert.match(verify, /item_id" != "\$ITEM_ID"/);

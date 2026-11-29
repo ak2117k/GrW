@@ -1,6 +1,7 @@
 import { NEWS_IMPACT_HIGH_EVENT, type NewsImpactHighEvent } from '../../news-impact/news-impact.ports';
 import type { NewsKindState, NewsKindStatusRow, NewsThreadRow, NewsThreadViewRow, ThreadView } from '../domain/news-engine.types';
 import {
+  corroboratedEnough,
   exposureOf,
   NEWS_THREAD_WAKE_COOLDOWN_MS,
   NEWS_THREAD_WAKE_MIN_CORROBORATION,
@@ -90,6 +91,18 @@ describe('news thread wake — the stated conditions', () => {
 
   it('never wakes under 2 independent sources', () => {
     expect(wakeMatches(view([tv()], 1), 'live', [longBank], NOW)).toEqual([]);
+  });
+
+  it('corroboration = official || nonDerivative ≥ 2 (a filing + its newspaper rewrite is one)', () => {
+    const withCorr = (c: Record<string, unknown>) => {
+      const v = view([tv()]);
+      return { ...v, corroboration: { ...v.corroboration, ...c } } as NewsThreadViewRow;
+    };
+    expect(wakeMatches(withCorr({ independent: 2, nonDerivative: 1, official: false }), 'live', [longBank], NOW)).toEqual([]);
+    expect(wakeMatches(withCorr({ independent: 1, nonDerivative: 1, official: true }), 'live', [longBank], NOW)).toHaveLength(1);
+    expect(wakeMatches(withCorr({ independent: 3, nonDerivative: 2, official: false }), 'live', [longBank], NOW)).toHaveLength(1);
+    expect(corroboratedEnough(null)).toBe(false);
+    expect(corroboratedEnough({ independent: 2, sources: [], official: false, score: 0 })).toBe(true);
   });
 
   it('never wakes under p 0.65', () => {

@@ -6,7 +6,7 @@ import { bootJobsEnabled } from '../../../common/utils/boot-jobs';
 import { normaliseUnderlyingKey, underlyingFromSymbol } from '../../desk-manager/domain/packet-blocks';
 import { NEWS_IMPACT_HIGH_EVENT, type NewsImpactHighEvent } from '../../news-impact/news-impact.ports';
 import { parseOptionSymbol } from '../../trade-sentinel/overnight/overnight-evidence';
-import type { NewsEngineMode, NewsKindState, NewsThreadRow, NewsThreadViewRow, ThreadView } from '../domain/news-engine.types';
+import type { Corroboration, NewsEngineMode, NewsKindState, NewsThreadRow, NewsThreadViewRow, ThreadView } from '../domain/news-engine.types';
 import { NEWS_ENGINE_MODE } from '../news-engine.tokens';
 import { NewsEngineRepository } from '../repositories/news-engine.repository';
 
@@ -15,7 +15,7 @@ import { NewsEngineRepository } from '../repositories/news-engine.repository';
  *
  * A thread view is a reason for the sentinel to LOOK NOW — never an exit — when all of:
  *  - its kind is promoted (`paper` or `live`; a `context` kind never wakes anything),
- *  - corroboration ≥ {@link NEWS_THREAD_WAKE_MIN_CORROBORATION} independent sources,
+ *  - corroborated: an official source, or ≥ {@link NEWS_THREAD_WAKE_MIN_CORROBORATION} non-derivative sources,
  *  - probability ≥ {@link NEWS_THREAD_WAKE_MIN_PROBABILITY},
  *  - its horizon has not ended, and
  *  - it points against an open position's direction on the same underlying.
@@ -74,10 +74,21 @@ export interface WakeMatch {
   exposures: OpenExposure[];
 }
 
+/**
+ * "Corroboration ≥ 2" (controller rule): an official source, or ≥ 2 non-derivative sources — an NSE filing plus a
+ * newspaper rewrite of it is one. `nonDerivative` comes from Task 3; until it is present, `independent` stands in.
+ */
+export function corroboratedEnough(c: Corroboration | null | undefined): boolean {
+  if (!c) return false;
+  if (c.official === true) return true;
+  const n = (c as { nonDerivative?: number }).nonDerivative ?? c.independent;
+  return Number(n) >= NEWS_THREAD_WAKE_MIN_CORROBORATION;
+}
+
 /** The views[] entries of `row` that should wake the sentinel, with the positions each points against. */
 export function wakeMatches(row: NewsThreadViewRow, kindState: NewsKindState, exposures: readonly OpenExposure[], now: Date): WakeMatch[] {
   if (!PROMOTED.has(kindState)) return [];
-  if (!(Number(row.corroboration?.independent) >= NEWS_THREAD_WAKE_MIN_CORROBORATION)) return [];
+  if (!corroboratedEnough(row.corroboration)) return [];
   const out: WakeMatch[] = [];
   for (const v of row.views ?? []) {
     if (!(Number(v.probability) >= NEWS_THREAD_WAKE_MIN_PROBABILITY)) continue;

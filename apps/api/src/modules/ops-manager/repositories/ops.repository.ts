@@ -5,6 +5,7 @@ import { istDayStart } from '../../signal-trader/domain/execution';
 import {
   OPEN_INCIDENT_STATUSES,
   type Diagnosis,
+  type IncidentStatus,
   type OpsAction,
   type OpsActionInput,
   type OpsCheckInput,
@@ -47,6 +48,16 @@ function toIncident(r: any): OpsIncident {
     prState: (r.prState ?? null) as PrState | null,
     ownerNote: r.ownerNote ?? null,
   };
+}
+
+/** An OpsIncidentPatch as Prisma data (undefined dropped, JSON columns wrapped). */
+function incidentData(patch: OpsIncidentPatch): Record<string, unknown> {
+  const data: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === undefined) continue;
+    data[k] = k === 'numbers' || k === 'diagnosis' || k === 'codeFix' ? json(v) : v;
+  }
+  return data;
 }
 
 function toAction(r: any): OpsAction {
@@ -127,13 +138,18 @@ export class OpsRepository {
   }
 
   async updateIncident(id: string, patch: OpsIncidentPatch): Promise<OpsIncident> {
-    const data: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(patch)) {
-      if (v === undefined) continue;
-      data[k] = k === 'numbers' || k === 'diagnosis' || k === 'codeFix' ? json(v) : v;
-    }
-    const r = await this.db.opsIncident.update({ where: { id }, data });
+    const r = await this.db.opsIncident.update({ where: { id }, data: incidentData(patch) });
     return toIncident(r);
+  }
+
+  /**
+   * Compare-and-set: applies `patch` only while the row's status is `status` (one of, for an array). Returns
+   * whether it wrote — false means another writer moved the incident first (or it is gone).
+   */
+  async updateIncidentIfStatus(id: string, status: IncidentStatus | IncidentStatus[], patch: OpsIncidentPatch): Promise<boolean> {
+    const statuses = Array.isArray(status) ? status : [status];
+    const r = await this.db.opsIncident.updateMany({ where: { id, status: { in: statuses } }, data: incidentData(patch) });
+    return (r?.count ?? 0) > 0;
   }
 
   /** Newest opened first. */

@@ -37,6 +37,11 @@ function fakePrisma() {
         Object.assign(row, data);
         return row;
       }),
+      updateMany: jest.fn(async ({ where, data }: Row) => {
+        const rows = incidents.filter((r) => matches(r, where));
+        rows.forEach((r) => Object.assign(r, data));
+        return { count: rows.length };
+      }),
     },
     opsAction: {
       create: jest.fn(async ({ data }: Row) => {
@@ -135,6 +140,23 @@ describe('OpsRepository actions', () => {
     await repo.recordAction({ incidentId: 'i', repairId: 'r', at: new Date('2026-11-29T04:05:00Z'), outcome: 'SKIPPED', detail: {} });
     const last = await repo.lastAction('r');
     expect(last).toMatchObject({ repairId: 'r', outcome: 'DONE', detail: { a: 1 } });
+  });
+});
+
+describe('OpsRepository.updateIncidentIfStatus', () => {
+  it('writes only while the row is in the expected status; returns whether it wrote', async () => {
+    const p = fakePrisma();
+    const repo = repoOf(p);
+    const a = await repo.openIncident({ contractId: 'a', severity: 'DATA', numbers: {}, now: NOW });
+    await repo.updateIncident(a.id, { status: 'DIAGNOSING' });
+    expect(await repo.updateIncidentIfStatus(a.id, 'DIAGNOSING', { status: 'CODE_FIX', codeFix: { summary: 's', files: [] } })).toBe(true);
+    expect(p.incidents[0]).toMatchObject({ status: 'CODE_FIX', codeFix: { summary: 's', files: [] } });
+    const where = (p.opsIncident.updateMany.mock.calls[0] as any[])[0].where;
+    expect(where).toEqual({ id: a.id, status: { in: ['DIAGNOSING'] } });
+    // a second writer that still thinks it is DIAGNOSING loses
+    expect(await repo.updateIncidentIfStatus(a.id, 'DIAGNOSING', { status: 'OWNER_ACTION' })).toBe(false);
+    expect(p.incidents[0].status).toBe('CODE_FIX');
+    expect(await repo.updateIncidentIfStatus(a.id, ['CODE_FIX', 'OWNER_ACTION'], { prUrl: 'u' })).toBe(true);
   });
 });
 

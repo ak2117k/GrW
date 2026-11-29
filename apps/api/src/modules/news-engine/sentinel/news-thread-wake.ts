@@ -27,7 +27,7 @@ import { NewsEngineRepository } from '../repositories/news-engine.repository';
  * only when the probability moves ≥ {@link NEWS_THREAD_WAKE_REEMIT_DELTA} or the direction flips — never just because a
  * new revision was written — and at most once per thread per {@link NEWS_THREAD_WAKE_COOLDOWN_MS}.
  * State is memory only. A restart wakes nothing: the first successful tick after boot seeds the state from the views
- * standing then without emitting; afterwards only a revision made after boot, a new call or a real change emits.
+ * standing then without emitting; a seeded call is treated as emitted (only Δp ≥ 0.05 or a flip emits it).
  * State of a thread not in the open list for 24 h is pruned.
  *
  * NEWS_ENGINE: off → nothing read or emitted; shadow → logs the wake it would make (no live effect: a sentinel wake can
@@ -222,8 +222,8 @@ export class NewsThreadWakeService {
 
   /**
    * One pass over the open threads' latest views. Never throws. The first successful pass after boot only seeds the
-   * state from the views standing then (a restart wakes nothing); later passes emit for a new call, a revision made
-   * after boot, or a real change (Δp ≥ 0.05; a flip is a new direction key).
+   * state from the views standing then (a restart wakes nothing); later passes emit for a new call or a real change
+   * (Δp ≥ 0.05; a flip is a new direction key) — seeded calls count as emitted.
    */
   async tick(now: Date): Promise<{ woke: number; observed: number }> {
     const res = { woke: 0, observed: 0 };
@@ -253,7 +253,7 @@ export class NewsThreadWakeService {
           for (const m of matches) this.lastCall.set(this.legKey(thread.id, m.view), { probability: Number(m.view.probability), emitted: false });
           continue;
         }
-        const fresh = matches.filter((m) => this.changed(thread.id, m.view, row.madeAt));
+        const fresh = matches.filter((m) => this.changed(thread.id, m.view));
         if (fresh.length === 0) continue;
         this.lastWake.set(thread.id, now.getTime());
         for (const m of fresh) {
@@ -289,15 +289,14 @@ export class NewsThreadWakeService {
   }
 
   /**
-   * No entry for this (thread, underlying, direction) → new call (a flip lands here). A seeded entry → only a
-   * revision made after boot or Δp ≥ the re-emit delta. An emitted entry → only Δp ≥ the re-emit delta.
+   * No entry for this (thread, underlying, direction) → new call (a flip lands here). An entry — emitted or seeded at
+   * boot, treated alike (controller ruling) — → only Δp ≥ the re-emit delta; a same-probability revision (e.g. the
+   * daily pre-session rerun) never emits.
    */
-  private changed(threadId: string, v: ThreadView, madeAt: Date): boolean {
+  private changed(threadId: string, v: ThreadView): boolean {
     const prev = this.lastCall.get(this.legKey(threadId, v));
     if (!prev) return true;
-    const moved = Math.abs(Number(v.probability) - prev.probability) >= NEWS_THREAD_WAKE_REEMIT_DELTA - EPS;
-    if (prev.emitted) return moved;
-    return moved || new Date(madeAt).getTime() > (this.bootAt ?? Infinity);
+    return Math.abs(Number(v.probability) - prev.probability) >= NEWS_THREAD_WAKE_REEMIT_DELTA - EPS;
   }
 
   /** Drop all state of threads not in the open list for {@link NEWS_THREAD_WAKE_STATE_TTL_MS}. */

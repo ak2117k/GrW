@@ -242,16 +242,42 @@ describe('NewsThreadWakeService — restart (ruling I-A)', () => {
     expect(events.emit).not.toHaveBeenCalled();
   });
 
-  it('a revision made after boot emits (same call), only for that thread', async () => {
+  it('a same-probability revision made after boot does NOT emit (seeded = emitted; e.g. the pre-session rerun)', async () => {
     const { svc, events, repo } = bootWith(3);
     await svc.tick(NOW);
     const later = new Date(NOW.getTime() + 5 * MIN);
     repo.latestView.mockImplementation(async (id: string) =>
-      id === 't2' ? { ...view([tv()]), id: 'v-t2-r3', threadId: 't2', revision: 3, madeAt: later } : { ...view([tv()]), id: `v-${id}`, threadId: id },
+      id === 't2' ? { ...view([tv({ probability: 0.72 })]), id: 'v-t2-r3', threadId: 't2', revision: 3, madeAt: later } : { ...view([tv()]), id: `v-${id}`, threadId: id },
     );
     await svc.tick(new Date(NOW.getTime() + 6 * MIN));
-    expect(events.emit).toHaveBeenCalledTimes(1);
-    expect((events.emit.mock.calls[0][1] as NewsImpactHighEvent).clusterId).toBe('news-thread:t2:BANKNIFTY:DOWN');
+    expect(events.emit).not.toHaveBeenCalled();
+  });
+
+  it('a revision made after boot with Δp ≥ 0.05 or a flip emits, only for that thread', async () => {
+    const short: OpenExposure = { underlying: 'BANKNIFTY', direction: 'DOWN', symbol: 'BANKNIFTY30DEC2652000PE' };
+    const threads = [thread({ id: 't1' }), thread({ id: 't2' }), thread({ id: 't3' })];
+    const later = new Date(NOW.getTime() + 5 * MIN);
+    const base = (id: string): NewsThreadViewRow => ({ ...view([tv()]), id: `v-${id}`, threadId: id });
+    const repo = {
+      openThreads: jest.fn(async () => threads),
+      latestView: jest.fn(async (id: string) => base(id)),
+      kindStatus: jest.fn(async () => status('live')),
+    };
+    const events = { emit: jest.fn() };
+    const svc = new NewsThreadWakeService(repo as never, 'on', { openExposures: async () => [longBank, short] }, events as never);
+    await svc.tick(NOW);
+    repo.latestView.mockImplementation(async (id: string) =>
+      id === 't2'
+        ? { ...base(id), revision: 3, madeAt: later, views: [tv({ probability: 0.75 })] }
+        : id === 't3'
+          ? { ...base(id), revision: 3, madeAt: later, views: [tv({ direction: 'UP' })] }
+          : base(id),
+    );
+    await svc.tick(new Date(NOW.getTime() + 6 * MIN));
+    expect(events.emit.mock.calls.map((c) => (c[1] as NewsImpactHighEvent).clusterId)).toEqual([
+      'news-thread:t2:BANKNIFTY:DOWN',
+      'news-thread:t3:BANKNIFTY:UP',
+    ]);
   });
 
   it('a seeded call whose probability moves ≥ 0.05 emits', async () => {

@@ -5,37 +5,68 @@ import type { RepairContext } from '../domain/ops.types';
 const NOW = new Date('2026-11-29T10:00:00Z');
 const ctx: RepairContext = { incidentId: 'i', contractId: 'c', numbers: {}, now: NOW };
 
-function tg(states: string[]): TelegramReconnector & { restart: jest.Mock } {
+function tg(states: string[], opts: { lastError?: string | null; listenable?: boolean; restart?: () => Promise<void> } = {}): TelegramReconnector & { restart: jest.Mock } {
   let i = 0;
   return {
-    status: () => ({ state: states[Math.min(i, states.length - 1)], lastError: null, lastMessageAt: null, channels: 8 }),
-    restart: jest.fn(async () => {
-      i++;
-    }),
+    status: () => ({ state: states[Math.min(i, states.length - 1)], lastError: opts.lastError ?? null, lastMessageAt: null, channels: 8 }),
+    restart: jest.fn(
+      opts.restart ??
+        (async () => {
+          i++;
+        }),
+    ),
+    hasListenableSession: jest.fn(async () => opts.listenable ?? true),
   };
 }
-const repairOf = (t: TelegramReconnector, last: Date | null = null) =>
+const repairOf = (t: TelegramReconnector, last: Date | null = null, restartWaitMs?: number) =>
   buildRepairs({
     repo: { actionsToday: async () => 0, lastAction: async () => (last ? { id: 'a', incidentId: null, repairId: 'reconnect-telegram-reader', at: last, outcome: 'DONE' as const, detail: {} } : null) },
     telegram: t,
+    restartWaitMs,
   }).find((r) => r.id === 'reconnect-telegram-reader')!;
 
 describe('reconnect-telegram-reader', () => {
-  it('restarts the listener; listening afterwards → DONE with before/after', async () => {
-    const t = tg(['backoff', 'listening']);
+  it('backoff (not FLOOD_WAIT) → restarts; listening afterwards → DONE with before/after', async () => {
+    const t = tg(['backoff', 'listening'], { lastError: 'connection lost' });
     const out = await repairOf(t).run(ctx);
     expect(t.restart).toHaveBeenCalledTimes(1);
     expect(out.outcome).toBe('DONE');
     expect(out.detail).toMatchObject({ before: { state: 'backoff' }, after: { state: 'listening' } });
   });
 
-  it('a revoked session or TELEGRAM_READER=off is not restarted (owner action / off)', async () => {
-    for (const s of ['revoked', 'off']) {
-      const t = tg([s]);
-      const out = await repairOf(t).run(ctx);
-      expect(out.outcome).toBe('SKIPPED');
-      expect(t.restart).not.toHaveBeenCalled();
-    }
+  it('idle WITH a listenable session → restarts', async () => {
+    const t = tg(['idle', 'listening'], { listenable: true });
+    expect((await repairOf(t).run(ctx)).outcome).toBe('DONE');
+    expect(t.restart).toHaveBeenCalledTimes(1);
+  });
+
+  it('idle with NO listenable session → SKIPPED (owner action), no restart', async () => {
+    const t = tg(['idle'], { listenable: false });
+    const out = await repairOf(t).run(ctx);
+    expect(out).toMatchObject({ outcome: 'SKIPPED', detail: { reason: 'idle with no listenable session (owner action)' } });
+    expect(t.restart).not.toHaveBeenCalled();
+  });
+
+  it('backoff on a FLOOD_WAIT → SKIPPED, no restart', async () => {
+    const t = tg(['backoff'], { lastError: 'FLOOD_WAIT' });
+    const out = await repairOf(t).run(ctx);
+    expect(out.outcome).toBe('SKIPPED');
+    expect(out.detail.reason).toMatch(/FLOOD_WAIT/);
+    expect(t.restart).not.toHaveBeenCalled();
+  });
+
+  it.each(['connecting', 'listening', 'revoked', 'off'])('state %s → SKIPPED with the reason, no restart', async (s) => {
+    const t = tg([s]);
+    const out = await repairOf(t).run(ctx);
+    expect(out.outcome).toBe('SKIPPED');
+    expect(typeof out.detail.reason).toBe('string');
+    expect(t.restart).not.toHaveBeenCalled();
+  });
+
+  it('a restart slower than the bound → SKIPPED restart-slow (left running)', async () => {
+    const t = tg(['backoff'], { restart: () => new Promise(() => undefined) });
+    const out = await repairOf(t, null, 5).run(ctx);
+    expect(out).toMatchObject({ outcome: 'SKIPPED', detail: { reason: 'restart-slow', pending: true } });
   });
 
   it('10 min cool-down between restarts', async () => {

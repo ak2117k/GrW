@@ -506,6 +506,8 @@ describe('MarketHubService — the owner book changing re-watches positions at o
   });
 
   it('an MCX option position holds its month’s future as the underlying (it resolved to none before)', async () => {
+    // Frozen before the fixture's 11-17 expiry (an expired option resolves from today instead): never rots.
+    jest.useFakeTimers({ now: Date.parse('2026-11-10T11:00:00+05:30'), doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] });
     const start = jest.spyOn(HubEngine.prototype, 'start').mockResolvedValue(undefined);
     const setPositions = jest.spyOn(HubEngine.prototype, 'setPositions').mockResolvedValue(undefined);
     jest.spyOn(MarketHubService.prototype, 'refreshLines').mockResolvedValue(undefined);
@@ -531,6 +533,7 @@ describe('MarketHubService — the owner book changing re-watches positions at o
     start.mockRestore();
     setPositions.mockRestore();
     jest.restoreAllMocks();
+    jest.useRealTimers();
   });
 
   it('an open LAURUSLABS option pins LAURUSLABS-EQ (NSE 19234) as a line; closing the position releases it', async () => {

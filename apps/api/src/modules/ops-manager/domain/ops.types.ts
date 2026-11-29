@@ -61,6 +61,8 @@ export interface Repair {
   maxPerDay: number;
   cooldownMin: number;
   run(ctx: RepairContext): Promise<RepairOutcome>;
+  /** Per-target repairs: the ops_actions repair_id a run for `ctx` acts under (lets the loop record a timeout). */
+  keyOf?(ctx: RepairContext): string;
 }
 
 export type IncidentStatus = 'OPEN' | 'DIAGNOSING' | 'CODE_FIX' | 'OWNER_ACTION' | 'REPAIRED' | 'RESOLVED' | 'OWNER_REJECTED';

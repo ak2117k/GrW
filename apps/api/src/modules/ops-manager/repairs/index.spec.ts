@@ -77,6 +77,24 @@ describe('repair guard (Review Focus 4)', () => {
     expect(out.detail.actionKey).toBe('demo:SENSEX');
   });
 
+  it('keyOf: the key the run for this ctx acted under (the passed-over target is not it); before a run, the first target', async () => {
+    const repo = repoOf([
+      { repairId: 'demo:NIFTY', at: NOW, outcome: 'FAILED' },
+      { repairId: 'demo:NIFTY', at: NOW, outcome: 'FAILED' },
+    ]);
+    let release!: () => void;
+    const act = jest.fn(() => new Promise<{ outcome: 'DONE'; detail: Record<string, unknown> }>((r) => (release = () => r({ outcome: 'DONE', detail: {} }))));
+    const r = guarded(spec({ targets: () => ['NIFTY', 'SENSEX'], act }), { repo });
+    const c = ctx();
+    expect(r.keyOf!(c)).toBe('demo:NIFTY');
+    const running = r.run(c);
+    await new Promise((res) => setImmediate(res));
+    expect(r.keyOf!(c)).toBe('demo:SENSEX'); // still running: a loop timeout records it under this key
+    release();
+    await running;
+    expect(guarded(spec(), { repo }).keyOf!(c)).toBe('demo');
+  });
+
   it('no target named → SKIPPED; a throwing action → FAILED with the error, never a throw', async () => {
     expect((await guarded(spec({ targets: () => [] }), { repo: repoOf() }).run(ctx())).detail.reason).toBe('no target named by the incident');
     const boom = spec({ act: async () => { throw new Error('broker down'); } });

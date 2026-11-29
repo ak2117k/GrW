@@ -6,7 +6,7 @@ export const RESEED_HISTORY_BUDGET = 20;
 
 /** DeskMarketAdapter.reseed — the level book the desk packet reads (shared in-memory book, else built from bars). */
 export interface LevelReseeder {
-  reseed(underlying: string, maxHistoricalCalls: number): Promise<{ underlying: string; found: boolean; historicalCalls: number; bars: number; daily: number; book: boolean }>;
+  reseed(underlying: string, maxHistoricalCalls: number): Promise<{ underlying: string; found: boolean; historicalCalls: number; bars: number; daily: number; book: 'shared' | 'built' | 'none' }>;
 }
 
 /**
@@ -39,7 +39,8 @@ export function reseedLevelsSpec(deps: { levels?: LevelReseeder }): RepairSpec {
       const r = await deps.levels.reseed(underlying, RESEED_HISTORY_BUDGET);
       const detail = { ...r, historyBudget: RESEED_HISTORY_BUDGET };
       if (!r.found) return { outcome: 'FAILED', detail: { ...detail, reason: 'underlying not resolved' } };
-      return r.book ? { outcome: 'DONE', detail } : { outcome: 'FAILED', detail: { ...detail, reason: 'no level book after the reseed' } };
+      if (r.book === 'shared') return { outcome: 'SKIPPED', detail: { ...detail, reason: 'the shared LevelBookService book is served; a reseed does not change it' } };
+      return r.book === 'built' ? { outcome: 'DONE', detail } : { outcome: 'FAILED', detail: { ...detail, reason: 'no level book after the reseed' } };
     },
   };
 }

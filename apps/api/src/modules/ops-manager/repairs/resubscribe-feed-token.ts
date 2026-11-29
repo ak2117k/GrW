@@ -5,7 +5,8 @@ import type { RepairSpec } from './index';
 export interface FeedResubscriber {
   /** EXCHANGE:token of pinned lines whose exchange is open and whose newest bar is stale. */
   staleLines(): string[];
-  ensureSubscribed(ref: { exchange: string; token: string }): Promise<'RESUBSCRIBED' | 'NOT_LIVE' | 'NO_HUB'>;
+  /** 'RESUBSCRIBED' only when re-sent at the Angel session (UserFeedManager.resendToken, shared tokens too). */
+  ensureSubscribed(ref: { exchange: string; token: string }): Promise<'RESUBSCRIBED' | 'NOT_LIVE' | 'NOT_SENT' | 'NO_HUB'>;
 }
 
 const KEY = /^[A-Z]{2,4}:[0-9]{1,12}$/;
@@ -45,8 +46,10 @@ export function resubscribeFeedTokenSpec(deps: { hub?: FeedResubscriber }): Repa
       if (!target) return { outcome: 'SKIPPED', detail: { reason: 'no token' } };
       const [exchange, token] = target.split(':');
       const r = await deps.hub.ensureSubscribed({ exchange, token });
+      // DONE only when the resend reached the Angel session; every other answer sent nothing.
       if (r === 'RESUBSCRIBED') return { outcome: 'DONE', detail: { token: target, result: r } };
-      return { outcome: 'SKIPPED', detail: { token: target, result: r, reason: r === 'NO_HUB' ? 'market hub not running' : 'token holds no live slot' } };
+      const reason = r === 'NO_HUB' ? 'market hub not running' : r === 'NOT_SENT' ? 'nothing sent to Angel (no session / token not held)' : 'token holds no live slot';
+      return { outcome: 'SKIPPED', detail: { token: target, result: r, reason } };
     },
   };
 }

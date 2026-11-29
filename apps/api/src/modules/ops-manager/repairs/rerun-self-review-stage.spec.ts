@@ -26,6 +26,16 @@ describe('rerun-self-review-stage', () => {
     expect(r.run).not.toHaveBeenCalled();
   });
 
+  it('08:30 IST on a trading day (next venue open < 60 min) → SKIPPED, the runner is not called (real calendar)', async () => {
+    const r = runner({ started: true });
+    const real = buildRepairs({ repo, selfReview: r }).find((x) => x.id === 'rerun-self-review-stage')!;
+    const at = new Date('2026-11-25T03:00:00Z'); // Wed 08:30 IST
+    const out = await real.run({ incidentId: 'i', contractId: 'c', numbers: {}, now: at });
+    expect(out.outcome).toBe('SKIPPED');
+    expect(out.detail.reason).toMatch(/next venue opens in 30 min/);
+    expect(r.run).not.toHaveBeenCalled();
+  });
+
   it('a stage other than diagnose is refused; a run that does not start → SKIPPED with its reason', async () => {
     const r = runner({ started: false, reason: 'a run is already going' });
     expect((await repairOf(r).run(ctx({ stage: 'scoring' }))).detail.reason).toBe('stage scoring is not re-runnable');

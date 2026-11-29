@@ -30,6 +30,13 @@ export class FakeBroker implements HubBroker {
   async unsubscribe(refs: InstrumentRef[]): Promise<void> {
     for (const r of refs) this.subscribed.delete(refKey(r));
   }
+  readonly resendCalls: string[] = [];
+  resendImpl: ((ref: InstrumentRef) => Promise<'RESENT' | 'NOT_HELD' | 'NO_SESSION'>) | null = null;
+  async resend(ref: InstrumentRef): Promise<'RESENT' | 'NOT_HELD' | 'NO_SESSION'> {
+    this.resendCalls.push(refKey(ref));
+    if (this.resendImpl) return this.resendImpl(ref);
+    return this.subscribed.has(refKey(ref)) ? 'RESENT' : 'NOT_HELD';
+  }
   quotes(refs: InstrumentRef[]): Promise<Map<string, TickData>> {
     this.quoteCalls.push(refs);
     return this.quoteImpl(refs);

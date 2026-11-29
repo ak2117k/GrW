@@ -157,6 +157,19 @@ export class TelegramListenerService implements OnApplicationBootstrap, OnModule
     };
   }
 
+  /**
+   * Ops-manager reconnect repair (2026-11-29): whether a stored session exists that start() would listen on (the
+   * HUB_OWNER_USER_ID owner's when set — the same lookup start() makes). Read-only; never throws (false on error).
+   */
+  async hasListenableSession(): Promise<boolean> {
+    try {
+      const owner = this.config.get<string>('HUB_OWNER_USER_ID')?.trim() || null;
+      return (await this.store.findListenable(owner)) !== null;
+    } catch {
+      return false;
+    }
+  }
+
   /** The live client (for the channel picker), or null when not listening. */
   liveClient(): TgClient | null {
     return this.client && this.client.isConnected() ? this.client : null;

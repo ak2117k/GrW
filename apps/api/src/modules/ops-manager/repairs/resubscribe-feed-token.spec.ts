@@ -5,7 +5,7 @@ import type { RepairContext } from '../domain/ops.types';
 const NOW = new Date('2026-11-25T05:30:00Z');
 const ctx = (numbers: RepairContext['numbers']): RepairContext => ({ incidentId: 'i', contractId: 'c', numbers, now: NOW });
 
-function hub(result: 'RESUBSCRIBED' | 'NOT_LIVE' | 'NO_HUB' = 'RESUBSCRIBED', stale: string[] = []): FeedResubscriber & { ensureSubscribed: jest.Mock } {
+function hub(result: 'RESUBSCRIBED' | 'NOT_LIVE' | 'NOT_SENT' | 'NO_HUB' = 'RESUBSCRIBED', stale: string[] = []): FeedResubscriber & { ensureSubscribed: jest.Mock } {
   return { staleLines: () => stale, ensureSubscribed: jest.fn(async () => result) };
 }
 const repo = { actionsToday: jest.fn(async () => 0), lastAction: jest.fn(async () => null) };
@@ -30,5 +30,16 @@ describe('resubscribe-feed-token', () => {
   it('a token with no live slot or no hub → SKIPPED with the reason', async () => {
     expect((await repairOf(hub('NOT_LIVE')).run(ctx({ stale: 'MCX:1' }))).detail.reason).toBe('token holds no live slot');
     expect((await repairOf(hub('NO_HUB')).run(ctx({ stale: 'MCX:1' }))).detail.reason).toBe('market hub not running');
+  });
+
+  it('nothing reached the Angel session (NOT_SENT) → SKIPPED, never DONE', async () => {
+    const out = await repairOf(hub('NOT_SENT')).run(ctx({ stale: 'MCX:1' }));
+    expect(out.outcome).toBe('SKIPPED');
+    expect(out.detail.reason).toBe('nothing sent to Angel (no session / token not held)');
+  });
+
+  it('keyOf names the per-token action key (for a timeout the loop records)', () => {
+    expect(repairOf(hub()).keyOf!(ctx({ stale: 'MCX:495213' }))).toBe('resubscribe-feed-token:MCX:495213');
+    expect(repairOf(hub()).keyOf!(ctx({}))).toBe('resubscribe-feed-token');
   });
 });

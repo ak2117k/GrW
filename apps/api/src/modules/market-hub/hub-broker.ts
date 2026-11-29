@@ -18,6 +18,8 @@ export interface HubBroker {
   optionGreeks(name: string, expiryYmd: string): Promise<OptionGreekRow[]>;
   onTick(fn: (tick: TickData) => void): void;
   onState(fn: (state: FeedState) => void): void;
+  /** Ops-manager repair: re-send ONE held token to Angel at the session (no pin / ref-count change). */
+  resend?(ref: InstrumentRef): Promise<'RESENT' | 'NOT_HELD' | 'NO_SESSION'>;
 }
 
 const toTokenRef = (r: InstrumentRef): TokenRef => ({ token: r.token, exchange: r.exchange });
@@ -38,9 +40,14 @@ export class ManagerHubBroker implements HubBroker {
       | 'fetchOptionGreeks'
       | 'addTickListener'
       | 'addStateListener'
-    >,
+    > &
+      Partial<Pick<UserFeedManager, 'resendToken'>>,
     private readonly ownerUserId: string,
   ) {}
+
+  async resend(ref: InstrumentRef): Promise<'RESENT' | 'NOT_HELD' | 'NO_SESSION'> {
+    return this.manager.resendToken ? this.manager.resendToken(this.ownerUserId, toTokenRef(ref)) : 'NO_SESSION';
+  }
 
   connect(): Promise<void> {
     return this.manager.pin(this.ownerUserId, []);

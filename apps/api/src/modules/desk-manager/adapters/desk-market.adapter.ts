@@ -322,14 +322,20 @@ export class DeskMarketAdapter implements DeskMarketPort, OnApplicationBootstrap
    * bars (line, and an index's near-month future) and its daily statics — then rebuild its level book. Unlike
    * prewarm it visits only this underlying, and it stops once `maxHistoricalCalls` fetches are spent (the shared
    * historical gate). Never throws on a fetch failure (the caches keep their own empty/retry rules).
+   * `book`: 'shared' = the app's LevelBookService book is what the desk serves (nothing fetched — a reseed here
+   * does not change it), 'built' = a book was built from the re-fetched inputs, 'none' = no book.
    */
-  async reseed(underlying: string, maxHistoricalCalls = 20): Promise<{ underlying: string; found: boolean; historicalCalls: number; bars: number; daily: number; book: boolean }> {
+  async reseed(
+    underlying: string,
+    maxHistoricalCalls = 20,
+  ): Promise<{ underlying: string; found: boolean; historicalCalls: number; bars: number; daily: number; book: 'shared' | 'built' | 'none' }> {
     const u = underlying.toUpperCase();
     const t = this.clock();
     const now = new Date(t);
     this.refs.delete(u);
     const ref = await this.ref(u, now, false);
-    if (!ref) return { underlying: u, found: false, historicalCalls: 0, bars: 0, daily: 0, book: false };
+    if (!ref) return { underlying: u, found: false, historicalCalls: 0, bars: 0, daily: 0, book: 'none' };
+    if (this.sharedBook(ref)) return { underlying: u, found: true, historicalCalls: 0, bars: 0, daily: 0, book: 'shared' };
     const budget = Math.max(0, Math.floor(maxHistoricalCalls));
     let calls = 0;
     const lines = [ref];
@@ -356,7 +362,8 @@ export class DeskMarketAdapter implements DeskMarketPort, OnApplicationBootstrap
     }
     this.builtBooks.delete(ref.token);
     // Only build when every input was (re)fetched: a build would otherwise fetch past the budget.
-    const book = dailyDone ? (await this.bookOf(u, ref, now).catch(() => null)) !== null : this.sharedBook(ref) !== null;
+    const built = dailyDone ? (await this.bookOf(u, ref, now).catch(() => null)) !== null : false;
+    const book: 'built' | 'none' = built ? 'built' : 'none';
     return { underlying: u, found: true, historicalCalls: calls, bars, daily, book };
   }
 

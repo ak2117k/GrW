@@ -31,15 +31,40 @@ export async function settleWithin<T>(work: Promise<T>, ms: number): Promise<{ p
   }
 }
 
-/** `rerun-job:<alias>`: off-session only, 2 a day, 60 min apart. Re-runs the job through JOB_TRIGGERS. */
-export function rerunJobSpec(alias: string, deps: { triggers?: JobTriggers; waitMs?: number }): RepairSpec {
+const YMD = /^\d{4}-\d{2}-\d{2}$/;
+
+/** The day a red contract names (`numbers.day`, else `numbers.sessionDate`), YYYY-MM-DD only. */
+export function dayOf(numbers: RepairContext['numbers']): string | null {
+  for (const v of [numbers.day, numbers.sessionDate]) if (typeof v === 'string' && YMD.test(v)) return v;
+  return null;
+}
+
+/**
+ * `rerun-job:<alias>`: off-session only, never within 60 min of the next venue open, 2 a day, 60 min apart.
+ * Re-runs the job through JOB_TRIGGERS; hub-candle-fixup for a named day goes to candleFixup(day) when wired.
+ */
+export function rerunJobSpec(
+  alias: string,
+  deps: { triggers?: JobTriggers; waitMs?: number; candleFixup?: (day: string) => Promise<unknown> },
+): RepairSpec {
   const candidates = RERUN_JOBS[alias] ?? [alias];
+  const waitMs = deps.waitMs ?? REPAIR_WAIT_MS;
   return {
     id: `rerun-job:${alias}`,
     window: 'off-session',
     maxPerDay: 2,
     cooldownMin: 60,
-    async act(_ctx: RepairContext): Promise<RepairOutcome> {
+    startLeadMin: 60,
+    async act(ctx: RepairContext): Promise<RepairOutcome> {
+      const day = dayOf(ctx.numbers);
+      if (day && deps.candleFixup) {
+        const run = deps.candleFixup(day);
+        void run.catch(() => undefined);
+        const r = await settleWithin(run, waitMs);
+        if (r.pending) return { outcome: 'DONE', detail: { jobName: 'candleFixup', day, pending: true } };
+        if (r.value === null || r.value === undefined) return { outcome: 'SKIPPED', detail: { jobName: 'candleFixup', day, reason: 'fix-up did not run (candles off or lease busy)' } };
+        return { outcome: 'DONE', detail: { jobName: 'candleFixup', day, report: r.value as Record<string, unknown> } };
+      }
       if (!deps.triggers) return { outcome: 'SKIPPED', detail: { reason: 'JOB_TRIGGERS not wired' } };
       const known = new Set(deps.triggers.names());
       const jobName = candidates.find((n) => known.has(n));

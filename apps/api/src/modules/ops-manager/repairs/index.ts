@@ -24,8 +24,10 @@ export interface RepairSpec {
   window: ContractWindow | 'off-session';
   maxPerDay: number;
   cooldownMin: number;
+  /** Refuse to START within this many minutes before the next venue open (a long job must not run into a session). */
+  startLeadMin?: number;
   /** Targets named by the incident (e.g. underlyings); absent = one key, the repair id. Empty = nothing to do. */
-  targets?(ctx: RepairContext): string[] | Promise<string[]>;
+  targets?(ctx: RepairContext): string[];
   act(ctx: RepairContext, target: string | null): Promise<RepairOutcome>;
 }
 
@@ -33,6 +35,8 @@ export interface RepairGuardDeps {
   repo: Pick<OpsRepository, 'actionsToday' | 'lastAction'>;
   /** Any venue trading now (default: the holiday- and late-close-aware isAnyVenueOpen). */
   venueOpen?: (now: Date) => boolean;
+  /** The next open of any venue strictly after `now` (default: NSE / BSE / MCX on the live session clock). */
+  nextVenueOpen?: (now: Date) => Date | null;
   /** Task 2's windowOpen, for ContractWindow values other than 'always'. Missing → those windows count as closed. */
   windowOpen?: (w: ContractWindow, now: Date) => boolean;
 }
@@ -44,9 +48,16 @@ export interface RepairDeps extends RepairGuardDeps {
   hub?: FeedResubscriber;
   selfReview?: SelfReviewRerunner;
   db?: StuckRowsDb;
+  /** MarketHubService.candleFixup(day): rerun-job:hub-candle-fixup for a named day (numbers.day / sessionDate). */
+  candleFixup?: (day: string) => Promise<unknown>;
   /** How long a long job / self-review is awaited before the repair reports it started (default 60 s). */
   waitMs?: number;
+  /** The telegram restart bound (default 30 s). */
+  restartWaitMs?: number;
 }
+
+/** rerun-job and rerun-self-review-stage never start this close to the next venue open. */
+export const START_LEAD_MIN = 60;
 
 /** Every repair id buildRepairs returns (Task 2's KNOWN_REPAIR_IDS mirrors this). */
 export const REPAIR_IDS: readonly RepairId[] = [
@@ -60,6 +71,12 @@ export const REPAIR_IDS: readonly RepairId[] = [
 ];
 
 const defaultVenueOpen = (now: Date) => isAnyVenueOpen(liveSessionClock(), now);
+
+function defaultNextVenueOpen(now: Date): Date | null {
+  const clock = liveSessionClock();
+  const opens = ['NSE', 'BSE', 'MCX'].map((v) => clock.nextOpen(v, now)).filter((d): d is Date => d instanceof Date);
+  return opens.length ? new Date(Math.min(...opens.map((d) => d.getTime()))) : null;
+}
 
 function windowIsOpen(w: RepairSpec['window'], now: Date, deps: RepairGuardDeps): boolean {
   if (w === 'always') return true;
@@ -78,16 +95,33 @@ const skipped = (actionKey: string, reason: string, extra: Record<string, unknow
  * is acted on. None eligible → SKIPPED with every reason. A throwing action → FAILED. Never throws.
  */
 export function guarded(spec: RepairSpec, deps: RepairGuardDeps): Repair {
+  /** The key the latest run for a ctx acted (or is acting) under, for keyOf. */
+  const acting = new WeakMap<RepairContext, string>();
+  const firstKey = (ctx: RepairContext): string => {
+    if (!spec.targets) return spec.id;
+    try {
+      const t = spec.targets(ctx);
+      return t.length ? `${spec.id}:${t[0]}` : spec.id;
+    } catch {
+      return spec.id;
+    }
+  };
   return {
     id: spec.id,
     window: spec.window,
     maxPerDay: spec.maxPerDay,
     cooldownMin: spec.cooldownMin,
+    keyOf: (ctx: RepairContext) => acting.get(ctx) ?? firstKey(ctx),
     async run(ctx: RepairContext): Promise<RepairOutcome> {
       const now = ctx.now;
       try {
         if (!windowIsOpen(spec.window, now, deps)) return skipped(spec.id, `outside window ${spec.window}`);
-        const targets: Array<string | null> = spec.targets ? await spec.targets(ctx) : [null];
+        if (spec.startLeadMin) {
+          const next = (deps.nextVenueOpen ?? defaultNextVenueOpen)(now);
+          const inMin = next ? (next.getTime() - now.getTime()) / 60_000 : Infinity;
+          if (inMin < spec.startLeadMin) return skipped(spec.id, `next venue opens in ${Math.ceil(inMin)} min (< ${spec.startLeadMin}): not starting`);
+        }
+        const targets: Array<string | null> = spec.targets ? spec.targets(ctx) : [null];
         if (targets.length === 0) return skipped(spec.id, 'no target named by the incident');
         const blocked: Array<{ actionKey: string; reason: string }> = [];
         for (const target of targets) {
@@ -105,6 +139,7 @@ export function guarded(spec: RepairSpec, deps: RepairGuardDeps): Repair {
               continue;
             }
           }
+          acting.set(ctx, actionKey);
           try {
             const out = await spec.act(ctx, target);
             return { outcome: out.outcome, detail: { ...out.detail, actionKey, ...(blocked.length ? { passedOver: blocked } : {}) } };
@@ -123,9 +158,11 @@ export function guarded(spec: RepairSpec, deps: RepairGuardDeps): Repair {
 /** The allowlist, in a fixed order, each behind its guard. A missing dependency makes its repair SKIP, never vanish. */
 export function buildRepairs(deps: RepairDeps): Repair[] {
   const specs: RepairSpec[] = [
-    ...Object.keys(RERUN_JOBS).map((alias) => rerunJobSpec(alias, { triggers: deps.triggers, waitMs: deps.waitMs })),
+    ...Object.keys(RERUN_JOBS).map((alias) =>
+      rerunJobSpec(alias, { triggers: deps.triggers, waitMs: deps.waitMs, candleFixup: alias === 'hub-candle-fixup' ? deps.candleFixup : undefined }),
+    ),
     reseedLevelsSpec({ levels: deps.levels }),
-    reconnectTelegramReaderSpec({ telegram: deps.telegram }),
+    reconnectTelegramReaderSpec({ telegram: deps.telegram, restartWaitMs: deps.restartWaitMs }),
     resubscribeFeedTokenSpec({ hub: deps.hub }),
     rerunSelfReviewStageSpec({ selfReview: deps.selfReview, waitMs: deps.waitMs }),
     markStuckExitExecutionSpec({ db: deps.db }),

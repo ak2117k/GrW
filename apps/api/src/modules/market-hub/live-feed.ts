@@ -72,12 +72,13 @@ export class LiveFeed {
   }
 
   /**
-   * Ops-manager repair (2026-11-29): drop and re-add ONE live subscription — a token Angel stopped streaming while
-   * `live` still lists it, which reconcile alone never re-sends. Runs inside the single-flight reconcile (the next
-   * run), so it never races a plan. 'NOT_LIVE' (nothing sent) when the allocation gives the token no live slot.
-   * Rejects when the broker refuses; the token is then re-added by the next reconcile.
+   * Ops-manager repair (2026-11-29): re-send ONE live token to Angel — a token Angel stopped streaming while `live`
+   * still lists it, which reconcile alone never re-sends. Runs inside the single-flight reconcile (the next run),
+   * so it never races a plan, and goes through the broker's session-level resend (pins / ref counts untouched).
+   * 'RESUBSCRIBED' only when the resend reached the session; 'NOT_LIVE' (no live slot) and 'NOT_SENT' (no
+   * session / token not held / no resend) send nothing. Rejects when the session refuses.
    */
-  async resubscribe(ref: Pick<InstrumentRef, 'exchange' | 'token'>): Promise<'RESUBSCRIBED' | 'NOT_LIVE'> {
+  async resubscribe(ref: Pick<InstrumentRef, 'exchange' | 'token'>): Promise<'RESUBSCRIBED' | 'NOT_LIVE' | 'NOT_SENT'> {
     const key = refKey(ref);
     this.resubAsked.add(key);
     this.resubResult.delete(key);
@@ -86,13 +87,14 @@ export class LiveFeed {
     } finally {
       this.resubAsked.delete(key);
     }
-    const out = this.resubResult.get(key) ?? 'NOT_LIVE';
+    const out = this.resubResult.get(key) ?? { result: 'NOT_LIVE' as const };
     this.resubResult.delete(key);
-    return out;
+    if (out.error) throw out.error;
+    return out.result;
   }
 
   private readonly resubAsked = new Set<string>();
-  private readonly resubResult = new Map<string, 'RESUBSCRIBED' | 'NOT_LIVE'>();
+  private readonly resubResult = new Map<string, { result: 'RESUBSCRIBED' | 'NOT_LIVE' | 'NOT_SENT'; reason?: string; error?: Error }>();
 
   /** Start one run now and mark it in flight until it settles (resolved or rejected). */
   private launch(): Promise<Allocation> {
@@ -119,22 +121,32 @@ export class LiveFeed {
     const remove = [...this.live].filter(([k]) => !want.has(k)).map(([k, r]) => [k, r] as const);
     const stillWatched = new Set(alloc.nearLive.map((e) => refKey(e.ref)));
     this.demotionsTotal += remove.filter(([k]) => stillWatched.has(k)).length;
-    // Ops-manager resubscribe requests (resubscribe()): tokens that stay live this run are dropped and re-added.
+    // Ops-manager resubscribe requests (resubscribe()), taken at plan time; sent after this run's plan is applied.
     const asked = [...this.resubAsked];
     for (const k of asked) this.resubAsked.delete(k);
-    const resub = asked.filter((k) => this.live.has(k) && want.has(k)).map((k) => want.get(k)!);
-    for (const k of asked) this.resubResult.set(k, this.live.has(k) && want.has(k) ? 'RESUBSCRIBED' : 'NOT_LIVE');
+    const wasLive = new Set(asked.filter((k) => this.live.has(k) && want.has(k)));
     if (remove.length > 0) await this.d.broker.unsubscribe(remove.map(([, r]) => r));
-    if (resub.length > 0) await this.d.broker.unsubscribe(resub);
-    try {
-      if (add.length > 0 || resub.length > 0) await this.d.broker.subscribe([...add, ...resub]);
-    } catch (err) {
-      // A re-subscribe that fails after its unsubscribe must not stay listed as live, or no later run re-adds it.
-      for (const r of resub) this.live.delete(refKey(r));
-      throw err;
-    }
+    if (add.length > 0) await this.d.broker.subscribe(add);
     this.live = want;
     this.current = alloc;
+    for (const k of asked) {
+      if (!wasLive.has(k)) {
+        this.resubResult.set(k, { result: 'NOT_LIVE' });
+        continue;
+      }
+      // The session-level resend (UserFeedManager.resendToken): an unpin/pin pair would send NOTHING to Angel
+      // while a browser viewer still ref-counts the token. One failure is that caller's, not the run's.
+      if (!this.d.broker.resend) {
+        this.resubResult.set(k, { result: 'NOT_SENT', reason: 'broker has no session resend' });
+        continue;
+      }
+      try {
+        const r = await this.d.broker.resend(want.get(k)!);
+        this.resubResult.set(k, r === 'RESENT' ? { result: 'RESUBSCRIBED' } : { result: 'NOT_SENT', reason: r });
+      } catch (err) {
+        this.resubResult.set(k, { result: 'NOT_SENT', error: err instanceof Error ? err : new Error(String(err)) });
+      }
+    }
     return alloc;
   }
 

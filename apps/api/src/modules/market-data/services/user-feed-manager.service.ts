@@ -213,6 +213,23 @@ export class UserFeedManager {
   }
 
   /**
+   * Ops-manager resubscribe repair (2026-11-29): re-send ONE held token (pinned or viewer-ref-counted) to Angel
+   * at the session — unsubscribe then subscribe just that token — without touching pins or ref counts (an
+   * unpin/pin pair sends nothing while a viewer still holds the token). 'NOT_HELD' / 'NO_SESSION': nothing sent.
+   */
+  async resendToken(userId: string, ref: TokenRef): Promise<'RESENT' | 'NOT_HELD' | 'NO_SESSION'> {
+    const entry = this.registry.get(userId);
+    if (!entry) return 'NO_SESSION';
+    const key = tokenKey(ref);
+    const held = entry.pins.get(key) ?? ((entry.refs.get(key) ?? 0) > 0 ? (entry.tokenRefs.get(key) ?? ref) : null);
+    if (!held) return 'NOT_HELD';
+    entry.lastActive = Date.now();
+    await entry.session.unsubscribe([held]);
+    await entry.session.subscribe([held]);
+    return 'RESENT';
+  }
+
+  /**
    * One-shot historical candle fetch over the user's OWN Angel session. Reuses
    * (or lazily creates) the user's session — the session's own ensureConnected
    * handles login. A fetch adds NO token ref, so an otherwise-idle session may

@@ -48,7 +48,7 @@ describe('DeskMarketAdapter.reseed (ops-manager reseed-levels repair)', () => {
     info.intraday15m.mockClear();
     info.daily.mockClear();
     const out = await a.reseed('nifty', 20);
-    expect(out).toEqual(expect.objectContaining({ underlying: 'NIFTY', found: true, book: true, historicalCalls: 3 }));
+    expect(out).toEqual(expect.objectContaining({ underlying: 'NIFTY', found: true, book: 'built', historicalCalls: 3 }));
     expect(out.bars).toBeGreaterThan(0);
     expect(out.daily).toBe(2);
     expect(info.intraday15m).toHaveBeenCalledTimes(2);
@@ -74,7 +74,17 @@ describe('DeskMarketAdapter.reseed (ops-manager reseed-levels repair)', () => {
 
   it('an unknown underlying is found=false with no fetch', async () => {
     const { a, info } = make();
-    expect(await a.reseed('NOPE', 20)).toEqual({ underlying: 'NOPE', found: false, historicalCalls: 0, bars: 0, daily: 0, book: false });
+    expect(await a.reseed('NOPE', 20)).toEqual({ underlying: 'NOPE', found: false, historicalCalls: 0, bars: 0, daily: 0, book: 'none' });
     expect(info.intraday15m).not.toHaveBeenCalled();
+  });
+
+  it("the shared LevelBookService book is what the desk serves → book 'shared', nothing fetched", async () => {
+    const { a, info, market } = make();
+    const shared = { token: ref.token, pdh: 140, pdl: 96, vwap: 0 };
+    const b = new (a.constructor as typeof DeskMarketAdapter)(market as never, { getLevels: () => shared } as never, {} as never, { mode: 'shadow' } as never, { get: () => info } as never);
+    b.clock = () => T0;
+    expect(await b.reseed('NIFTY', 20)).toEqual({ underlying: 'NIFTY', found: true, historicalCalls: 0, bars: 0, daily: 0, book: 'shared' });
+    expect(info.intraday15m).not.toHaveBeenCalled();
+    expect(info.daily).not.toHaveBeenCalled();
   });
 });

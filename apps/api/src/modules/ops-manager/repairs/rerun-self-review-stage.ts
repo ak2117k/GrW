@@ -11,7 +11,7 @@ export interface SelfReviewRerunner {
 export const RERUNNABLE_STAGES = ['diagnose'] as const;
 
 /**
- * `rerun-self-review-stage`: off-session, once a day. Re-runs the session's review (`numbers.session` /
+ * `rerun-self-review-stage`: off-session and never within 60 min of the next venue open, once a day. Re-runs the session's review (`numbers.session` /
  * `numbers.sessionDate`, else the last closed session) through the runner's backfill path: scoring upserts are
  * idempotent and the diagnosis re-runs because a PARTIAL run is not a DONE one.
  */
@@ -21,6 +21,7 @@ export function rerunSelfReviewStageSpec(deps: { selfReview?: SelfReviewRerunner
     window: 'off-session',
     maxPerDay: 1,
     cooldownMin: 0,
+    startLeadMin: 60,
     async act(ctx: RepairContext): Promise<RepairOutcome> {
       if (!deps.selfReview) return { outcome: 'SKIPPED', detail: { reason: 'self-review runner not wired' } };
       const stage = typeof ctx.numbers.stage === 'string' ? ctx.numbers.stage : 'diagnose';

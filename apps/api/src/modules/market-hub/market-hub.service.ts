@@ -257,9 +257,10 @@ export class MarketHubService implements OnModuleInit, OnModuleDestroy, HubCandl
 
   /**
    * Ops-manager repair (2026-11-29): re-send the live subscription of ONE token (EXCHANGE + token) that stopped
-   * streaming. 'NOT_LIVE' when it holds no live slot, 'NO_HUB' when the hub is not running. Rejects on a broker refusal.
+   * streaming, at the owner's Angel session. 'RESUBSCRIBED' only when it was re-sent; 'NOT_LIVE' (no live slot),
+   * 'NOT_SENT' (no session / not held) and 'NO_HUB' (hub not running) send nothing. Rejects on a session refusal.
    */
-  async ensureSubscribed(ref: Pick<InstrumentRef, 'exchange' | 'token'>): Promise<'RESUBSCRIBED' | 'NOT_LIVE' | 'NO_HUB'> {
+  async ensureSubscribed(ref: Pick<InstrumentRef, 'exchange' | 'token'>): Promise<'RESUBSCRIBED' | 'NOT_LIVE' | 'NOT_SENT' | 'NO_HUB'> {
     return this.engine ? this.engine.resubscribe(ref) : 'NO_HUB';
   }
 

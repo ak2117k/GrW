@@ -5,7 +5,7 @@ import type { RepairContext } from '../domain/ops.types';
 const NOW = new Date('2026-11-25T05:30:00Z'); // NSE open: reseed is allowed any time
 const ctx = (numbers: RepairContext['numbers']): RepairContext => ({ incidentId: 'i', contractId: 'c', numbers, now: NOW });
 
-function levels(book = true, found = true): LevelReseeder & { reseed: jest.Mock } {
+function levels(book: 'shared' | 'built' | 'none' = 'built', found = true): LevelReseeder & { reseed: jest.Mock } {
   return { reseed: jest.fn(async (u: string) => ({ underlying: u, found, historicalCalls: 3, bars: 40, daily: 20, book })) };
 }
 
@@ -25,7 +25,8 @@ describe('reseed-levels', () => {
     expect(lv.reseed).toHaveBeenCalledWith('SENSEX', RESEED_HISTORY_BUDGET);
     expect(RESEED_HISTORY_BUDGET).toBeLessThanOrEqual(20);
     expect(repo.actionsToday).toHaveBeenCalledWith('reseed-levels:SENSEX', NOW);
-    expect(out).toMatchObject({ outcome: 'DONE', detail: { actionKey: 'reseed-levels:SENSEX', historicalCalls: 3, book: true } });
+    expect(out).toMatchObject({ outcome: 'DONE', detail: { actionKey: 'reseed-levels:SENSEX', historicalCalls: 3, book: 'built' } });
+    expect(r.keyOf!(ctx({ missing: 'SENSEX,BANKEX' }))).toBe('reseed-levels:SENSEX');
   });
 
   it('3 a day per underlying: a spent one is passed over for the next', async () => {
@@ -39,9 +40,16 @@ describe('reseed-levels', () => {
 
   it('no book after the reseed → FAILED (counts toward the day); unknown underlying → FAILED', async () => {
     const repo = { actionsToday: jest.fn(async () => 0), lastAction: jest.fn(async () => null) };
-    const noBook = buildRepairs({ repo, levels: levels(false) }).find((x) => x.id === 'reseed-levels')!;
+    const noBook = buildRepairs({ repo, levels: levels('none') }).find((x) => x.id === 'reseed-levels')!;
     expect((await noBook.run(ctx({ underlying: 'NIFTY' }))).outcome).toBe('FAILED');
-    const unknown = buildRepairs({ repo, levels: levels(false, false) }).find((x) => x.id === 'reseed-levels')!;
+    const unknown = buildRepairs({ repo, levels: levels('none', false) }).find((x) => x.id === 'reseed-levels')!;
     expect((await unknown.run(ctx({ underlying: 'NOPE' }))).detail.reason).toBe('underlying not resolved');
+  });
+
+  it('the shared LevelBookService book is served → SKIPPED, not DONE', async () => {
+    const repo = { actionsToday: jest.fn(async () => 0), lastAction: jest.fn(async () => null) };
+    const r = buildRepairs({ repo, levels: levels('shared') }).find((x) => x.id === 'reseed-levels')!;
+    const out = await r.run(ctx({ underlying: 'NIFTY' }));
+    expect(out).toMatchObject({ outcome: 'SKIPPED', detail: { book: 'shared', actionKey: 'reseed-levels:NIFTY' } });
   });
 });

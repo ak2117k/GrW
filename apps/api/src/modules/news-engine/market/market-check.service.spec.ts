@@ -171,3 +171,90 @@ describe('MarketCheckService.check', () => {
     expect((await svc.check('NIFTY', SINCE, NOW)).moveAtr).toBe(0.5);
   });
 });
+
+describe('review round 1', () => {
+  const desk = () => ({ priceAt: jest.fn(async () => null), trend15m: jest.fn(async () => 'UP (x)'), ltp: jest.fn(async () => 103) });
+  const oiCall = (q: jest.Mock) => q.mock.calls.find((c) => (c[0] as unknown as string[]).join('?').includes('oi_snapshots'));
+
+  it('I1: NSE story at 19:00 IST with no bar → anchor = that day\'s 15:30 close (rows up to the next IST midnight)', async () => {
+    const days = [...FLAT_DAYS.slice(0, 5), { high: 101, low: 99, close: 99 }];
+    const dailyBars = jest.fn(async () => days);
+    const { svc } = make({ desk: desk(), impact: { dailyBars } });
+    const since = new Date('2026-11-26T13:30:00.000Z'); // Thu 19:00 IST
+    const r = await svc.check('NIFTY', since, NOW);
+    expect(dailyBars).toHaveBeenCalledWith('NIFTY', new Date('2026-11-26T18:30:00.000Z'), 20); // Fri 00:00 IST: Thu's session included
+    expect(r.moveAtr).toBe(2); // (103 − 99) / 2
+  });
+
+  it('I1: mid-session story with no bar → the previous session; holiday skipped; weekend → Friday', async () => {
+    const cases: Array<[string, string, string]> = [
+      ['NIFTY', '2026-11-26T05:30:00.000Z', '2026-11-25T18:30:00.000Z'], // Thu 11:00 IST → Wed's session
+      ['NIFTY', '2026-11-25T02:30:00.000Z', '2026-11-23T18:30:00.000Z'], // Wed 08:00 IST, Tue 24 Nov holiday → Mon's
+      ['NIFTY', '2026-11-29T04:30:00.000Z', '2026-11-27T18:30:00.000Z'], // Sun → Fri's
+      ['CRUDEOIL', '2026-11-26T14:30:00.000Z', '2026-11-25T18:30:00.000Z'], // MCX at 20:00 IST still open → Wed's
+    ];
+    for (const [u, s, before] of cases) {
+      const dailyBars = jest.fn(async (_u: string, _before: Date, _days?: number) => FLAT_DAYS);
+      await make({ desk: desk(), impact: { dailyBars } }).svc.check(u, new Date(s), NOW);
+      expect([u, s, dailyBars.mock.calls[0][1]]).toEqual([u, s, new Date(before)]);
+    }
+  });
+
+  it('I3: cold underlyings beyond maxColdFetchesPerTick skip the desk reads (price missing); warm ones and beginTick() reset', async () => {
+    const d = desk();
+    const { svc } = make({ desk: d, impact: { dailyBars: jest.fn(async () => FLAT_DAYS) } });
+    expect(svc.maxColdFetchesPerTick).toBe(3);
+    svc.maxColdFetchesPerTick = 1;
+    svc.beginTick();
+    await svc.check('NIFTY', SINCE, NOW);
+    const calls = d.priceAt.mock.calls.length;
+    expect(calls).toBeGreaterThan(0);
+    const b = await svc.check('BANKNIFTY', SINCE, NOW);
+    expect(d.priceAt.mock.calls.length).toBe(calls);
+    expect(d.trend15m).toHaveBeenCalledTimes(1);
+    expect(b.missing).toEqual(expect.arrayContaining(['price', 'trend']));
+    expect(svc.coldFetchesLeft()).toBe(0);
+    await svc.check('NIFTY', SINCE, NOW); // warm: allowed
+    expect(d.priceAt.mock.calls.length).toBeGreaterThan(calls);
+    svc.beginTick();
+    expect(svc.coldFetchesLeft()).toBe(1);
+    const b2 = await svc.check('BANKNIFTY', SINCE, NOW);
+    expect(b2.missing).not.toContain('price');
+  });
+
+  it('OI: venue open → the now-side snapshot must be ≤ 30 min old; closed → 4 days; next expiry from the day after today', async () => {
+    const open = make({ desk: desk(), impact: { dailyBars: jest.fn(async () => FLAT_DAYS) }, oi: { now_sum: 10, then_sum: 10 } });
+    await open.svc.check('NIFTY', SINCE, NOW); // Fri 12:00 IST
+    const vals = oiCall(open.queryRaw)!.slice(1);
+    expect(vals).toEqual(expect.arrayContaining([new Date(NOW.getTime() - 30 * 60_000), new Date('2026-11-27T18:30:00.000Z'), 'NFO']));
+    const sun = new Date('2026-11-29T05:00:00.000Z');
+    const closed = make({ desk: desk(), impact: { dailyBars: jest.fn(async () => FLAT_DAYS) }, oi: { now_sum: 10, then_sum: 10 } });
+    await closed.svc.check('NIFTY', SINCE, sun);
+    expect(oiCall(closed.queryRaw)!.slice(1)).toEqual(expect.arrayContaining([new Date(sun.getTime() - 4 * 86_400_000)]));
+  });
+
+  it('OI: option queries filter by the expected exchange (BFO for SENSEX / BANKEX, MCX for commodities, NFO else)', async () => {
+    for (const [u, ex] of [
+      ['SENSEX', 'BFO'],
+      ['BANKEX', 'BFO'],
+      ['CRUDEOIL', 'MCX'],
+      ['GOLDM', 'MCX'],
+      ['RELIANCE', 'NFO'],
+    ]) {
+      const m = make({ desk: desk(), impact: { dailyBars: jest.fn(async () => FLAT_DAYS) }, oi: { now_sum: 10, then_sum: 10 } });
+      await m.svc.check(u, SINCE, NOW);
+      expect([u, oiCall(m.queryRaw)!.slice(1)]).toEqual([u, expect.arrayContaining([ex])]);
+    }
+  });
+
+  it('dailyBars resolving null never loses the yardstick: the broker daily fallback still runs', async () => {
+    const info = { daily: jest.fn(async () => ['2026-11-19', '2026-11-20', '2026-11-21', '2026-11-24', '2026-11-25', '2026-11-26'].map((day) => ({ day, high: 101, low: 99, close: 100 }))) };
+    const { svc } = make({
+      desk: { priceAt: jest.fn(async (_u: string, at: Date) => (at.getTime() === SINCE.getTime() ? 100 : 103)), trend15m: jest.fn(async () => 'UP (x)') },
+      impact: { dailyBars: jest.fn(async () => null) },
+      watch: { underlyingRef: jest.fn(async () => ({ exchange: 'NSE', token: '1', symbol: 'X' })) },
+      info,
+    });
+    expect((await svc.check('NIFTY', SINCE, NOW)).moveAtr).toBe(1.5);
+  });
+});

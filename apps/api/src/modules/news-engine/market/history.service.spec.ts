@@ -115,3 +115,18 @@ describe('HistoryService.similar', () => {
     expect(q).not.toHaveBeenCalled();
   });
 });
+
+describe('HistoryService.similar — review round 1 (I2)', () => {
+  it('one row per thread in SQL (DISTINCT ON thread, live first, newest), then order + limit in SQL — busy threads cannot crowd out others', async () => {
+    const queryRaw = jest.fn(async () => []);
+    const svc = new HistoryService({ $queryRaw: queryRaw } as any);
+    await svc.similar('rates', 'NIFTY', 'rbi_mpc', 5);
+    const [strings, ...values] = queryRaw.mock.calls[0] as unknown as [string[], ...unknown[]];
+    const sql = strings.join('?').replace(/\s+/g, ' ');
+    expect(sql).toMatch(/DISTINCT ON \(v\.thread_id\)/);
+    expect(sql).toMatch(/ORDER BY v\.thread_id, g\.backfilled ASC, g\.graded_at DESC/);
+    expect(sql).toMatch(/LIMIT \?$/);
+    expect(values[values.length - 1]).toBe(5);
+    expect(values).toContain('rbi_mpc');
+  });
+});

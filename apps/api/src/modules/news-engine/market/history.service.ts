@@ -4,8 +4,6 @@ import { isNewsKind, type HistoryCase, type NewsKind } from '../domain/news-engi
 
 /** Default number of past cases handed to the thread agent. */
 export const HISTORY_LIMIT = 8;
-/** Graded rows read before ranking (newest first; several view revisions of one thread collapse to one case). */
-export const HISTORY_CANDIDATES = 200;
 
 /**
  * A past case for the thread agent's history input. `backfilled` flags a view rebuilt from old news (history
@@ -107,17 +105,24 @@ export class HistoryService {
     const before = opts.before instanceof Date && Number.isFinite(opts.before.getTime()) ? opts.before : new Date();
     const exclude = opts.excludeThreadId ?? null;
     try {
+      const ek = eventKind ?? null;
+      // One case per thread IN SQL (its live grade over a backfilled one, then the newest), then the final order
+      // and limit — a thread with many graded revisions cannot crowd the others out of the candidate set.
       const rows = await this.prisma.$queryRaw<DbRow[]>`
-        SELECT v.thread_id, g.kind, g.underlying, g.direction, g.probability, g.move_atr, g.direction_hit, g.backfilled,
-               e.kind AS event_kind, g.graded_at
-        FROM news_view_grades g
-        JOIN news_thread_views v ON v.id = g.view_id
-        JOIN news_threads t ON t.id = v.thread_id
-        LEFT JOIN market_events e ON e.id = t.event_id
-        WHERE g.kind = ${kind} AND g.underlying = ${u} AND g.graded_at <= ${before}
-          AND (${exclude}::text IS NULL OR v.thread_id <> ${exclude}::text)
-        ORDER BY g.backfilled ASC, g.graded_at DESC
-        LIMIT ${HISTORY_CANDIDATES}`;
+        SELECT * FROM (
+          SELECT DISTINCT ON (v.thread_id)
+                 v.thread_id, g.kind, g.underlying, g.direction, g.probability, g.move_atr, g.direction_hit, g.backfilled,
+                 e.kind AS event_kind, g.graded_at
+          FROM news_view_grades g
+          JOIN news_thread_views v ON v.id = g.view_id
+          JOIN news_threads t ON t.id = v.thread_id
+          LEFT JOIN market_events e ON e.id = t.event_id
+          WHERE g.kind = ${kind} AND g.underlying = ${u} AND g.graded_at <= ${before}
+            AND (${exclude}::text IS NULL OR v.thread_id <> ${exclude}::text)
+          ORDER BY v.thread_id, g.backfilled ASC, g.graded_at DESC
+        ) c
+        ORDER BY c.backfilled ASC, COALESCE(${ek}::text IS NOT NULL AND c.event_kind = ${ek}::text, false) DESC, c.graded_at DESC
+        LIMIT ${n}`;
       const cands: HistoryCandidate[] = (rows ?? []).map((r) => ({
         threadId: String(r.thread_id ?? ''),
         kind: isNewsKind(r.kind) ? r.kind : kind,

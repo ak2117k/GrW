@@ -9,6 +9,7 @@ import {
 } from '@nestjs/schedule/dist/schedule.constants';
 import { SchedulerOrchestrator } from '@nestjs/schedule/dist/scheduler.orchestrator';
 import type { JobTriggers } from '../../modules/ops-manager/domain/ops.types';
+import { bootJobsEnabled } from '../utils/boot-jobs';
 import { JobRunRepository } from './job-run.repository';
 import { JobRunnerService } from './job-runner.service';
 import { runInOutputScope, type RunScope } from './output-count';
@@ -16,6 +17,14 @@ import { runInOutputScope, type RunScope } from './output-count';
 /** A job ticking more often than this is sampled: every failure, but one SUCCESS per {@link SAMPLE_SUCCESS_MS}. */
 export const HIGH_FREQUENCY_BELOW_MS = 5 * 60_000;
 export const SAMPLE_SUCCESS_MS = 30 * 60_000;
+/** A sampled job failing every tick writes at most one FAILED row per this, with `failedCount=N` in the error. */
+export const SAMPLE_FAILURE_MS = 10 * 60_000;
+
+/** `AiSetupsModule` → `ai-setups`: the stable suffix that tells two same-named `Class.method` jobs apart. */
+export function moduleBaseName(moduleClassName: string | undefined): string {
+  const base = (moduleClassName ?? '').replace(/Module$/, '');
+  return base ? base.replace(/([a-z0-9])([A-Z])/g, '$1-$2').replace(/([A-Z])([A-Z][a-z])/g, '$1-$2').toLowerCase() : 'unknown';
+}
 
 type Method = (...args: unknown[]) => unknown;
 
@@ -46,6 +55,13 @@ interface ScheduledJob {
   /** Undefined = not computed yet; null = unknown (recorded like a normal job). */
   periodMs?: number | null;
   lastSampledSuccessAt: number;
+  lastFailureRowAt?: number;
+  failuresSinceRow?: number;
+  /** Calls not yet settled (ticks and triggers). */
+  inFlight?: number;
+  /** For names and the boot log: `Class.method` and the module it was found in. */
+  origin: string;
+  moduleBase: string;
 }
 
 const describe = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/\s+/g, ' ').slice(0, 200);
@@ -69,7 +85,17 @@ const describe = (e: unknown) => (e instanceof Error ? e.message : String(e)).re
  * Jobs that go through `JobRunnerService` record themselves and get no second row: the runner marks
  * the current scope synchronously on entry, and its names are skipped.
  *
- * Name: the decorator's `name` if given, else `Class.method`.
+ * Name: the decorator's `name` if given, else `Class.method`. An unnamed `Class.method` found in more
+ * than one module is `Class.method@<module>` on every copy (stable across boots, not discovery order).
+ * A name registered twice keeps the LAST registration, as the scheduler does.
+ *
+ * WHAT A ROW MEANS. `SUCCESS` means the method RETURNED, not that its work succeeded — most jobs here
+ * catch and log their own errors, and some skip on a gate (market hours, lease, flags) and return.
+ * `FAILED` means it threw. `outputCount` (reportOutput) is how a job says what it actually produced.
+ *
+ * TRIGGERS. `run(name)` only accepts names on the allowlist given by `setTriggerAllowlist` (empty by
+ * default: nothing is triggerable). It refuses (FAILED) while the job is in flight, when BOOT_JOBS=false
+ * (the scheduler would not run it either), and reports FAILED when the job's lease was held elsewhere.
  */
 @Injectable()
 export class CronRecorderService implements OnApplicationBootstrap, JobTriggers {
@@ -80,6 +106,9 @@ export class CronRecorderService implements OnApplicationBootstrap, JobTriggers 
   private readonly wrapped = new WeakSet<Method>();
   /** Jobs seen entering JobRunnerService only after their first await — not recorded again. */
   private readonly runnerBacked = new Set<string>();
+  private allowlist = new Set<string>();
+  /** Kept jobs in discovery (= scheduler registration) order. */
+  private ordered: ScheduledJob[] = [];
   private discovered = false;
   private installed = false;
 
@@ -105,7 +134,11 @@ export class CronRecorderService implements OnApplicationBootstrap, JobTriggers 
     try {
       this.discover();
       const n = this.wrapScheduled();
-      this.logger.log(`cron recorder: ${this.jobs.size} scheduled job(s) found, ${n} recorded in job_runs`);
+      // The name mapping, once: what each job_runs name stands for.
+      const mapping = [...this.jobs.values()]
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .map((j) => (j.name === j.origin || j.name === j.registeredName ? j.name : `${j.name}=${j.origin}`));
+      this.logger.log(`cron recorder: ${this.jobs.size} scheduled job(s), ${n} recorded in job_runs: ${mapping.join(', ')}`);
       return n;
     } catch (e) {
       this.logger.warn(`cron recorder not installed: ${describe(e)} — jobs run unrecorded, unchanged`);
@@ -113,19 +146,35 @@ export class CronRecorderService implements OnApplicationBootstrap, JobTriggers 
     }
   }
 
-  names(): string[] {
-    this.safeDiscover();
-    return [...this.jobs.keys()].sort();
+  /** The only names `run()` accepts. Replaces the previous list; empty (the default) = nothing triggerable. */
+  setTriggerAllowlist(names: string[]): void {
+    this.allowlist = new Set(names);
   }
 
-  /** Runs the job's scheduled method now, recorded exactly like a tick. */
+  /** Triggerable names: discovered AND on the allowlist. */
+  names(): string[] {
+    this.safeDiscover();
+    return [...this.jobs.keys()].filter((n) => this.allowlist.has(n)).sort();
+  }
+
+  /**
+   * Runs the job's scheduled method now, recorded exactly like a tick. 'RAN' only when the method
+   * actually executed and returned (a runner-backed job whose lease was held elsewhere is 'FAILED').
+   */
   async run(jobName: string): Promise<'RAN' | 'UNKNOWN_JOB' | 'FAILED'> {
     this.safeDiscover();
-    const job = this.jobs.get(jobName);
+    const job = this.allowlist.has(jobName) ? this.jobs.get(jobName) : undefined;
     if (!job) return 'UNKNOWN_JOB';
-    const { result, recorded } = this.execute(job, []);
+    const refuse = (reason: string): 'FAILED' => {
+      this.logger.warn(`triggered job "${jobName}" not run: ${reason}`);
+      return 'FAILED';
+    };
+    if (!bootJobsEnabled()) return refuse('boot-jobs-disabled');
+    if ((job.inFlight ?? 0) > 0) return refuse('in-flight');
+    const { result, recorded, scope } = this.execute(job, []);
     try {
       await result;
+      if (scope.leaseSkipped) return refuse('lease-held');
       return 'RAN';
     } catch (e) {
       this.logger.warn(`triggered job "${jobName}" failed: ${describe(e)}`);
@@ -149,50 +198,67 @@ export class CronRecorderService implements OnApplicationBootstrap, JobTriggers 
   private discover(): void {
     if (this.discovered) return;
     this.discovered = true;
+    const found: ScheduledJob[] = [];
     const wrappers = [...this.discovery.getControllers(), ...this.discovery.getProviders()];
     for (const wrapper of wrappers) {
       const instance = wrapper.instance as Record<string, unknown> | undefined;
       if (!instance || typeof instance !== 'object' || !Object.getPrototypeOf(instance)) continue;
       if (!wrapper.isDependencyTreeStatic()) continue;
       const className = (instance.constructor as { name?: string } | undefined)?.name || String(wrapper.name);
+      const moduleBase = moduleBaseName((wrapper as { host?: { metatype?: { name?: string } } }).host?.metatype?.name);
       for (const key of this.scanner.getAllMethodNames(Object.getPrototypeOf(instance))) {
         const method = instance[key];
         if (typeof method !== 'function') continue;
         const type = Reflect.getMetadata(SCHEDULER_TYPE, method) as SchedulerType | undefined;
+        const origin = `${className}.${key}`;
+        const base = { instance, method: method as Method, origin, moduleBase, lastSampledSuccessAt: Number.NEGATIVE_INFINITY };
         if (type === SchedulerType.CRON) {
           const options = Reflect.getMetadata(SCHEDULE_CRON_OPTIONS, method) as { name?: string } | undefined;
           if (!options) continue;
-          this.add({
-            name: options.name || `${className}.${key}`,
-            kind: 'cron',
-            instance,
-            method: method as Method,
-            options,
-            registeredName: options.name || undefined,
-            lastSampledSuccessAt: Number.NEGATIVE_INFINITY,
-          });
+          found.push({ ...base, name: options.name || origin, kind: 'cron', options, registeredName: options.name || undefined });
         } else if (type === SchedulerType.INTERVAL) {
           const meta = Reflect.getMetadata(SCHEDULE_INTERVAL_OPTIONS, method) as { timeout?: number } | undefined;
           const registeredName = (Reflect.getMetadata(SCHEDULER_NAME, method) as string | undefined) || undefined;
-          this.add({
-            name: registeredName || `${className}.${key}`,
+          found.push({
+            ...base,
+            name: registeredName || origin,
             kind: 'interval',
-            instance,
-            method: method as Method,
             registeredName,
             intervalMs: typeof meta?.timeout === 'number' ? meta.timeout : undefined,
-            lastSampledSuccessAt: Number.NEGATIVE_INFINITY,
           });
         }
       }
     }
+    this.assignNames(found);
+    const kept = new Set(this.jobs.values());
+    this.ordered = found.filter((j) => kept.has(j)); // registration order, for pairing with the scheduler
   }
 
-  private add(job: ScheduledJob): void {
-    let name = job.name;
-    for (let i = 2; this.jobs.has(name); i++) name = `${job.name}#${i}`;
-    job.name = name;
-    this.jobs.set(name, job);
+  /**
+   * Stable names. A registered name used twice keeps only the LAST registration — the scheduler's map is
+   * keyed by name, so the earlier one never ticks. An unnamed `Class.method` in several modules becomes
+   * `Class.method@<module>` on every copy; `#n` only if two copies share a module too.
+   */
+  private assignNames(found: ScheduledJob[]): void {
+    const groups = new Map<string, ScheduledJob[]>();
+    for (const j of found) groups.set(`${j.kind}:${j.name}`, [...(groups.get(`${j.kind}:${j.name}`) ?? []), j]);
+    for (const group of groups.values()) {
+      if (group[0].registeredName) {
+        if (group.length > 1) this.logger.warn(`cron recorder: "${group[0].name}" registered ${group.length}× — the scheduler keeps the last`);
+        this.put(group[group.length - 1], group[0].name);
+      } else if (group.length === 1) {
+        this.put(group[0], group[0].name);
+      } else {
+        for (const j of group) this.put(j, `${j.origin}@${j.moduleBase}`);
+      }
+    }
+  }
+
+  private put(job: ScheduledJob, name: string): void {
+    let unique = name;
+    for (let i = 2; this.jobs.has(unique); i++) unique = `${name}#${i}`;
+    job.name = unique;
+    this.jobs.set(unique, job);
   }
 
   // ---- wrapping ----
@@ -208,13 +274,18 @@ export class CronRecorderService implements OnApplicationBootstrap, JobTriggers 
   private wrapScheduled(): number {
     const orch = this.orchestrator();
     if (!orch) return 0;
-    const all = [...this.jobs.values()];
+    const all = this.ordered;
     let n = 0;
 
-    // Crons pair by metadata identity: the scheduler stored the very options object the decorator set.
+    // A named cron is keyed by its name, and the scheduler kept the LAST registration (discover() keeps only
+    // that one too). Unnamed crons pair by metadata identity — the scheduler stored the very options object
+    // the decorator set — in registration order.
+    const namedCron = new Map(all.filter((j) => j.kind === 'cron' && j.registeredName).map((j) => [j.registeredName as string, j]));
     const usedCron = new Set<ScheduledJob>();
-    for (const entry of Object.values(orch.cronJobs ?? {})) {
-      const job = all.find((j) => j.kind === 'cron' && !usedCron.has(j) && j.options === entry.options);
+    for (const [key, entry] of Object.entries(orch.cronJobs ?? {})) {
+      const job =
+        namedCron.get(key) ??
+        all.find((j) => j.kind === 'cron' && !j.registeredName && !usedCron.has(j) && j.options === entry.options);
       if (!job) continue;
       usedCron.add(job);
       if (this.swap(entry, job)) n++;
@@ -289,15 +360,21 @@ export class CronRecorderService implements OnApplicationBootstrap, JobTriggers 
    * Calls the job (synchronously, first) and starts its recording alongside. `result` is the job's own
    * promise; `recorded` never rejects.
    */
-  private execute(job: ScheduledJob, args: unknown[]): { result: Promise<unknown>; recorded: Promise<void> } {
+  private execute(job: ScheduledJob, args: unknown[]): { result: Promise<unknown>; recorded: Promise<void>; scope: RunScope } {
     const scope: RunScope = {};
     const startedAt = new Date(this.now());
     let result: Promise<unknown>;
+    // In flight from the call until the job settles — shared by scheduled ticks and triggers (run() refuses meanwhile).
+    job.inFlight = (job.inFlight ?? 0) + 1;
     try {
       result = Promise.resolve(runInOutputScope(scope, () => job.method.apply(job.instance, args)));
     } catch (err) {
       result = Promise.reject(err);
     }
+    const settle = () => {
+      job.inFlight = Math.max(0, (job.inFlight ?? 1) - 1);
+    };
+    result.then(settle, settle);
     let recorded: Promise<void>;
     try {
       recorded = this.record(job, scope, startedAt, result).catch(() => undefined);
@@ -305,7 +382,7 @@ export class CronRecorderService implements OnApplicationBootstrap, JobTriggers 
       recorded = Promise.resolve();
       result.catch(() => undefined); // the caller still handles it; this only stops a stray rejection here
     }
-    return { result, recorded };
+    return { result, recorded, scope };
   }
 
   private selfRecorded(job: ScheduledJob, scope: RunScope): boolean {
@@ -333,9 +410,19 @@ export class CronRecorderService implements OnApplicationBootstrap, JobTriggers 
 
     if (sampled) {
       if (late) return;
+      const at = finishedAt.getTime();
       if (outcome === 'SUCCESS') {
-        if (finishedAt.getTime() - job.lastSampledSuccessAt < SAMPLE_SUCCESS_MS) return;
-        job.lastSampledSuccessAt = finishedAt.getTime();
+        if (at - job.lastSampledSuccessAt < SAMPLE_SUCCESS_MS) return;
+        job.lastSampledSuccessAt = at;
+      } else {
+        // First failure gets its row; a job failing every tick then writes at most one row per
+        // SAMPLE_FAILURE_MS, carrying how many failures it stands for.
+        job.failuresSinceRow = (job.failuresSinceRow ?? 0) + 1;
+        if (at - (job.lastFailureRowAt ?? Number.NEGATIVE_INFINITY) < SAMPLE_FAILURE_MS) return;
+        const count = job.failuresSinceRow;
+        job.failuresSinceRow = 0;
+        job.lastFailureRowAt = at;
+        if (count > 1) error = `failedCount=${count}: ${describe(error)}`;
       }
       await this.runs.recordCompleted(job.name, startedAt, finishedAt, outcome, error, scope.outputCount);
     } else {

@@ -15,13 +15,17 @@ import { reportOutput } from './output-count';
 
 const calls: string[] = [];
 let failNext = false;
+let failAlways = false;
+let leaseHeld = false;
 let resolveSlow: (() => void) | null = null;
 
 @Injectable()
 class NightlyJobs {
+  tag = '';
+
   @Cron('0 30 1 * * *', { name: 'nightly-export', timeZone: 'Asia/Kolkata' })
   async exportRows(): Promise<number> {
-    calls.push('export');
+    calls.push(`export${this.tag}`);
     await Promise.resolve();
     reportOutput(7);
     return 7;
@@ -61,6 +65,7 @@ class Pollers {
   @Interval(30_000)
   poll(): void {
     calls.push('poll');
+    if (failAlways) throw new Error('poll down');
     if (failNext) {
       failNext = false;
       throw new Error('poll broke');
@@ -83,7 +88,7 @@ function makeRepo() {
       if (row) Object.assign(row, { outcome, error: error === undefined ? null : String((error as Error).message ?? error), outputCount });
     }),
     recordCompleted: jest.fn(async (jobName: string, _s: Date, _f: Date, outcome: string, error?: unknown, outputCount?: number) => {
-      rows.push({ id: `row-${++seq}`, jobName, outcome, error: error === undefined ? null : (error as Error).message, outputCount });
+      rows.push({ id: `row-${++seq}`, jobName, outcome, error: error === undefined ? null : error instanceof Error ? error.message : String(error), outputCount });
     }),
     recordSkipped: jest.fn(async () => undefined),
     maybePrune: jest.fn(async () => 0),
@@ -103,6 +108,8 @@ describe('CronRecorderService', () => {
   beforeEach(async () => {
     calls.length = 0;
     failNext = false;
+    failAlways = false;
+    leaseHeld = false;
     repo = makeRepo();
     moduleRef = await Test.createTestingModule({
       imports: [ScheduleModule.forRoot(), DiscoveryModule],
@@ -117,11 +124,15 @@ describe('CronRecorderService', () => {
       .overrideProvider(JobRunnerService)
       .useFactory({
         factory: (runs: JobRunRepository) =>
-          new JobRunnerService({ runExclusive: async (_n: string, _t: number, fn: () => Promise<unknown>) => fn() } as never, runs),
+          new JobRunnerService(
+            { runExclusive: async (_n: string, _t: number, fn: () => Promise<unknown>) => (leaseHeld ? null : fn()) } as never,
+            runs,
+          ),
         inject: [JobRunRepository],
       })
       .compile();
     recorder = moduleRef.get(CronRecorderService);
+    recorder.setTriggerAllowlist(['nightly-export', 'NightlyJobs.sweep', 'runner-backed', 'slow']);
     clock = Date.UTC(2026, 10, 29, 20, 0, 0);
     recorder.now = () => clock;
     await moduleRef.init(); // boot hooks: scheduler mounts, recorder installs (either order)
@@ -203,8 +214,68 @@ describe('CronRecorderService', () => {
     expect(repo.rows).toEqual([]);
   });
 
-  it('names() lists every scheduled job by registered name or Class.method', () => {
-    expect(recorder.names()).toEqual(['NightlyJobs.sweep', 'Pollers.poll', 'nightly-export', 'runner-backed', 'slow']);
+  it('names() lists the triggerable jobs: discovered AND on the allowlist', () => {
+    recorder.setTriggerAllowlist(['NightlyJobs.sweep', 'nightly-export', 'not-a-job']);
+    expect(recorder.names()).toEqual(['NightlyJobs.sweep', 'nightly-export']);
+  });
+
+  it('a job not on the trigger allowlist is UNKNOWN_JOB and does not run (default allowlist is empty)', async () => {
+    await expect(recorder.run('Pollers.poll')).resolves.toBe('UNKNOWN_JOB');
+    recorder.setTriggerAllowlist([]);
+    await expect(recorder.run('nightly-export')).resolves.toBe('UNKNOWN_JOB');
+    expect(calls).toEqual([]);
+  });
+
+  it('run() while a tick of the same job is in flight is FAILED (in-flight) and calls nothing a second time', async () => {
+    const warn = jest.spyOn((recorder as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn');
+    const tick = registry.getCronJob('slow').fireOnTick();
+    expect(calls).toEqual(['slow']);
+    await expect(recorder.run('slow')).resolves.toBe('FAILED');
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('in-flight'));
+    expect(calls).toEqual(['slow']);
+    resolveSlow!();
+    await tick;
+    await flush();
+    // Once the tick has settled the job is triggerable again.
+    const again = recorder.run('slow');
+    resolveSlow!();
+    await expect(again).resolves.toBe('RAN');
+    expect(calls).toEqual(['slow', 'slow']);
+  });
+
+  it('a runner-backed job skipped on its lease is FAILED (lease-held), not RAN', async () => {
+    leaseHeld = true;
+    const warn = jest.spyOn((recorder as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn');
+    await expect(recorder.run('runner-backed')).resolves.toBe('FAILED');
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('lease-held'));
+    expect(repo.recordSkipped).toHaveBeenCalledWith('runner-backed');
+  });
+
+  it('BOOT_JOBS=false: run() refuses (FAILED) and calls nothing, as the scheduler would not run it either', async () => {
+    process.env.BOOT_JOBS = 'false';
+    try {
+      await expect(recorder.run('nightly-export')).resolves.toBe('FAILED');
+      expect(calls).toEqual([]);
+    } finally {
+      delete process.env.BOOT_JOBS;
+    }
+  });
+
+  it('a sampled job writes its first failure, then at most one FAILED row per 10 min carrying failedCount', async () => {
+    const timer = intervalTimer();
+    failAlways = true;
+    for (let i = 0; i < 20; i++) {
+      await timer._onTimeout(); // 20 failures over 10 min
+      await flush();
+      clock += 30_000;
+    }
+    const failed = () => repo.rows.filter((r) => r.outcome === 'FAILED');
+    expect(failed()).toHaveLength(1);
+    expect(failed()[0].error).toBe('poll down');
+    await timer._onTimeout(); // 10 min after the first row: one more row, counting the 20 since it
+    await flush();
+    expect(failed()).toHaveLength(2);
+    expect(failed()[1].error).toBe('failedCount=20: poll down');
   });
 
   it('run(name) invokes the job with the same recording', async () => {
@@ -267,7 +338,7 @@ describe('CronRecorderService installed before the scheduler mounts', () => {
     expect(recorder.install()).toBe(0);
   });
 
-  it('without the scheduler (BOOT_JOBS=false) wraps nothing but still triggers by name', async () => {
+  it('without the scheduler module loaded wraps nothing but still triggers by name', async () => {
     calls.length = 0;
     const repo = makeRepo();
     const { discovery, scanner } = discoveryOf(new NightlyJobs({} as never), ['exportRows']);
@@ -277,8 +348,66 @@ describe('CronRecorderService installed before the scheduler mounts', () => {
       },
     };
     const recorder = new CronRecorderService(discovery as never, scanner as never, moduleRef as never, repo as never, { jobNames: () => new Set() } as never);
+    recorder.setTriggerAllowlist(['nightly-export']);
     expect(recorder.install()).toBe(0);
     await expect(recorder.run('nightly-export')).resolves.toBe('RAN');
     expect(repo.rows).toEqual([expect.objectContaining({ jobName: 'nightly-export', outcome: 'SUCCESS', outputCount: 7 })]);
+  });
+
+  const host = (moduleClass: string) => ({ metatype: { name: moduleClass } });
+
+  it('a named job registered twice pairs with the LAST instance (the one the scheduler kept)', async () => {
+    calls.length = 0;
+    const repo = makeRepo();
+    const a = new NightlyJobs({} as never);
+    const b = new NightlyJobs({} as never);
+    a.tag = 'A';
+    b.tag = 'B';
+    const options = Reflect.getMetadata('SCHEDULE_CRON_OPTIONS', Object.getPrototypeOf(a).exportRows);
+    const entry: { target: (...x: unknown[]) => Promise<void>; options: object } = { target: jest.fn(async () => undefined), options };
+    const discovery = {
+      getControllers: () => [],
+      getProviders: () => [
+        { instance: a, name: 'NightlyJobs', host: host('FirstModule'), isDependencyTreeStatic: () => true },
+        { instance: b, name: 'NightlyJobs', host: host('SecondModule'), isDependencyTreeStatic: () => true },
+      ],
+    };
+    const recorder = new CronRecorderService(
+      discovery as never,
+      { getAllMethodNames: () => ['exportRows'] } as never,
+      { get: () => ({ cronJobs: { 'nightly-export': entry }, intervals: {} }) } as never,
+      repo as never,
+      { jobNames: () => new Set() } as never,
+    );
+    recorder.setTriggerAllowlist(['nightly-export']);
+    expect(recorder.install()).toBe(1);
+    await entry.target();
+    await flush();
+    expect(calls).toEqual(['exportB']);
+    expect(repo.rows).toEqual([expect.objectContaining({ jobName: 'nightly-export' })]);
+    await recorder.run('nightly-export');
+    expect(calls).toEqual(['exportB', 'exportB']);
+  });
+
+  it('an unnamed Class.method in two modules gets a stable @module suffix on both, not a discovery-order #2', () => {
+    const p1 = new Pollers();
+    const p2 = new Pollers();
+    const discovery = {
+      getControllers: () => [],
+      getProviders: () => [
+        { instance: p2, name: 'Pollers', host: host('StockMonitorModule'), isDependencyTreeStatic: () => true },
+        { instance: p1, name: 'Pollers', host: host('AiSetupsModule'), isDependencyTreeStatic: () => true },
+      ],
+    };
+    const recorder = new CronRecorderService(
+      discovery as never,
+      { getAllMethodNames: () => ['poll'] } as never,
+      { get: () => ({ cronJobs: {}, intervals: {} }) } as never,
+      makeRepo() as never,
+      { jobNames: () => new Set() } as never,
+    );
+    recorder.setTriggerAllowlist(['Pollers.poll@ai-setups', 'Pollers.poll@stock-monitor', 'Pollers.poll']);
+    recorder.install();
+    expect(recorder.names()).toEqual(['Pollers.poll@ai-setups', 'Pollers.poll@stock-monitor']);
   });
 });

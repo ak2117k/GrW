@@ -16,6 +16,8 @@ export interface RunScope {
    * recorder reads it to leave a job that records itself alone (no second row).
    */
   runnerEntered?: boolean;
+  /** Set when `JobRunnerService.run` inside this scope did not run its job because the lease was held elsewhere. */
+  leaseSkipped?: boolean;
 }
 
 const storage = new AsyncLocalStorage<RunScope>();
@@ -43,6 +45,16 @@ export function reportOutput(n: number): void {
     scope.outputCount = Math.min(Math.round(n), INT_MAX);
   } catch {
     // Observation only — never let it reach the job.
+  }
+}
+
+/** Called by `JobRunnerService.run` when the lease was held elsewhere and the job did not run. Never throws. */
+export function markLeaseSkipped(): void {
+  try {
+    const scope = storage.getStore();
+    if (scope) scope.leaseSkipped = true;
+  } catch {
+    // Observation only.
   }
 }
 

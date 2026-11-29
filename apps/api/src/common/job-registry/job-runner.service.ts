@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { CronLeaseService, type LeaseFailureMode } from '../cron-lease';
 import { JobRunRepository } from './job-run.repository';
-import { markRunnerEntered, runInOutputScope, type RunScope } from './output-count';
+import { markLeaseSkipped, markRunnerEntered, runInOutputScope, type RunScope } from './output-count';
 
 export interface JobRunOptions {
   /**
@@ -71,6 +71,7 @@ export class JobRunnerService {
       // was held elsewhere (never entered), or the job itself legitimately
       // returned null. Only the former is a skip.
       if (!entered) {
+        markLeaseSkipped(); // a trigger (CronRecorderService.run) reports this as not run
         await this.runs.recordSkipped(jobName);
         return null;
       }

@@ -92,3 +92,29 @@ describe('event-risk window', () => {
     expect(inEventRiskWindow('NIFTY', ist('2026-12-03T10:30'), [{ ...mpc, startsAt: new Date('bad') }])).toBeNull();
   });
 });
+
+describe('event-risk review round 1', () => {
+  it('familyOf maps only known MCX symbols, never a stock that merely starts with a metal name', () => {
+    const { familyOf } = jest.requireActual('./event-risk');
+    expect(familyOf('GOLDM')).toBe('GOLD');
+    expect(familyOf('SILVERMIC')).toBe('SILVER');
+    expect(familyOf('NATGASMINI')).toBe('NATURALGAS');
+    expect(familyOf('CRUDEOILM')).toBe('CRUDEOIL');
+    expect(familyOf('GOLDIAM')).toBe('GOLDIAM');
+    expect(familyOf('GOLDBEES')).toBe('GOLDBEES');
+    expect(familyOf('LEADSTAR')).toBe('LEADSTAR');
+  });
+
+  it('a year with no holiday list is reported and warned once (weekends-only fallback)', () => {
+    const { holidayCoverage } = jest.requireActual('./event-risk');
+    const { Logger } = jest.requireActual('@nestjs/common');
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    expect(holidayCoverage(2026)).toEqual({ nse: true, mcx: false });
+    expect(holidayCoverage(2027)).toEqual({ nse: false, mcx: false });
+    expect(isTradingDay('2027-01-26', 'NSE')).toBe(true);
+    expect(isTradingDay('2027-01-27', 'NSE')).toBe(true);
+    const calls = warn.mock.calls.filter((c) => String(c[0]).includes('2027') && String(c[0]).includes('NSE'));
+    expect(calls).toHaveLength(1);
+    warn.mockRestore();
+  });
+});

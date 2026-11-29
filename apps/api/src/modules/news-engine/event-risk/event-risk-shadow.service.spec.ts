@@ -149,8 +149,30 @@ describe('EventRiskShadowService', () => {
     const src = new PrismaEventRiskSource(prisma as never);
     expect(await src.outcomeOf('signal-take:s1')).toEqual({ status: 'done', pnl: 420.5, at: ist('2026-12-03T13:00') });
     expect(await src.outcomeOf('desk-open:d1')).toEqual({ status: 'done', pnl: null, at: ist('2026-12-03T11:01') });
-    expect(await src.outcomeOf('signal-paper:s2')).toEqual({ status: 'pending' });
+    expect(await src.outcomeOf('signal-paper:s2')).toEqual({ status: 'pending', trade: false });
     expect(await src.outcomeOf('weird:zz')).toEqual({ status: 'done', pnl: null, at: expect.any(Date) });
     expect(queries.every((q) => /^\s*SELECT/i.test(q))).toBe(true);
+  });
+});
+
+describe('EventRiskShadowService review round 1', () => {
+  it('a row with no trade 14 days after the entry is closed with null P&L; one with an open trade stays pending', async () => {
+    const source = new FakeSource();
+    const repo = new FakeRepo();
+    const old = new Date(NOW.getTime() - 15 * 86_400_000);
+    repo.rows.push(
+      { id: 'a', at: old, underlying: 'NIFTY', eventId: null, decisionRef: 'signal-take:none', wouldBlock: false, outcomePnl: null, outcomeAt: null },
+      { id: 'b', at: old, underlying: 'NIFTY', eventId: null, decisionRef: 'signal-take:open', wouldBlock: false, outcomePnl: null, outcomeAt: null },
+      { id: 'c', at: new Date(NOW.getTime() - 86_400_000), underlying: 'NIFTY', eventId: null, decisionRef: 'signal-take:young', wouldBlock: false, outcomePnl: null, outcomeAt: null },
+    );
+    source.outcomes.set('signal-take:none', { status: 'pending', trade: false });
+    source.outcomes.set('signal-take:open', { status: 'pending', trade: true });
+    source.outcomes.set('signal-take:young', { status: 'pending', trade: false });
+    const svc = new EventRiskShadowService('shadow', repo as never, source, () => NOW);
+    const r = await svc.tick(NOW);
+    expect(r.outcomes).toBe(1);
+    expect(repo.rows.find((x) => x.id === 'a')).toMatchObject({ outcomePnl: null, outcomeAt: NOW });
+    expect(repo.rows.find((x) => x.id === 'b')!.outcomeAt).toBeNull();
+    expect(repo.rows.find((x) => x.id === 'c')!.outcomeAt).toBeNull();
   });
 });

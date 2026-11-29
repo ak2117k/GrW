@@ -14,7 +14,11 @@ import { inEventRiskWindow, type RiskEvent } from './event-risk';
  * signal-trader entries (decision TAKE = live order, PAPER = a TAKE the account could not fund) — and writes one
  * `event_risk_shadow` row per entry: `would_block` = the entry fell inside the 1-trading-day event-risk window of a
  * high-impact event for its underlying (event-risk.ts). It then fills `outcome_pnl` once the entry's trade has closed
- * (realised P&L as stored — gross, like trades.pnl / trade_trackers.pnl), or null when the entry never became a trade.
+ * (realised P&L as stored — gross, like trades.pnl / trade_trackers.pnl), or null when the entry never became a trade
+ * (an entry with no trade 14 days later is closed with null and the reason logged).
+ *
+ * `would_block` is FROZEN at record time: it is what the rule would have said with the calendar as stored then; a
+ * later change to market_events (an event added, moved or removed) never rewrites an existing row.
  *
  * It NEVER blocks or delays an order: it is not on any order path, it only reads the decision tables after the fact
  * (SELECT only, PrismaEventRiskSource) and writes only its own table through NewsEngineRepository, and every failure
@@ -27,7 +31,7 @@ import { inEventRiskWindow, type RiskEvent } from './event-risk';
 export const EVENT_RISK_SHADOW_CRON = '40 */5 * * * *';
 /** Entries this far back are (re)considered each tick; known refs are skipped. */
 export const EVENT_RISK_LOOKBACK_MS = 2 * 86_400_000;
-/** Outcomes are chased this long after the entry, then left as they are. */
+/** An entry with no trade this long after it is closed with a null outcome; one with an open trade is chased until it closes. */
 export const EVENT_RISK_OUTCOME_MS = 14 * 86_400_000;
 /** Widest window reach (a long weekend + holidays) — events this far ahead of an entry can still cover it. */
 const EVENT_REACH_MS = 10 * 86_400_000;
@@ -41,7 +45,8 @@ export interface EventRiskEntry {
   underlying: string;
 }
 
-export type EventRiskOutcome = { status: 'pending' } | { status: 'done'; pnl: number | null; at: Date };
+/** pending.trade: false = no trade row exists (yet) for the entry; true = a trade exists but is not closed. */
+export type EventRiskOutcome = { status: 'pending'; trade?: boolean } | { status: 'done'; pnl: number | null; at: Date };
 
 /** Read-only port onto the decision tables and the events calendar. */
 export interface EventRiskSource {
@@ -128,7 +133,7 @@ export class EventRiskShadowService {
   private async fillOutcomes(now: Date, out: EventRiskTickResult): Promise<void> {
     let pending;
     try {
-      pending = await this.repo.listEventRiskShadow({ since: new Date(now.getTime() - EVENT_RISK_OUTCOME_MS), pendingOutcome: true, limit: 500 });
+      pending = await this.repo.listEventRiskShadow({ pendingOutcome: true, limit: 500 });
     } catch (e) {
       out.errors++;
       this.logger.warn(`[event-risk shadow] pending read failed: ${errText(e)}`);
@@ -137,9 +142,15 @@ export class EventRiskShadowService {
     for (const row of pending) {
       try {
         const o = await this.source.outcomeOf(row.decisionRef);
-        if (o.status !== 'done') continue;
-        await this.repo.setEventRiskOutcome(row.id, o.pnl, o.at);
-        out.outcomes++;
+        if (o.status === 'done') {
+          await this.repo.setEventRiskOutcome(row.id, o.pnl, o.at);
+          out.outcomes++;
+        } else if (o.trade === false && now.getTime() - row.at.getTime() > EVENT_RISK_OUTCOME_MS) {
+          // No trade ever appeared for this entry: close the row with no P&L (the table has no reason column — logged).
+          await this.repo.setEventRiskOutcome(row.id, null, now);
+          out.outcomes++;
+          this.logger.log(`[event-risk shadow] ${row.decisionRef}: no trade 14 days after the entry — outcome closed with null P&L`);
+        }
       } catch (e) {
         out.errors++;
         this.logger.warn(`[event-risk shadow] outcome ${row.decisionRef} failed: ${errText(e)}`);
@@ -195,10 +206,10 @@ export class PrismaEventRiskSource implements EventRiskSource {
         SELECT so.status AS order_status, so.updated_at AS order_at, tt.status AS tracker_status, tt.pnl AS pnl, tt."exitTime" AS exit_at
           FROM signal_orders so LEFT JOIN trade_trackers tt ON tt.id = so.tracker_id
          WHERE so.decision_id = ${id}`;
-      if (!r) return { status: 'pending' };
+      if (!r) return { status: 'pending', trade: false };
       if (r.tracker_status === 'CLOSED') return { status: 'done', pnl: numOrNull(r.pnl), at: asDate(r.exit_at, now) };
       if (ORDER_DEAD.has(String(r.order_status).toUpperCase())) return { status: 'done', pnl: null, at: asDate(r.order_at, now) };
-      return { status: 'pending' };
+      return { status: 'pending', trade: !!r.tracker_status };
     }
     if (kind === 'signal-paper') {
       const [r] = await this.prisma.$queryRaw<Array<{ status: string; pnl: unknown; exit_at: Date | null }>>`
@@ -206,7 +217,7 @@ export class PrismaEventRiskSource implements EventRiskSource {
           FROM signal_decisions sd JOIN trades t ON t.id = sd.plan->'paper'->>'tradeId'
          WHERE sd.id = ${id}`;
       if (r && r.status === 'CLOSED') return { status: 'done', pnl: numOrNull(r.pnl), at: asDate(r.exit_at, now) };
-      return { status: 'pending' };
+      return { status: 'pending', trade: !!r };
     }
     if (kind === 'desk-open') {
       const [r] = await this.prisma.$queryRaw<
@@ -227,7 +238,7 @@ export class PrismaEventRiskSource implements EventRiskSource {
       if (noTrade && (NOT_EXECUTED.has(String(r.status).toUpperCase()) || ORDER_DEAD.has(String(r.order_status ?? '').toUpperCase()))) {
         return { status: 'done', pnl: null, at: asDate(r.updated_at, now) };
       }
-      return { status: 'pending' };
+      return { status: 'pending', trade: !noTrade };
     }
     return { status: 'done', pnl: null, at: now };
   }

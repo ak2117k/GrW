@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { MARKET_HOLIDAYS } from '../../market-data/services/market-holidays.service';
 import { MCX_HOLIDAYS } from '../../market-data/services/mcx-holidays';
 
@@ -50,12 +51,36 @@ export const US_WIDE: readonly string[] = Object.freeze([...MCX_MACRO, ...INDIA_
 /** MCX roots (an underlying in this set uses the MCX calendar). */
 const MCX_ROOTS: readonly string[] = Object.freeze(['GOLD', 'SILVER', 'CRUDEOIL', 'NATURALGAS', 'COPPER', 'ZINC', 'ALUMINIUM', 'LEAD', 'NICKEL']);
 
-/** GOLDM / GOLDPETAL → GOLD, SILVERM / SILVERMIC → SILVER, CRUDEOILM → CRUDEOIL, NATGASMINI → NATURALGAS; else upper-cased. */
+/** Exact MCX underlying names → their family. Anything else (e.g. the stock GOLDIAM) is its own family. */
+const MCX_FAMILY: Readonly<Record<string, string>> = Object.freeze({
+  GOLD: 'GOLD', GOLDM: 'GOLD', GOLDPETAL: 'GOLD', GOLDGUINEA: 'GOLD', GOLDTEN: 'GOLD',
+  SILVER: 'SILVER', SILVERM: 'SILVER', SILVERMIC: 'SILVER', SILVER100: 'SILVER',
+  CRUDEOIL: 'CRUDEOIL', CRUDEOILM: 'CRUDEOIL',
+  NATURALGAS: 'NATURALGAS', NATGASMINI: 'NATURALGAS', NATURALGASM: 'NATURALGAS',
+  COPPER: 'COPPER', ZINC: 'ZINC', ZINCMINI: 'ZINC', ALUMINIUM: 'ALUMINIUM', ALUMINI: 'ALUMINIUM',
+  LEAD: 'LEAD', LEADMINI: 'LEAD', NICKEL: 'NICKEL',
+});
+
+/** GOLDM / GOLDPETAL → GOLD, SILVERM / SILVERMIC → SILVER, CRUDEOILM → CRUDEOIL, NATGASMINI → NATURALGAS (exact names only); else upper-cased. */
 export function familyOf(underlying: string): string {
   const u = String(underlying ?? '').trim().toUpperCase();
-  if (u.startsWith('NATGAS') || u.startsWith('NATURALGAS')) return 'NATURALGAS';
-  for (const root of ['CRUDEOIL', 'GOLD', 'SILVER', 'COPPER', 'ZINC', 'ALUMINIUM', 'LEAD', 'NICKEL']) if (u.startsWith(root)) return root;
-  return u;
+  return MCX_FAMILY[u] ?? u;
+}
+
+/** Which holiday lists exist for a year (a missing NSE list or an empty MCX list → weekends-only fallback). */
+export function holidayCoverage(year: number): { nse: boolean; mcx: boolean } {
+  return { nse: (MARKET_HOLIDAYS[year] ?? []).length > 0, mcx: (MCX_HOLIDAYS[year] ?? []).length > 0 };
+}
+
+const calendarLogger = new Logger('EventRiskCalendar');
+const warnedYears = new Set<string>();
+function warnGapOnce(year: number, exchange: 'MCX' | 'NSE'): void {
+  const cov = holidayCoverage(year);
+  if (exchange === 'NSE' ? cov.nse : cov.mcx) return;
+  const key = `${exchange}:${year}`;
+  if (warnedYears.has(key)) return;
+  warnedYears.add(key);
+  calendarLogger.warn(`[event-risk] no ${exchange} holiday list for ${year} — treating every weekday as a trading day`);
 }
 
 export function exchangeOf(underlying: string): 'MCX' | 'NSE' {
@@ -83,6 +108,7 @@ export function isTradingDay(ymd: string, exchange: 'MCX' | 'NSE'): boolean {
   const dow = new Date(`${ymd}T00:00:00Z`).getUTCDay();
   if (dow === 0 || dow === 6) return false;
   const year = Number(ymd.slice(0, 4));
+  warnGapOnce(year, exchange);
   const listed = (MARKET_HOLIDAYS[year] ?? []).find((h) => h.date === ymd);
   if (exchange === 'MCX') {
     if (listed && (listed.exchanges as readonly string[]).includes('MCX')) return false;

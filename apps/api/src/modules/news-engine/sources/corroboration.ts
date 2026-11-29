@@ -44,6 +44,7 @@ type Origin = { name: string; type: string; reliability: number };
 export function corroborate(members: readonly CorroborationMember[], sources: readonly SourceLike[]): CorroborationDetail {
   const byId = new Map(sources.map((s) => [s.id, s]));
   const byName = new Map(sources.map((s) => [s.name, s]));
+  const knownNames: ReadonlySet<string> = new Set(byName.keys());
   const origins = new Map<string, Origin>();
   const put = (key: string, o: Origin) => {
     if (!origins.has(key)) origins.set(key, o);
@@ -68,7 +69,7 @@ export function corroborate(members: readonly CorroborationMember[], sources: re
     }
     if (!row) continue;
     if (row.type === 'aggregator') {
-      const name = trailingOutlet(m.title);
+      const name = trailingOutlet(m.title, knownNames);
       if (name) outlet(name);
       continue;
     }

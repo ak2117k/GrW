@@ -53,6 +53,27 @@ describe('trailingOutlet — the Google News " - <Outlet>" suffix', () => {
     expect(trailingOutlet('Dollar set for flat week By Reuters - Investing.com Australia')).toBe('Investing.com Australia');
     expect(trailingOutlet('Fed holds rates steady')).toBeNull();
   });
+
+  it('only a short capitalised tail (≤ 5 words) or a known outlet', () => {
+    expect(trailingOutlet('Oil prices - what to expect next week')).toBeNull();
+    expect(trailingOutlet('Markets - The Big Story Of The Whole Week')).toBeNull();
+    expect(trailingOutlet('Rupee firm - livemint', new Set(['livemint']))).toBe('livemint');
+    expect(trailingOutlet('Rupee firm - livemint')).toBeNull();
+  });
+});
+
+describe('wireCredit — round 2', () => {
+  it('"- Reuters UK" / "- Reuters India" are Reuters', () => {
+    expect(wireCredit('Sterling slips - Reuters UK')).toBe('Reuters');
+    expect(wireCredit('Sensex rises - Reuters India')).toBe('Reuters');
+  });
+
+  it('INPUTS_RE is bounded: 20k unclosed "(with inputs from PTI" repeats run in < 50 ms', () => {
+    const text = '(with inputs from PTI '.repeat(20_000);
+    const t0 = Date.now();
+    wireCredit('t', text);
+    expect(Date.now() - t0).toBeLessThan(50);
+  });
 });
 
 describe('trigramSimilarity', () => {

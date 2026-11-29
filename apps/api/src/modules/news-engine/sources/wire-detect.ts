@@ -47,16 +47,19 @@ const canon = (s: string): WireOrigin => CANON[s.toLowerCase()];
 const DATELINE_RE = /\((IANS|PTI|ANI|Reuters)\)/i;
 const REUTERS_DASH_RE = /\((Reuters)\)\s*[-–—]/i;
 const BY_RE = /\bBy (Reuters|Bloomberg)\b(?![’'\-])/;
-const TITLE_TAIL_RE = /\s*[-–—:|]\s*(Reuters|Bloomberg)(?:\.com| News)?\s*$|\s*[-–—:|]\s*(PTI|IANS|ANI)\s*$/;
-const INPUTS_RE = /\(\s*with inputs from (PTI|IANS|ANI|Reuters|agencies)\b[^)]*\)/i;
+const TITLE_TAIL_RE = /[-–—:|]\s*(?:(Reuters)(?: UK| India| US| Canada| Africa)?|(Bloomberg)(?:\.com| News)?|(PTI|IANS|ANI))\s*$/;
+/** Bounded tail (≤ 100 chars to the closing paren) — no backtracking blow-up on unclosed repeats. */
+const INPUTS_RE = /\(\s*with inputs from (PTI|IANS|ANI|Reuters|agencies)\b[^)]{0,100}\)/i;
+/** Only the end of a title is checked for a tail credit / outlet. */
+const TAIL_CHARS = 80;
 const BLOOMBERG_REPORTS_RE = /\bBloomberg News (?:reports|reported)\b/;
 
 /** The wire credited by the title / body, or null. Order: title tail, dateline, `(Reuters) -`, `By …`, inputs-from, Bloomberg News reports. */
 export function wireCredit(title: string | null | undefined, summary?: string | null): WireOrigin | null {
   const t = String(title ?? '').trim();
   const b = String(summary ?? '').trim();
-  const tail = TITLE_TAIL_RE.exec(t);
-  if (tail) return canon(tail[1] ?? tail[2]);
+  const tail = TITLE_TAIL_RE.exec(t.slice(-TAIL_CHARS));
+  if (tail) return canon(tail[1] ?? tail[2] ?? tail[3]);
   for (const text of [b.slice(0, DATELINE_CHARS), t]) {
     const m = DATELINE_RE.exec(text);
     if (m) return canon(m[1]);
@@ -69,10 +72,17 @@ export function wireCredit(title: string | null | undefined, summary?: string | 
   return BLOOMBERG_REPORTS_RE.test(both) ? 'Bloomberg' : null;
 }
 
-/** The outlet an aggregator headline names at its end (`… - BNN Bloomberg`), or null. */
-export function trailingOutlet(title: string | null | undefined): string | null {
-  const m = /\s[-–—]\s+([^-–—]{2,60}?)\s*$/.exec(String(title ?? ''));
-  return m ? m[1].trim() : null;
+/**
+ * The outlet an aggregator headline names at its end (`… - BNN Bloomberg`), or null. The tail must be a known outlet
+ * (`known`, e.g. the registry names) or ≤ 5 words starting with a capital letter — "Oil prices - what to expect next
+ * week" has no outlet.
+ */
+export function trailingOutlet(title: string | null | undefined, known?: ReadonlySet<string>): string | null {
+  const m = /\s[-–—]\s+([^-–—]{2,60})$/.exec(String(title ?? '').trim().slice(-TAIL_CHARS));
+  if (!m) return null;
+  const tail = m[1].trim();
+  if (known?.has(tail)) return tail;
+  return /^[A-Z]/.test(tail) && tail.split(/\s+/).length <= 5 ? tail : null;
 }
 
 /** pg_trgm-style trigram set: lower-case alphanumeric words, each padded with two leading and one trailing space. */

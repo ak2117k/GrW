@@ -28,6 +28,8 @@ interface World {
   badRequestBeforeListing?: boolean;
   /** Tokens Angel answers AB1012 for on EVERY window (prod: far-month contracts with no OI yet). */
   badRequestTokens?: Set<string>;
+  /** Tokens every window of which fails with a plain (non-AB1012) broker error. */
+  failTokens?: Set<string>;
 }
 
 function memRepo() {
@@ -90,6 +92,7 @@ function build(opts: { now?: () => Date; env?: NodeJS.ProcessEnv; world?: World 
     fetchOIWindow: jest.fn(async (_u: string, ref: { token: string }, iv: string, from: Date, to: Date): Promise<OiPoint[]> => {
       if (world.throttle) throw new AngelThrottleError('Angel One getOIData throttled');
       if (!(world.intervals ?? ['ONE_MINUTE', 'THREE_MINUTE', 'FIVE_MINUTE']).includes(iv)) return [];
+      if (world.failTokens?.has(ref.token)) throw new Error('socket hang up');
       if (world.badRequestTokens?.has(ref.token)) {
         throw new Error('Angel One getOIData token=x interval=y failed: status false Invalid Bad Request errorcode=AB1012');
       }
@@ -164,7 +167,9 @@ describe('OiHistoryBackfillService', () => {
     expect(repo.prog.get('F2|ONE_MINUTE')).toMatchObject({ done: true, coveredTo: now, rows: 0 });
   });
 
-  it('forward AB1012 on a contract that already HAS rows stays an error', async () => {
+  it('forward AB1012 on a contract that already HAS rows is also an empty window: fwdNoData, no error, coveredTo advances', async () => {
+    // Prod: NIFTY23FEB2726350CE had 5 rows and got AB1012 for the same forward window every night
+    // (Angel's "no OI here"), so the run stopped as error and the contract never advanced.
     let now = new Date(NIGHT);
     const world: World = { badRequestTokens: new Set() };
     const { svc, repo } = build({ now: () => now, world });
@@ -174,10 +179,31 @@ describe('OiHistoryBackfillService', () => {
     world.badRequestTokens!.add('F2');
     now = new Date(Date.parse(NIGHT) + 3 * DAY);
     const r = await svc.run('nightly');
-    expect(r.line).toMatch(/ errors=1 /);
+    expect(r.stopped).toBe('complete');
+    expect(r.line).toMatch(/ errors=0 /);
+    expect(r.line).toMatch(/ fwdNoData=1 /);
+    expect(r.line).not.toContain('lastError');
+    expect(repo.prog.get('F2|ONE_MINUTE')).toMatchObject({ coveredTo: now, rows: before?.rows });
+  });
+
+  it('a non-AB1012 forward error still counts, does not advance, and 10 in a row stop the run', async () => {
+    let now = new Date(NIGHT);
+    const world: World = { failTokens: new Set() };
+    const { svc, repo } = build({ now: () => now, world });
+    const many: OiContract[] = Array.from({ length: 12 }, (_, i) => ({
+      token: `X${i}`, symbol: `NIFTY27OCT26${24400 + i * 100}CE`, kind: 'CE', expiry: '2026-10-27', strike: 24400 + i * 100,
+    }));
+    repo.options.mockResolvedValue(many);
+    await svc.run('test');
+    for (const c of many) world.failTokens!.add(c.token);
+    now = new Date(Date.parse(NIGHT) + 3 * DAY);
+    const r = await svc.run('nightly');
+    expect(r.stopped).toBe('error');
+    expect(r.line).toMatch(/ errors=10 /);
     expect(r.line).toMatch(/ fwdNoData=0 /);
-    expect(r.line).toContain('lastError="NIFTY24NOV26FUT: ');
-    expect(repo.prog.get('F2|ONE_MINUTE')?.coveredTo).toEqual(before?.coveredTo); // not advanced past the failure
+    expect(r.line).toMatch(/lastError="NIFTY27OCT26\d+CE: socket hang up"/);
+    const stuck = many.filter((c) => repo.prog.get(`${c.token}|ONE_MINUTE`)?.coveredTo?.getTime() === Date.parse(NIGHT));
+    expect(stuck.length).toBe(many.length); // none advanced past its failure (10 failed, 2 never reached)
   });
 
   it('AB1012 on a window before the history ends the walk (done), not an error', async () => {

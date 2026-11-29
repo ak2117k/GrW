@@ -75,7 +75,7 @@ interface RunState {
   errors: number;
   /** Backward windows Angel refused with AB1012 (= before the contract's history), counted as empty. */
   badRequestEnd: number;
-  /** Forward windows Angel refused with AB1012 on a contract with NO stored rows (no OI yet), counted as empty. */
+  /** Forward windows Angel refused with AB1012 (= no OI in the window), counted as empty. */
   fwdNoData: number;
   /** Consecutive contract-level broker errors. */
   errorRun: number;
@@ -321,10 +321,11 @@ export class OiHistoryBackfillService implements OnModuleInit {
           return [];
         }
         // Prod nightly to 2026-11-29: far-month contracts Angel has no OI for yet answer AB1012 going
-        // FORWARD too; 10 of them in a row ended every run as stopped=error. A contract with no stored
-        // rows has no history to fail on: count the window as empty. Once it has rows, AB1012 forward is
-        // a real failure and stays an error.
-        if (!backward && p.rows === 0 && !p.latestTs && /AB1012/.test(errText(e))) {
+        // FORWARD too, and illiquid contracts WITH a few rows answer it for windows with no OI (the
+        // same windows, every night); 10 in a row ended every run as stopped=error. It is Angel's "no
+        // OI here" answer, not a transient failure: count the window as empty and advance (owner ruling
+        // 2026-11-29). Only non-AB1012 errors count toward the stop.
+        if (!backward && /AB1012/.test(errText(e))) {
           p.calls++;
           st.fwdNoData++;
           return [];

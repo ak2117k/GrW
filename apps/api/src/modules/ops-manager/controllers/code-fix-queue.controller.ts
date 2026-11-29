@@ -121,18 +121,35 @@ export interface CodeFixStatusResponse {
 
 // ---- redaction ---------------------------------------------------------------------------------------------------
 
-const SECRET_NAMES = String.raw`[\w-]*token|[\w-]*key|secret|password|passwd|pwd|totp|pin|client_?code|authorization`;
+/*
+ * Every pattern below is linear in the input: each may START only where its run starts (a negative lookbehind on its
+ * own character class), so a long `aaaa…` / `a-a-a…` run is scanned once, not once per position; no quantified group
+ * overlaps the next token. Input is also cut to 4×max before any regex runs.
+ */
+const SECRET_NAMES = String.raw`[\w-]*?(?:token|key)|secret|password|passwd|pwd|totp|pin|client_?code|authorization`;
 /**
- * name, an optional (escaped) closing quote, `=`/`:`, an optional auth scheme, then the WHOLE value: an escaped
- * `\"…\"`, a `"…"` or `'…'` with spaces, or a bare run.
+ * name (starting at a word run), an optional (escaped) closing quote, `=`/`:`, an optional auth scheme, then the
+ * WHOLE value: an escaped `\"…\"`, a `"…"` or `'…'` with spaces, or a bare run.
  */
 const KEY_VALUE = new RegExp(
-  String.raw`\b(${SECRET_NAMES})((?:\\?["'])?\s*[=:]\s*)(?:(?:Basic|Bearer|Token)\s+)?(\\"[^"\\]*\\"|"[^"]*"|'[^']*'|[^\s&"',;}]+)`,
+  String.raw`(?<![\w-])(${SECRET_NAMES})((?:\\?["'])?\s*[=:]\s*)(?:(?:Basic|Bearer|Token)\s+)?(\\"[^"\\]*\\"|"[^"]*"|'[^']*'|[^\s&"',;}]+)`,
   'gi',
 );
 const BASIC_AUTH = /\bBasic\s+[A-Za-z0-9+/]{8,}={0,2}/g;
-const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
-const LONG_NUMBER = /\+?\d{10,}/g;
+const EMAIL = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
+/** 10+ digits in a row (phones, account numbers, order ids). */
+const LONG_NUMBER = /(?<![\d+])\+?\d{10,}/g;
+/**
+ * A phone written with separators: `98765 43210`, `98765-43210`, `+91 98765 43210`, `+91-98765-43210`. Only the
+ * Indian 5+5 grouping (and an optional +country code) is covered; other groupings (3-3-4, dots, brackets) are not.
+ */
+const SPACED_PHONE = /(?<![\d+])(?:\+\d{1,3}[ -]?)?\d{5}[ -]\d{5}(?!\d)/g;
+/**
+ * A 13-digit epoch-ms value directly after a time-ish key (`ts=`, `"at":`, `time: `, `epoch=`, and any key ending in
+ * those, e.g. `openedAt=`) is a timestamp, not a phone: kept. Checked on a 16-char look-back only.
+ */
+const EPOCH_KEY = /(?:ts|at|time|epoch)["']?\s*[=:]\s*["']?$/i;
+const keepEpoch = (m: string, off: number, str: string) => /^\d{13}$/.test(m) && EPOCH_KEY.test(str.slice(Math.max(0, off - 16), off));
 
 function maskValue(v: string): string {
   if (v.startsWith('\\"')) return '\\"<redacted>\\"';
@@ -144,16 +161,18 @@ function maskValue(v: string): string {
 /**
  * The log redactor again, on everything that leaves the box: credential keys in JSON (`redactBrokerLogLine`),
  * `Bearer …`, JWTs, webhook path secrets, then key=value / JSON forms of token/key/secret/password/pin/totp/client
- * code/Authorization (whole quoted values, spaces included), `Basic …`, emails and 10+ digit numbers (phones,
- * account numbers). Total, never throws.
+ * code/Authorization (whole quoted values, spaces included), `Basic …`, emails, 10+ digit numbers and 5+5 phones
+ * (phones, account numbers; a 13-digit epoch-ms after a time-ish key is kept). The input is cut to 4×max first.
+ * Total, never throws.
  */
 export function redactForWorker(text: unknown, max = TEXT_MAX): string {
   try {
-    const s = redactSecretsInText(redactBrokerLogLine(String(text ?? '')))
+    const s = redactSecretsInText(redactBrokerLogLine(String(text ?? '').slice(0, 4 * max)))
       .replace(KEY_VALUE, (_m, k: string, sep: string, v: string) => `${k}${sep}${maskValue(v)}`)
       .replace(BASIC_AUTH, 'Basic <redacted>')
       .replace(EMAIL, '<email>')
-      .replace(LONG_NUMBER, '<number>');
+      .replace(SPACED_PHONE, '<number>')
+      .replace(LONG_NUMBER, (m: string, off: number, str: string) => (keepEpoch(m, off, str) ? m : '<number>'));
     return s.length > max ? `${s.slice(0, max)}…` : s;
   } catch {
     return '<unredactable>';
@@ -231,7 +250,10 @@ export class CodeFixQueueController {
     const state = body.prState;
     const prUrl = typeof body.prUrl === 'string' && body.prUrl ? body.prUrl : null;
     if (prUrl !== null && !prUrlPattern().test(prUrl)) throw new BadRequestException(`prUrl must be a pull request of ${opsFixRepo()}`);
-    const reason = redactForWorker(body.reason ?? '', REASON_MAX);
+    // Whitespace collapsed, then redacted; a verdict must say why.
+    const collapsed = String(body.reason ?? '').replace(/\s+/g, ' ').trim();
+    if (isVerdict(state) && !collapsed) throw new BadRequestException(`${state} needs a non-empty reason`);
+    const reason = redactForWorker(collapsed, REASON_MAX);
 
     if (id.startsWith(TICKET_ITEM_PREFIX)) {
       const key = id.slice(TICKET_ITEM_PREFIX.length);
@@ -239,8 +261,10 @@ export class CodeFixQueueController {
       if (!t || t.status !== 'OPEN') throw new NotFoundException();
       const prev = await this.ticketPr(key);
       if (prev.prState === 'MERGED') return { id, prState: 'MERGED', prUrl: prev.prUrl ?? null, ignored: true };
-      if (prUrl && prev.prUrl && prUrl !== prev.prUrl) throw new ConflictException('a different prUrl is already recorded');
-      const url = prUrl ?? prev.prUrl ?? null;
+      // A verdict resets the stored PR, so the next attempt's new PR is accepted.
+      const prevUrl = isVerdict(prev.prState) ? null : (prev.prUrl ?? null);
+      if (!isVerdict(state) && prUrl && prevUrl && prUrl !== prevUrl) throw new ConflictException('a different prUrl is already recorded');
+      const url = isVerdict(state) ? null : (prUrl ?? prevUrl);
       await this.repo.recordAction({
         incidentId: null,
         repairId: ticketPrRepairId(key),
@@ -257,16 +281,17 @@ export class CodeFixQueueController {
     if (!inc) throw new NotFoundException();
     // A merge is final: GitHub may later report the PR as closed, and no verdict undoes a merge.
     if (inc.prState === 'MERGED') return { id, prState: 'MERGED', prUrl: inc.prUrl, status: inc.status, ignored: true };
-    if (prUrl && inc.prUrl && prUrl !== inc.prUrl) throw new ConflictException('a different prUrl is already recorded');
+    if (!isVerdict(state) && prUrl && inc.prUrl && prUrl !== inc.prUrl) throw new ConflictException('a different prUrl is already recorded');
 
     if (isVerdict(state)) {
-      // REVIEW_REJECTED → the owner decides; CAUSE_UNPROVEN → the loop re-diagnoses (diagnosis_status reset).
+      // REVIEW_REJECTED → the owner decides; CAUSE_UNPROVEN → the loop re-diagnoses (diagnosis_status reset). Either
+      // way the PR is cleared, so a fix attempt after re-diagnosis may open a new PR.
       const data =
         state === 'REVIEW_REJECTED'
-          ? { status: 'OWNER_ACTION' as const, ownerNote: reason }
-          : { status: 'DIAGNOSING' as const, diagnosisStatus: null, ownerNote: reason };
+          ? { status: 'OWNER_ACTION' as const, prUrl: null, prState: null, ownerNote: reason }
+          : { status: 'DIAGNOSING' as const, diagnosisStatus: null, prUrl: null, prState: null, ownerNote: reason };
       if ((await this.updateIfCodeFix(id, data)) === 0) throw new ConflictException('incident is no longer CODE_FIX');
-      return { id, prState: state, prUrl: inc.prUrl, status: data.status };
+      return { id, prState: state, prUrl: null, status: data.status };
     }
 
     const url = prUrl ?? inc.prUrl ?? null;

@@ -255,15 +255,46 @@ describe('CodeFixQueueController', () => {
       expect(call.data.status).toBe('OWNER_ACTION');
       expect(call.data.ownerNote).toContain('widens the check');
       expect(call.data.ownerNote).not.toContain('abc');
+      expect(call.data).toMatchObject({ prUrl: null, prState: null });
     });
 
-    it('CAUSE_UNPROVEN → back to DIAGNOSING with diagnosis_status reset, reason in owner_note', async () => {
+    it('CAUSE_UNPROVEN → back to DIAGNOSING with diagnosis_status reset and the PR cleared, reason in owner_note', async () => {
       const { ctl, prisma } = build();
       await ctl.status('inc1', await dto({ prState: 'CAUSE_UNPROVEN', reason: 'logs do not show the reconnect' }));
       expect(prisma.opsIncident.updateMany).toHaveBeenCalledWith({
         where: { id: 'inc1', status: 'CODE_FIX' },
-        data: { status: 'DIAGNOSING', diagnosisStatus: null, ownerNote: 'logs do not show the reconnect' },
+        data: { status: 'DIAGNOSING', diagnosisStatus: null, prUrl: null, prState: null, ownerNote: 'logs do not show the reconnect' },
       });
+    });
+
+    it('DRAFT PR stored → CAUSE_UNPROVEN → re-diagnosed → a new PR url is accepted', async () => {
+      let cur = incident({ prState: 'DRAFT', prUrl: PR1 });
+      const { ctl, repo, prisma } = build();
+      repo.codeFixQueue.mockImplementation(async () => (cur.status === 'CODE_FIX' ? [cur] : []));
+      (prisma.opsIncident.updateMany as jest.Mock).mockImplementation(async ({ where, data }: any) => {
+        if (cur.id !== where.id || cur.status !== where.status) return { count: 0 };
+        cur = { ...cur, ...data };
+        return { count: 1 };
+      });
+      repo.setPrState.mockImplementation(async (_id: string, s: string, u: string | null) => (cur = { ...cur, prState: s as any, prUrl: u }));
+      await ctl.status('inc1', await dto({ prState: 'CAUSE_UNPROVEN', reason: 'show the reconnect in the logs' }));
+      expect(cur).toMatchObject({ status: 'DIAGNOSING', prUrl: null, prState: null, diagnosisStatus: null, ownerNote: 'show the reconnect in the logs' });
+      cur = { ...cur, status: 'CODE_FIX', diagnosisStatus: 'DONE' }; // the loop re-diagnosed it
+      await ctl.status('inc1', await dto({ prState: 'OPENED', prUrl: PR2 }));
+      expect(cur).toMatchObject({ prState: 'OPENED', prUrl: PR2 });
+    });
+
+    it('reason: whitespace collapsed before storing; empty / whitespace-only / missing → 400', async () => {
+      const { ctl, prisma } = build();
+      await ctl.status('inc1', await dto({ prState: 'REVIEW_REJECTED', reason: '  hides \n\t the   symptom  ' }));
+      expect((prisma.opsIncident.updateMany.mock.calls[0] as any[])[0].data.ownerNote).toBe('hides the symptom');
+      for (const reason of ['', '   \n\t ', undefined]) {
+        const b = build();
+        await expect(b.ctl.status('inc1', await dto({ prState: 'CAUSE_UNPROVEN', reason }))).rejects.toBeInstanceOf(BadRequestException);
+        await expect(b.ctl.status('ticket:code-bug:risk-manager', await dto({ prState: 'REVIEW_REJECTED', reason }))).rejects.toBeInstanceOf(BadRequestException);
+        expect(b.prisma.opsIncident.updateMany).not.toHaveBeenCalled();
+        expect(b.repo.recordAction).not.toHaveBeenCalled();
+      }
     });
 
     it('a verdict whose conditional update matched nothing (status moved on) → 409', async () => {
@@ -299,9 +330,15 @@ describe('CodeFixQueueController', () => {
       const { ctl, repo } = build({ lastAction: () => ({ at: NOW, detail: { prState: 'DRAFT', prUrl: PR1 } }) });
       await ctl.status('ticket:code-bug:risk-manager', await dto({ prState: 'CAUSE_UNPROVEN', reason: 'mail a@b.co' }));
       expect(repo.recordAction).toHaveBeenCalledWith(
-        expect.objectContaining({ detail: { prState: 'CAUSE_UNPROVEN', prUrl: PR1, reason: expect.not.stringContaining('a@b.co') } }),
+        expect.objectContaining({ detail: { prState: 'CAUSE_UNPROVEN', prUrl: null, reason: expect.not.stringContaining('a@b.co') } }),
       );
       await expect(ctl.status('ticket:code-bug:risk-manager', await dto({ prState: 'OPENED', prUrl: PR2 }))).rejects.toBeInstanceOf(ConflictException);
+    });
+
+    it('after a ticket verdict, a later new PR is accepted (no 409 against the old PR)', async () => {
+      const { ctl, repo } = build({ lastAction: () => ({ at: NOW, detail: { prState: 'CAUSE_UNPROVEN', prUrl: PR1, reason: 'x' } }) });
+      await ctl.status('ticket:code-bug:risk-manager', await dto({ prState: 'OPENED', prUrl: PR2 }));
+      expect(repo.recordAction).toHaveBeenCalledWith(expect.objectContaining({ detail: { prState: 'OPENED', prUrl: PR2 } }));
     });
 
     it('an unknown or non-OPEN ticket → 404', async () => {
@@ -330,6 +367,29 @@ describe('CodeFixQueueController', () => {
       const r = redactForWorker('Authorization: Basic dXNlcjpwYXNz password="my secret phrase" {"api_key": "k one two"} secret=\'a b c\' end');
       expect(r).not.toMatch(/dXNlcjpwYXNz|my secret phrase|phrase|k one two|a b c/);
       expect(r).toContain('end');
+    });
+    it('masks phones written with separators; keeps dates and times', () => {
+      for (const p of ['98765 43210', '+91-98765-43210', '+91 98765 43210', '98765-43210']) {
+        expect(redactForWorker(`call ${p} now`)).toBe('call <number> now');
+      }
+      expect(redactForWorker('at 2026-11-28 10:15:00 strike 24500')).toBe('at 2026-11-28 10:15:00 strike 24500');
+    });
+    it('keeps a 13-digit epoch-ms value right after a time-ish key; masks it elsewhere', () => {
+      expect(redactForWorker('ts=1764374400000 {"at":1764374400000} time: 1764374400000 epoch=1764374400000')).toBe(
+        'ts=1764374400000 {"at":1764374400000} time: 1764374400000 epoch=1764374400000',
+      );
+      expect(redactForWorker('id=1764374400000')).toBe('id=<number>');
+      expect(redactForWorker('ts=17643744000001')).toBe('ts=<number>'); // 14 digits is not epoch-ms
+    });
+    it('long hostile inputs redact in < 50 ms each (input cut to 4×max first; linear regexes)', () => {
+      const inputs = ['a-'.repeat(25_000), 'a'.repeat(50_000), '1 '.repeat(25_000), 'x@'.repeat(25_000), '"a":'.repeat(12_500), 'tokenkey'.repeat(6_250)];
+      redactForWorker('warm up token=a x@y.z 98765 43210');
+      for (const s of inputs) {
+        const t0 = performance.now();
+        const out = redactForWorker(s);
+        expect(performance.now() - t0).toBeLessThan(50);
+        expect(out.length).toBeLessThanOrEqual(2001);
+      }
     });
   });
 });

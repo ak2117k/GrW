@@ -151,7 +151,7 @@ export class SentinelRunnerService implements TrackerWakePort {
     return this.config.get<string>(SENTINEL_ENABLED_KEY) === 'true';
   }
 
-  @Cron(SENTINEL_TICK_CRON, { timeZone: 'Asia/Kolkata' })
+  @Cron(SENTINEL_TICK_CRON, { name: 'SentinelRunnerService.tick', timeZone: 'Asia/Kolkata' })
   async tick(): Promise<void> {
     // A CHEAP CLOCK-ONLY PRE-GATE, BEFORE ANY QUERY. Gating per user needs to
     // know what each user holds, which needs a database round trip — so a naive
@@ -328,7 +328,7 @@ export class SentinelRunnerService implements TrackerWakePort {
   }
 
   /** See {@link oiWallSnapshotRetentionDays}. Runs regardless of the enable flag; 0 days = keep all. */
-  @Cron(OI_SNAPSHOT_CLEANUP_CRON, { timeZone: 'Asia/Kolkata' })
+  @Cron(OI_SNAPSHOT_CLEANUP_CRON, { name: 'SentinelRunnerService.pruneOiSnapshots', timeZone: 'Asia/Kolkata' })
   async pruneOiSnapshots(): Promise<number> {
     const days = oiWallSnapshotRetentionDays();
     const cutoff = retentionCutoff(days);

@@ -123,12 +123,13 @@ export class OiHistoryRepository {
    * Per kind for `interval`: contracts tracked, how many finished walking back, the oldest bar stored, rows.
    * An EXPIRED contract that never finished is left out: the walk only selects unexpired contracts, so it
    * can never be finished and would keep done < total forever (prod 2026-11-29: 10 such rows from 10-22).
+   * "Expired" is against the IST date `todayIst` (YYYY-MM-DD), as in {@link pending}.
    */
-  summary(interval: string): Promise<OiKindSummary[]> {
+  summary(interval: string, todayIst: string): Promise<OiKindSummary[]> {
     return this.prisma.$queryRaw<OiKindSummary[]>`
       SELECT kind, COUNT(*)::int AS contracts, COUNT(*) FILTER (WHERE done)::int AS done,
              MIN(earliest_ts) AS earliest, COALESCE(SUM(rows), 0)::int AS rows
-      FROM nifty_oi_backfill_progress WHERE interval = ${interval} AND (done OR expiry >= CURRENT_DATE)
+      FROM nifty_oi_backfill_progress WHERE interval = ${interval} AND (done OR expiry >= ${todayIst}::date)
       GROUP BY kind ORDER BY kind`;
   }
 

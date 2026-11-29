@@ -115,8 +115,17 @@ function build(opts: { now?: () => Date; env?: NodeJS.ProcessEnv; world?: World 
     undefined,
     async () => undefined,
   );
-  return { svc, feeds, repo };
+  const alert = jest.fn(async (_key: string, _text: string) => true);
+  svc.alert = alert;
+  return { svc, feeds, repo, alert };
 }
+
+/** n call options on the 27 Oct expiry around ATM 25000 (strike step 25). */
+const optionsAround = (n: number, prefix: string): OiContract[] =>
+  Array.from({ length: n }, (_, i) => {
+    const strike = 25000 + (i % 2 === 0 ? 1 : -1) * Math.ceil(i / 2) * 25;
+    return { token: `${prefix}${i}`, symbol: `NIFTY27OCT26${strike}CE`, kind: 'CE' as const, expiry: '2026-10-27', strike };
+  });
 
 const oiCalls = (feeds: { fetchOIWindow: jest.Mock }) => feeds.fetchOIWindow.mock.calls as Array<[string, { token: string }, string, Date, Date]>;
 
@@ -204,6 +213,52 @@ describe('OiHistoryBackfillService', () => {
     expect(r.line).toMatch(/lastError="NIFTY27OCT26\d+CE: socket hang up"/);
     const stuck = many.filter((c) => repo.prog.get(`${c.token}|ONE_MINUTE`)?.coveredTo?.getTime() === Date.parse(NIGHT));
     expect(stuck.length).toBe(many.length); // none advanced past its failure (10 failed, 2 never reached)
+  });
+
+  it('forward AB1012 dominating the run (≥ 20 and ≥ 90% of forward calls) stops it as suspect, unadvanced, one alert', async () => {
+    // Guard against AB1012 meaning "bad request" (a changed API / broken token mapping) rather than "no data".
+    let now = new Date(NIGHT);
+    const world: World = { badRequestTokens: new Set() };
+    const { svc, repo, alert } = build({ now: () => now, world });
+    const bad = optionsAround(25, 'S');
+    repo.options.mockResolvedValue(bad);
+    await svc.run('test');
+    for (const c of bad) world.badRequestTokens!.add(c.token);
+    now = new Date(Date.parse(NIGHT) + 3 * DAY);
+    const r = await svc.run('nightly');
+    expect(r.stopped).toBe('suspect');
+    expect(r.line).toContain('stopped=suspect');
+    expect(r.line).toMatch(/ fwdNoData=20 /);
+    const advanced = bad.filter((c) => repo.prog.get(`${c.token}|ONE_MINUTE`)?.coveredTo?.getTime() === now.getTime());
+    expect(advanced.length).toBe(19); // the 20th window and every contract after it keep their coverage
+    expect(alert).toHaveBeenCalledTimes(1);
+    expect(alert.mock.calls[0][0]).toBe('oi-backfill-suspect');
+    expect(alert.mock.calls[0][1]).toMatch(/AB1012/);
+    expect(alert.mock.calls[0][1]).toMatch(/not advanced/);
+  });
+
+  it('the summary filters expired rows against the IST date, not the UTC one', async () => {
+    const { svc, repo } = build(); // NIGHT = 23 Oct 20:00 UTC = 24 Oct 01:30 IST
+    await svc.run('test');
+    expect(repo.summary).toHaveBeenCalledWith('ONE_MINUTE', '2026-10-24');
+  });
+
+  it('a mix with real data (fwdNoData 20 of 62 forward calls) completes normally, no alert', async () => {
+    let now = new Date(NIGHT);
+    const world: World = { badRequestTokens: new Set() };
+    const { svc, repo, alert } = build({ now: () => now, world });
+    const mix = optionsAround(60, 'M');
+    for (const c of mix) LISTED[c.token] = '2026-09-01';
+    repo.options.mockResolvedValue(mix);
+    await svc.run('test');
+    mix.filter((_, i) => i % 3 === 1).forEach((c) => world.badRequestTokens!.add(c.token));
+    now = new Date(Date.parse(NIGHT) + 3 * DAY);
+    const r = await svc.run('nightly');
+    expect(r.stopped).toBe('complete');
+    expect(r.line).toMatch(/ fwdNoData=20 /);
+    expect(r.line).toMatch(/ errors=0 /);
+    expect(alert).not.toHaveBeenCalled();
+    expect(mix.every((c) => repo.prog.get(`${c.token}|ONE_MINUTE`)?.coveredTo?.getTime() === now.getTime())).toBe(true);
   });
 
   it('AB1012 on a window before the history ends the walk (done), not an error', async () => {

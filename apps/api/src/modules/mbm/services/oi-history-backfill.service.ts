@@ -4,6 +4,7 @@ import { Cron } from '@nestjs/schedule';
 import { CronLeaseService } from '../../../common/cron-lease/cron-lease.service';
 import { BOOT_JOBS_DISABLED, bootJobsEnabled } from '../../../common/utils/boot-jobs';
 import { runInBootLane } from '../../../common/utils/boot-lane';
+import { sendOpsAlert } from '../../../common/utils/ops-alert';
 import { AngelThrottleError, HISTORICAL_THROTTLE_RETRY_DELAYS_MS } from '../../market-data/services/angel-throttle';
 import type { OiPoint } from '../../market-data/services/oi-data.util';
 import { UserFeedManager } from '../../market-data/services/user-feed-manager.service';
@@ -47,7 +48,18 @@ export type StopReason =
   | 'no-futures'
   | 'no-interval'
   | 'no-spot'
-  | 'error';
+  | 'error'
+  /** Forward AB1012 dominated the run (see {@link SUSPECT_FWD_NO_DATA}): stopped without advancing more coverage. */
+  | 'suspect';
+
+/**
+ * Forward AB1012 is counted as "no OI in the window" and coverage advances. If it is instead Angel
+ * saying "bad request" for everything (an API change, a broken token mapping), advancing would skip
+ * real data for good: once a run has this many forward AB1012s AND they are at least `share` of its
+ * forward calls, the run stops as `suspect` before advancing any more coverage, with one ops alert.
+ */
+export const SUSPECT_FWD_NO_DATA = Object.freeze({ min: 20, share: 0.9 });
+export const SUSPECT_ALERT_KEY = 'oi-backfill-suspect';
 
 export interface BackfillSummary {
   ran: boolean;
@@ -77,6 +89,8 @@ interface RunState {
   badRequestEnd: number;
   /** Forward windows Angel refused with AB1012 (= no OI in the window), counted as empty. */
   fwdNoData: number;
+  /** Forward-walk windows sent to the broker (answered, AB1012 or failed). */
+  fwdCalls: number;
   /** Consecutive contract-level broker errors. */
   errorRun: number;
   lastError?: string;
@@ -104,6 +118,8 @@ export class OiHistoryBackfillService implements OnModuleInit {
   private readonly logger = new Logger(OiHistoryBackfillService.name);
   private readonly sleep: (ms: number) => Promise<void>;
   private running = false;
+  /** Owner ops alert (test seam). */
+  alert: (key: string, text: string) => Promise<unknown> = (key, text) => sendOpsAlert(key, text);
 
   constructor(
     @Inject(OI_HISTORY_CONFIG) private readonly cfg: OiHistoryConfig,
@@ -175,7 +191,7 @@ export class OiHistoryBackfillService implements OnModuleInit {
 
   private async backfill(trigger: string): Promise<BackfillSummary> {
     const started = this.now();
-    const st: RunState = { calls: 0, rows: 0, empty: 0, throttled: 0, errors: 0, errorRun: 0, badRequestEnd: 0, fwdNoData: 0 };
+    const st: RunState = { calls: 0, rows: 0, empty: 0, throttled: 0, errors: 0, errorRun: 0, badRequestEnd: 0, fwdNoData: 0, fwdCalls: 0 };
     const probe: string[] = [];
     let interval: string | null = null;
     let chunkDays = 0;
@@ -274,6 +290,13 @@ export class OiHistoryBackfillService implements OnModuleInit {
     const line = await this.summaryLine(trigger, started, st, { probe, interval, chunkDays, selection, spot, walked, stopped });
     if (stopped === 'complete' || stopped === 'budget' || stopped === 'market-hours') this.logger.log(line);
     else this.logger.warn(line);
+    if (stopped === 'suspect') {
+      await this.alert(
+        SUSPECT_ALERT_KEY,
+        `OI backfill stopped as SUSPECT: forward AB1012 dominates the run (${st.fwdNoData} of ${st.fwdCalls} forward calls). ` +
+          `AB1012 may mean "bad request", not "no OI", so coverage was not advanced past it. Check getOIData before the next run. ${line.slice(0, 600)}`,
+      ).catch(() => undefined);
+    }
     return { ran: true, stopped, line, calls: st.calls, rows: st.rows };
   }
 
@@ -328,6 +351,11 @@ export class OiHistoryBackfillService implements OnModuleInit {
         if (!backward && /AB1012/.test(errText(e))) {
           p.calls++;
           st.fwdNoData++;
+          // ...unless it dominates the run: then it may mean "bad request", so stop before advancing.
+          if (st.fwdNoData >= SUSPECT_FWD_NO_DATA.min && st.fwdNoData >= SUSPECT_FWD_NO_DATA.share * st.fwdCalls) {
+            st.lastError = `${c.symbol}: ${errText(e).slice(0, 160)}`;
+            throw new StopRun('suspect');
+          }
           return [];
         }
         st.errors++;
@@ -344,6 +372,7 @@ export class OiHistoryBackfillService implements OnModuleInit {
         const from = p.coveredTo as Date;
         const to = new Date(Math.min(from.getTime() + chunkMs, now.getTime()));
         if (sessionsIn(this.calendar, from, to).length > 0) {
+          st.fwdCalls++;
           const pts = await fetch(from, to);
           if (pts === null) return;
         }
@@ -423,7 +452,7 @@ export class OiHistoryBackfillService implements OnModuleInit {
     let done = '';
     if (r.interval) {
       try {
-        const rows = await this.repo.summary(r.interval);
+        const rows = await this.repo.summary(r.interval, istYmd(this.now()));
         const day = (d: Date | null) => (d ? istYmd(new Date(d)) : 'none');
         perKind = rows.map((k) => `${k.kind}: ${day(k.earliest)} (${k.done}/${k.contracts} done, ${k.rows} rows)`).join(', ') || 'none';
         const all = rows.map((k) => k.earliest).filter((d): d is Date => !!d).map((d) => new Date(d).getTime());

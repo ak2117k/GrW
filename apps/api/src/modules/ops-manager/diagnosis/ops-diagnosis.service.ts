@@ -1,6 +1,6 @@
 import { Inject, Injectable, Logger, Optional, type FactoryProvider, type Provider } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { recentLogBuffer, type RecentLogBuffer } from '../../../common/logging/recent-log-buffer';
+import { recentLogBuffer, redactLogLine, type RecentLogBuffer } from '../../../common/logging/recent-log-buffer';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { AI_GATEWAY, type AiGateway } from '../../ai-gateway/ai-gateway.service';
 import { AiCallRepository } from '../../ai-gateway/audit/ai-call.repository';
@@ -9,20 +9,11 @@ import { ClaudeCliTransport } from '../../ai-gateway/providers/claude-cli.provid
 import { SentinelGatewayTransport } from '../../ai-gateway/sentinel/sentinel-gateway.transport';
 import type { MessagesTransport, TransportMessage } from '../../ai-gateway/transport.types';
 import { istDayStart } from '../../signal-trader/domain/execution';
-import { SENTINEL_MODEL } from '../../trade-sentinel/prompts/sentinel-system-prompt';
 import { judgeTransportFrom } from '../../trade-sentinel/services/llm-transport';
-import {
-  OPS_CONTRACTS,
-  OPS_DIAGNOSER,
-  OPS_REPAIRS,
-  type HealthContract,
-  type OpsDiagnoser,
-  type OpsIncident,
-  type Repair,
-  type RepairId,
-} from '../domain/ops.types';
+import { OPS_CONTRACTS, OPS_DIAGNOSER, type HealthContract, type OpsDiagnoser, type OpsIncident, type RepairId } from '../domain/ops.types';
 import {
   buildOpsDiagnosisUserMessage,
+  type OpsDiagnosisPrior,
   OPS_DIAGNOSIS_JOB_RUNS,
   OPS_DIAGNOSIS_LOG_LINES,
   OPS_DIAGNOSIS_MAX_TOKENS,
@@ -48,8 +39,23 @@ const JOB_NAME_LOOKBACK_MS = 7 * 24 * 3600_000;
 type Effort = 'low' | 'medium' | 'high';
 const EFFORTS: readonly Effort[] = ['low', 'medium', 'high'];
 
+/** Default model of the diagnosis (OPS_DIAGNOSE_MODEL overrides; ai-agents.json `model` can override per agent). */
+export const OPS_DIAGNOSE_DEFAULT_MODEL = 'claude-opus-5-5';
+const PRIOR_NOTE_MAX = 1000;
+
 const msg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 const norm = (s: string): string => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+/**
+ * A re-diagnosis' prior context: the incident's owner note (e.g. the GitHub reviewer's CAUSE_UNPROVEN question) and
+ * the previous diagnosis' cause + action. null on a first diagnosis.
+ */
+export function priorOf(incident: Pick<OpsIncident, 'ownerNote' | 'diagnosis'>): OpsDiagnosisPrior | null {
+  const note = typeof incident.ownerNote === 'string' && incident.ownerNote.trim() ? redactLogLine(incident.ownerNote.trim()).slice(0, PRIOR_NOTE_MAX) : null;
+  const d = incident.diagnosis;
+  const previous = d && typeof d.cause === 'string' ? { cause: d.cause.slice(0, PRIOR_NOTE_MAX), action: String(d.action) } : null;
+  return note || previous ? { ownerNote: note, previousDiagnosis: previous } : null;
+}
 
 /**
  * The `OPS_DIAGNOSER` (ops manager Task 6, spec §5): one AI call per still-red incident that names the cause and one
@@ -68,7 +74,6 @@ export class OpsDiagnosisService implements OpsDiagnoser {
     @Inject(OPS_DIAGNOSIS_LLM) private readonly llm: MessagesTransport,
     private readonly prisma: PrismaService,
     @Inject(OPS_CONTRACTS) private readonly contracts: HealthContract[],
-    @Optional() @Inject(OPS_REPAIRS) private readonly repairs?: Repair[],
     @Optional() @Inject(OPS_RECENT_LOGS) private readonly logs: Pick<RecentLogBuffer, 'matching'> = recentLogBuffer,
     @Optional() private readonly config?: ConfigService,
   ) {}
@@ -85,42 +90,50 @@ export class OpsDiagnosisService implements OpsDiagnoser {
   private async run(incident: OpsIncident): Promise<StoredDiagnosis | 'PENDING_AI'> {
     const now = new Date();
     const dayStart = istDayStart(now);
-    const used = await this.usedToday(dayStart);
-    if (used >= OPS_DIAGNOSIS_DAILY_CAP) {
-      this.logger.warn(`[ops] diagnosis budget spent (${used}/${OPS_DIAGNOSIS_DAILY_CAP} today) — ${incident.contractId} stays PENDING_AI`);
+    const recorded = await this.recordedToday(dayStart);
+    // Check + reserve in ONE synchronous step (no await between them), so concurrent diagnoses cannot all pass the
+    // cap on the same count. The ledger count only ever raises the in-process count (it already includes our own
+    // finished calls, so max — never sum).
+    const reservation = this.reserve(dayStart, recorded);
+    if (!reservation) {
+      this.logger.warn(`[ops] diagnosis budget spent (${OPS_DIAGNOSIS_DAILY_CAP} today) — ${incident.contractId} stays PENDING_AI`);
       return 'PENDING_AI';
     }
 
-    const contract = this.contracts.find((c) => c.id === incident.contractId);
-    const allowed = this.allowedRepairIds(contract);
-    const keys = contract ? this.relatedKeys(contract) : [incident.contractId];
-    const input: OpsDiagnosisInput = {
-      contract: contract
-        ? { id: contract.id, module: contract.module, purpose: contract.purpose, files: contract.files, severity: contract.severity, when: contract.when }
-        : { id: incident.contractId, module: '', purpose: '(contract not registered)', files: [], severity: incident.severity, when: null },
-      incident: { id: incident.id, status: incident.status, openedAt: incident.openedAt.toISOString(), lastRedAt: incident.lastRedAt.toISOString() },
-      numbers: incident.numbers ?? {},
-      jobRuns: await this.jobRuns(keys, now),
-      logLines: this.logLines(keys),
-      allowedRepairIds: allowed,
-      contractRepairs: contract?.repairs ?? [],
-      now: now.toISOString(),
-    };
-
-    const tier = this.tier();
-    this.countCall(dayStart);
+    let called = false;
     let reply: TransportMessage;
+    let input: OpsDiagnosisInput;
+    let allowed: RepairId[];
     try {
-      reply = await this.llm.messages.create({
+      const contract = this.contracts.find((c) => c.id === incident.contractId);
+      allowed = [...(contract?.repairs ?? [])];
+      const keys = contract ? this.relatedKeys(contract) : [incident.contractId];
+      input = {
+        contract: contract
+          ? { id: contract.id, module: contract.module, purpose: contract.purpose, files: contract.files, severity: contract.severity, when: contract.when }
+          : { id: incident.contractId, module: '', purpose: '(contract not registered)', files: [], severity: incident.severity, when: null },
+        incident: { id: incident.id, status: incident.status, openedAt: incident.openedAt.toISOString(), lastRedAt: incident.lastRedAt.toISOString() },
+        numbers: incident.numbers ?? {},
+        jobRuns: await this.jobRuns(keys, now),
+        logLines: this.logLines(keys),
+        allowedRepairIds: allowed,
+        contractRepairs: contract?.repairs ?? [],
+        now: now.toISOString(),
+      };
+      const tier = this.tier();
+      const request = {
         model: tier.model,
         max_tokens: OPS_DIAGNOSIS_MAX_TOKENS,
-        output_config: { effort: tier.effort, format: { type: 'json_schema', schema: OPS_DIAGNOSIS_SCHEMA as unknown as Record<string, unknown> } },
-        system: [{ type: 'text', text: OPS_DIAGNOSIS_SYSTEM_PROMPT, cache_control: { type: 'ephemeral' } }],
-        messages: [{ role: 'user', content: buildOpsDiagnosisUserMessage(input) }],
+        output_config: { effort: tier.effort, format: { type: 'json_schema' as const, schema: OPS_DIAGNOSIS_SCHEMA as unknown as Record<string, unknown> } },
+        system: [{ type: 'text' as const, text: OPS_DIAGNOSIS_SYSTEM_PROMPT, cache_control: { type: 'ephemeral' as const } }],
+        messages: [{ role: 'user' as const, content: buildOpsDiagnosisUserMessage(input, priorOf(incident)) }],
         cli: { effort: tier.effort },
-      });
+      };
+      called = true;
+      reply = await this.llm.messages.create(request);
     } catch (e) {
-      this.logger.warn(`[ops] diagnosis of ${incident.contractId}: AI call failed — ${msg(e)}`);
+      if (!called) this.release(reservation);
+      this.logger.warn(`[ops] diagnosis of ${incident.contractId}: ${called ? 'AI call failed' : 'not sent'} — ${msg(e)}`);
       return 'PENDING_AI';
     }
     // Only a reply that ENDED its turn is read (same rule as the self-review diagnosis): max_tokens, a refusal, a
@@ -140,40 +153,39 @@ export class OpsDiagnosisService implements OpsDiagnoser {
     }
   }
 
+  /** OPS_DIAGNOSE_MODEL / OPS_DIAGNOSE_EFFORT; defaults claude-opus-5-5 / high. An unknown effort → high. */
   private tier(): { model: string; effort: Effort } {
     const raw = (k: string) => this.config?.get<string>(k)?.trim();
-    const effort = raw('SENTINEL_EFFORT_TRIGGERED') as Effort | undefined;
-    return { model: raw('SENTINEL_MODEL_TRIGGERED') || SENTINEL_MODEL, effort: effort && EFFORTS.includes(effort) ? effort : 'medium' };
+    const effort = raw('OPS_DIAGNOSE_EFFORT')?.toLowerCase() as Effort | undefined;
+    return { model: raw('OPS_DIAGNOSE_MODEL') || OPS_DIAGNOSE_DEFAULT_MODEL, effort: effort && EFFORTS.includes(effort) ? effort : 'high' };
   }
 
-  /** max(ai_calls rows today, in-process count); an unreadable ledger falls back to the in-process count. */
-  private async usedToday(dayStart: Date): Promise<number> {
-    this.rollDay(dayStart);
-    let recorded = 0;
+  /** ai_calls rows of `ops.diagnose` since IST midnight; 0 when unreadable (the in-process count still caps). */
+  private async recordedToday(dayStart: Date): Promise<number> {
     try {
-      recorded = await this.prisma.aiCall.count({ where: { job: OPS_DIAGNOSE_JOB, createdAt: { gte: dayStart } } });
+      return await this.prisma.aiCall.count({ where: { job: OPS_DIAGNOSE_JOB, createdAt: { gte: dayStart } } });
     } catch (e) {
       this.logger.warn(`[ops] ai_calls count unavailable, capping on the in-process count: ${msg(e)}`);
+      return 0;
     }
-    return Math.max(recorded, this.callsToday);
   }
 
-  private rollDay(dayStart: Date): void {
-    const key = dayStart.toISOString();
-    if (key !== this.callsDay) {
-      this.callsDay = key;
+  /** Synchronous: roll the IST day, raise to the ledger count, then take one slot or refuse. */
+  private reserve(dayStart: Date, recorded: number): { day: string } | null {
+    const day = dayStart.toISOString();
+    if (day !== this.callsDay) {
+      this.callsDay = day;
       this.callsToday = 0;
     }
-  }
-
-  private countCall(dayStart: Date): void {
-    this.rollDay(dayStart);
+    this.callsToday = Math.max(this.callsToday, recorded);
+    if (this.callsToday >= OPS_DIAGNOSIS_DAILY_CAP) return null;
     this.callsToday++;
+    return { day };
   }
 
-  /** The contract's own repairs first, then every registered repair; deduped. */
-  private allowedRepairIds(contract: HealthContract | undefined): RepairId[] {
-    return [...new Set([...(contract?.repairs ?? []), ...(this.repairs ?? []).map((r) => r.id)])];
+  /** Gives back a slot whose call was never sent (same IST day only). */
+  private release(reservation: { day: string }): void {
+    if (reservation.day === this.callsDay && this.callsToday > 0) this.callsToday--;
   }
 
   /** Names that identify the contract's jobs and log lines: module, file stems, `rerun-job:<name>` targets. */
@@ -248,7 +260,7 @@ export const opsDiagnosisLlmProvider: FactoryProvider<MessagesTransport> = {
 
 /**
  * Everything Task 10 adds to OpsManagerModule's providers for `OPS_DIAGNOSER` (the module must import PrismaModule and
- * AiGatewayModule, and provide OPS_CONTRACTS; OPS_REPAIRS is optional).
+ * AiGatewayModule, and provide OPS_CONTRACTS; allowed repair ids = the contract's own `repairs`).
  */
 export const opsDiagnoserProviders: Provider[] = [
   opsDiagnosisLlmProvider,

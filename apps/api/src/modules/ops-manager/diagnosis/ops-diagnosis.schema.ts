@@ -5,8 +5,9 @@ import type { Diagnosis, DiagnosisAction, RepairId } from '../domain/ops.types';
  *
  * The reply is one `Diagnosis` (domain/ops.types.ts). The validator is strict about shape (an unusable reply is
  * rejected so the incident stays `PENDING_AI` and is retried next pass) and lenient about policy: a `repairId` that
- * is not on the allowed list is passed through — the check loop (Task 3) is the gate that refuses it — but the
- * diagnosis carries a `reason` saying so, so the owner sees why the repair did not run.
+ * is not on the allowed list (the contract's own `repairs`, exact match) is passed through — the check loop (Task 3)
+ * is the gate that refuses it — but the diagnosis carries a `reason` saying so, so the owner sees why the repair did
+ * not run. `cause` and `ownerAction` are AI text that can reach the owner, so both start with "AI suggestion: ".
  */
 
 /**
@@ -53,12 +54,20 @@ const clamp = (s: string, max: number): string => (s.length > max ? `${s.slice(0
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
 
-/** True when `id` is on `allowed`, exactly or as a per-target form (`reseed-levels:NIFTY` of `reseed-levels`). */
+/** True when `id` is on `allowed` exactly (the check loop matches the same way). */
 export function repairAllowed(id: string, allowed: readonly RepairId[]): boolean {
-  if (allowed.includes(id)) return true;
-  const base = id.split(':')[0];
-  return base !== id && allowed.includes(base);
+  return allowed.includes(id);
 }
+
+const REPAIR_ID_MAX = 100;
+/** A repair id as the model wrote it, reduced to `[a-z0-9:_-]` (case kept) and at most 100 chars. */
+export function cleanRepairId(raw: string): string {
+  return raw.replace(/[^a-z0-9:_-]/gi, '').slice(0, REPAIR_ID_MAX);
+}
+
+/** Marks AI-written text that can reach the owner (the loop stores `ownerAction` as the incident's owner note). */
+export const AI_SUGGESTION_PREFIX = 'AI suggestion: ';
+const aiSuggestion = (s: string): string => (s.startsWith(AI_SUGGESTION_PREFIX) ? s : `${AI_SUGGESTION_PREFIX}${s}`);
 
 /** Extracts the one JSON object of a reply (tolerates a ```json fence). Throws when there is none. */
 export function extractJsonObject(text: string): unknown {
@@ -86,11 +95,11 @@ export function validateOpsDiagnosis(raw: unknown, allowedRepairIds: readonly Re
     ? raw.evidence.map(str).filter(Boolean).slice(0, EVIDENCE_MAX_ITEMS).map((e) => clamp(e, EVIDENCE_ITEM_MAX))
     : [];
 
-  const out: Diagnosis = { cause: clamp(cause, CAUSE_MAX), confidence: Math.min(1, Math.max(0, conf)), evidence, action };
+  const out: Diagnosis = { cause: clamp(aiSuggestion(cause), CAUSE_MAX), confidence: Math.min(1, Math.max(0, conf)), evidence, action };
   const reasons: string[] = [];
   const givenReason = str(raw.reason);
 
-  const repairId = str(raw.repairId);
+  const repairId = cleanRepairId(str(raw.repairId));
   if (action === 'RUNTIME_REPAIR') {
     if (!repairId) throw new Error('RUNTIME_REPAIR without repairId');
     out.repairId = repairId;
@@ -108,7 +117,7 @@ export function validateOpsDiagnosis(raw: unknown, allowedRepairIds: readonly Re
   if (action === 'OWNER_ACTION') {
     const ownerAction = str(raw.ownerAction);
     if (!ownerAction) throw new Error('OWNER_ACTION without ownerAction');
-    out.ownerAction = clamp(ownerAction, TEXT_MAX);
+    out.ownerAction = clamp(aiSuggestion(ownerAction), TEXT_MAX);
   }
   if (action === 'NO_ACTION' && !givenReason) throw new Error('NO_ACTION without reason');
 

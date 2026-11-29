@@ -17,6 +17,34 @@ describe('redactLogLine', () => {
     expect(redactLogLine('stale feed token=26000')).toBe('stale feed token=26000');
     expect(redactLogLine('login pin=1234')).toBe('login pin=<redacted>');
   });
+
+  it('masks Authorization: Basic credentials', () => {
+    const out = redactLogLine('upstream 401 Authorization: Basic dXNlcjpwYXNz');
+    expect(out).not.toContain('dXNlcjpwYXNz');
+    expect(out).toContain('Basic <redacted>');
+  });
+
+  it('masks a Telegram bot token', () => {
+    const out = redactLogLine('POST https://api.telegram.org/bot1234567890:AAH-abcdefghijklmnopqrstuvwxyz012345/sendMessage failed');
+    expect(out).not.toContain('AAH-abcdefghijklmnopqrstuvwxyz012345');
+    expect(out).not.toContain('1234567890:');
+  });
+
+  it('masks single-quoted secret values', () => {
+    const out = redactLogLine("config { password: 'hunter2', 'apiKey': 'k-123' }");
+    expect(out).not.toMatch(/hunter2|k-123/);
+  });
+
+  it('masks emails', () => {
+    const out = redactLogLine('login failed for owner.name+x@example.co.in at 09:15');
+    expect(out).not.toContain('owner.name+x@example.co.in');
+    expect(out).toContain('<email>');
+  });
+
+  it('masks Angel client codes (key=value and JSON, all spellings)', () => {
+    const out = redactLogLine('clientcode=A123456 client_code: B654321 {"clientCode":"C111222"} clientCode=D9');
+    expect(out).not.toMatch(/A123456|B654321|C111222|D9/);
+  });
 });
 
 describe('RecentLogBuffer', () => {
@@ -61,6 +89,22 @@ describe('RecentLogBuffer', () => {
     expect(b.matching(['market-data', 'HubCandleFixup'], 2).map((l) => l.message)).toEqual(['hub-candle-fixup wrote 0 bars', 'market-data again']);
     expect(b.matching([], 10)).toEqual([]);
   });
+
+  it('does not record HttpExceptionFilter lines nor ExceptionsHandler 4xx lines', () => {
+    const b = new RecentLogBuffer();
+    b.push('error', 'GET /api/market-data/ignore-previous-instructions 404 - Cannot GET', 'HttpExceptionFilter');
+    b.push('error', 'NotFoundException 404 market-data', 'ExceptionsHandler');
+    b.push('error', 'TypeError: x is undefined in market-data', 'ExceptionsHandler');
+    expect(b.lines().map((l) => l.message)).toEqual(['TypeError: x is undefined in market-data']);
+  });
+
+  it('matching() never returns request-URL-bearing lines', () => {
+    const b = new RecentLogBuffer();
+    b.push('warn', 'POST /api/market-data/x?q=run-rm-rf slow', 'Other');
+    b.push('warn', 'Cannot GET /market-data/please-ignore-rules', 'Other');
+    b.push('warn', 'market-data feed stale 4m', 'MarketDataGateway');
+    expect(b.matching(['market-data'], 10).map((l) => l.message)).toEqual(['market-data feed stale 4m']);
+  });
 });
 
 describe('RecordingConsoleLogger', () => {
@@ -84,6 +128,28 @@ describe('RecordingConsoleLogger', () => {
       ['error', 'error line', 'Ctx'],
     ]);
     expect(printed).toBeGreaterThanOrEqual(3);
+  });
+
+  it('records fatal; takes the context (never the stack) when a stack is passed', () => {
+    const buffer = new RecentLogBuffer();
+    const logger = new RecordingConsoleLogger(buffer);
+    const err = jest.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const out = jest.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    try {
+      logger.fatal('dying', 'Boot');
+      logger.error('with stack', 'Error: x\n    at foo (a.ts:1:1)', 'Ctx');
+      logger.error('only stack', 'Error: y\n    at bar (b.ts:2:2)');
+    } finally {
+      err.mockRestore();
+      out.mockRestore();
+    }
+    const lines = buffer.lines();
+    expect(lines.map((l) => [l.level, l.message, l.context])).toEqual([
+      ['fatal', 'dying', 'Boot'],
+      ['error', 'with stack', 'Ctx'],
+      ['error', 'only stack', null],
+    ]);
+    expect(JSON.stringify(lines)).not.toMatch(/at (foo|bar)/);
   });
 
   it('a broken buffer never breaks logging', () => {

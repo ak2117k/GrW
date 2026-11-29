@@ -1,6 +1,6 @@
 import { parseDeskManagerConfig } from '../desk-manager.config';
 import type { GuardState, Proposal } from '../domain/desk.types';
-import { PACKET_MAX_CHARS } from '../domain/packet-blocks';
+import { DESK_BLOCK_MS, DESK_SLOW_BLOCK_MS, PACKET_MAX_CHARS } from '../domain/packet-blocks';
 import type { ClosedPositionRow, OpenPositionRow } from '../repositories/desk-state.repository';
 import { DeskStateService, type DeskMarketPort } from './desk-state.service';
 
@@ -381,5 +381,55 @@ describe('DeskStateService.build', () => {
     const repo = repoMock({ claimsOfDay: jest.fn(async () => [[{ verdict: 'NOT_CHECKABLE', reasonCode: 'QUOTE_BUDGET' }, { verdict: 'NOT_CHECKABLE' }]]) });
     const p = await make(repo).build('owner', NOW, cfg);
     expect(p.health.value).toMatchObject({ notCheckableToday: 2, notCheckableReasons: { QUOTE_BUDGET: 1, OTHER: 1 } });
+  });
+});
+
+describe('DeskStateService news block (news engine, plan Task 7)', () => {
+  const withNews = (repo: ReturnType<typeof repoMock>, news: unknown) =>
+    new DeskStateService(repo as never, { state: jest.fn(async () => guardState) }, market(), undefined, undefined, undefined, { available: async () => 50_000 }, undefined, undefined, news as never);
+
+  const newsThread = (i: number) => ({ id: `t${i}`, claimKey: `K${i}`, kind: 'rates', title: 'RBI '.repeat(80), status: 'OPEN', eventId: null, horizonEnd: null, firstSeen: NOW, lastSeen: NOW, importance: i });
+  const newsView = (id: string) => ({
+    id: `v-${id}`, threadId: id, revision: 1, madeAt: new Date(NOW.getTime() - 10 * 60_000), trigger: 'member', model: 'm', backfilled: false,
+    corroboration: { independent: 2, sources: [], official: false, score: 2 }, market: [], history: [], raw: null, firstDueAt: null, gradesComplete: false,
+    views: ['BANKNIFTY', 'NIFTY', 'FINNIFTY'].map((u, k) => ({ underlying: u, direction: 'DOWN', probability: 0.6 + k * 0.1, moveBand: 'MEDIUM', horizonEnd: new Date(NOW.getTime() + 86_400_000).toISOString(), pricedIn: 0.2, reasons: ['r'.repeat(600), 'r2', 'r3', 'r4'] })),
+  });
+
+  it('NEWS_ENGINE off (port absent or disabled): no `news` key, the packet is exactly as today, the port is never read', async () => {
+    const disabled = { enabled: () => false, block: jest.fn(), leads: jest.fn() };
+    const a = await make(repoMock()).build('owner', NOW, cfg);
+    const b = await withNews(repoMock(), disabled).build('owner', NOW, cfg);
+    expect('news' in a).toBe(false);
+    expect('news' in b).toBe(false);
+    expect(JSON.stringify(b)).toBe(JSON.stringify(a));
+    expect(disabled.block).not.toHaveBeenCalled();
+  });
+
+  it('Review Focus 5: 40 open threads → block present inside DESK_BLOCK_MS, top 8, the packet under PACKET_MAX_CHARS', async () => {
+    const { NewsDeskProvider } = await import('../../news-engine/desk/news-desk.provider');
+    const threads = Array.from({ length: 40 }, (_, i) => newsThread(i));
+    const nrepo = { openThreads: jest.fn(async () => threads), latestView: jest.fn(async (id: string) => newsView(id)), listKindStatus: jest.fn(async () => []) };
+    const provider = new NewsDeskProvider('shadow', nrepo as never);
+    const repo = repoMock({
+      openPositions: jest.fn(async () => Array.from({ length: 10 }, (_, i) => pos(i))),
+      proposalsSince: jest.fn(async () => [...Array.from({ length: 40 }, (_, i) => proposal(i)), ...(await provider.leads(new Date(NOW.getTime() - 7200_000), NOW))]),
+    });
+    const started = Date.now();
+    const p = await withNews(repo, provider).build('owner', NOW, cfg);
+    expect(Date.now() - started).toBeLessThan(DESK_BLOCK_MS + DESK_SLOW_BLOCK_MS);
+    expect(p.news?.status).toBe('present');
+    expect(p.news?.value?.views).toHaveLength(8);
+    expect(p.news?.value?.views[0].threadId).toBe('t39');
+    expect((p.proposals.value ?? []).filter((x) => x.kind === 'news')).toHaveLength(6);
+    expect(JSON.stringify(p).length).toBeLessThan(PACKET_MAX_CHARS);
+    expect(nrepo.openThreads).toHaveBeenCalledTimes(1);
+  });
+
+  it('a slow news read is unavailable after the 3 s box; every other block stays present and health lists it', async () => {
+    const slow = { enabled: () => true, block: () => new Promise<never>(() => undefined), leads: async () => [] };
+    const p = await withNews(repoMock(), slow).build('owner', NOW, cfg);
+    expect(p.news).toEqual({ status: 'unavailable', reason: `timed out after ${DESK_BLOCK_MS} ms`, source: expect.stringMatching(/news_thread_views/) });
+    for (const k of ['day', 'pnl', 'guard', 'positions', 'proposals', 'instruments', 'health', 'memory'] as const) expect(p[k].status).toBe('present');
+    expect(p.health.value?.failedBlocks.join(' ')).toMatch(/news: timed out/);
   });
 });

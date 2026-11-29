@@ -49,6 +49,8 @@ export class ManagerLlmService {
   private confirmTransport: MessagesTransport | null = null;
   private system: string | null = null;
   private authoritySystem: string | null = null;
+  /** The news variants, keyed by the base prompt they extend. */
+  private readonly newsSystem = new Map<string, string>();
 
   constructor(
     private readonly config: ConfigService,
@@ -60,11 +62,21 @@ export class ManagerLlmService {
     @Optional() @Inject(AUTHORITY_STATE) private readonly authority?: AuthorityStatePort | null,
   ) {}
 
-  /** The system prompt in force: today's (off), or with the trade-agents / briefs section (authority live). */
-  systemPrompt(): string {
-    return authorityLive(this.authority)
+  /**
+   * The system prompt in force: today's (off), or with the trade-agents / briefs section (authority live).
+   * `news`: the packet carries a news block (NEWS_ENGINE shadow / on) ⇒ plus the NEWS section; else unchanged.
+   */
+  systemPrompt(opts: { news?: boolean } = {}): string {
+    const base = authorityLive(this.authority)
       ? (this.authoritySystem ??= managerSystemPrompt(this.cfg, { authority: true }))
       : (this.system ??= managerSystemPrompt(this.cfg));
+    if (!opts.news) return base;
+    let hit = this.newsSystem.get(base);
+    if (hit === undefined) {
+      hit = managerSystemPrompt(this.cfg, { authority: authorityLive(this.authority), news: true });
+      this.newsSystem.set(base, hit);
+    }
+    return hit;
   }
 
   /**
@@ -97,7 +109,7 @@ export class ManagerLlmService {
       // No output_config.format: Vertex refused this schema ("compiled grammar is too large", 2026-11-27). The
       // prompt states the reply contract and parseManagerReply re-checks every field, so nothing is lost.
       output_config: { effort: 'high' },
-      system: [{ type: 'text', text: this.systemPrompt(), cache_control: { type: 'ephemeral' } }],
+      system: [{ type: 'text', text: this.systemPrompt({ news: packet.news !== undefined }), cache_control: { type: 'ephemeral' } }],
       messages: [{ role: 'user', content: managerUserMessage(packet) }],
       cli: { effort: 'high' },
     };

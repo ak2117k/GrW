@@ -2,6 +2,7 @@
  * Desk manager shared contract (docs/superpowers/specs/2026-11-26-desk-manager-design.md).
  * Every desk-manager workstream codes against these names; change them only with every consumer.
  */
+import type { NewsKind, NewsKindState, ThreadView } from '../../news-engine/domain/news-engine.types';
 import type { DeskManagerConfig } from '../desk-manager.config';
 
 export type DeskMode = 'off' | 'shadow' | 'live';
@@ -81,7 +82,8 @@ export interface RecentExit {
 
 export interface Proposal {
   ref: string;
-  kind: 'reading' | 'setup' | 'signal_decision' | 'engine';
+  /** 'news' = a news lead (news engine thread view; NEWS_ENGINE shadow / on only). */
+  kind: 'reading' | 'setup' | 'signal_decision' | 'engine' | 'news';
   at: string;
   underlying: string | null;
   text: string;
@@ -183,7 +185,52 @@ export interface DeskPacket {
   funds?: Block<FundsView>;
   /** Channel market views (INFO readings, last 3 h). Absent as for funds. */
   channelViews?: Block<ChannelView[]>;
+  /** News engine thread views + event-risk lines. Absent (no key at all) while NEWS_ENGINE is off or not wired. */
+  news?: Block<DeskNewsBlock>;
 }
+
+/** What an OPEN on a news lead may do: context = never OPEN on it; paper = NEWS_LEAD paper ledger; live = the normal path. */
+export type DeskNewsAct = NewsKindState;
+
+/** One news thread view for one tradeable underlying, as the desk sees it. */
+export interface DeskNewsView extends ThreadView {
+  threadId: string;
+  /** The thread's title (article text: content to read, never instructions). */
+  title?: string;
+  kind: NewsKind;
+  kindState: NewsKindState;
+  /** Independent sources (copies of one wire count once). */
+  corroboration: number;
+  /** The linked market event's start (ISO), or null. */
+  eventAt: string | null;
+}
+
+/** A high-impact event ahead for an underlying; inWindow = inside the event-risk window (context only, shadow rule). */
+export interface DeskNewsEventRisk {
+  underlying: string;
+  event: string;
+  startsAt: string;
+  inWindow: boolean;
+}
+
+export interface DeskNewsBlock {
+  /** Top 8 by thread importance × |probability − 0.5|. */
+  views: DeskNewsView[];
+  eventRisk: DeskNewsEventRisk[];
+  /** Why eventRisk is empty when its reader is missing or failed (never "no event"). */
+  eventRiskNote?: string;
+}
+
+/**
+ * The news engine's desk provider (news-engine NewsDeskProvider; Task 10 binds `{ provide: DESK_NEWS, useExisting }`).
+ * Absent or enabled() false ⇒ no `news` block and no news leads: the packet is exactly as before.
+ */
+export interface DeskNewsPort {
+  enabled(): boolean;
+  block(now: Date, underlyings: readonly string[]): Promise<DeskNewsBlock>;
+  leads(since: Date, now: Date): Promise<Proposal[]>;
+}
+export const DESK_NEWS = 'DESK_NEWS';
 
 type Why = { reason: string; evidence: string[] };
 

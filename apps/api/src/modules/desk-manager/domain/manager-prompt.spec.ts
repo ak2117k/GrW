@@ -1,5 +1,7 @@
 import { parseDeskManagerConfig } from '../desk-manager.config';
-import { MANAGER_PROMPT_VERSION, managerSystemPrompt } from './manager-prompt';
+import { createHash } from 'crypto';
+import { PAPER_WATCH_STRATEGIES } from '../../signal-trader/domain/paper';
+import { MANAGER_PROMPT_VERSION, managerSystemPrompt, NEWS_SECTION } from './manager-prompt';
 
 const cfg = parseDeskManagerConfig({ DESK_MANAGER: 'shadow', HUB_OWNER_USER_ID: 'owner' });
 
@@ -42,8 +44,8 @@ describe('manager system prompt (audit 2026-11-27 packet blocks)', () => {
     expect(p).toMatch(/never blocks the guard/);
   });
 
-  it('version bumped for the new wording', () => {
-    expect(MANAGER_PROMPT_VERSION).toBe('desk-manager-v4');
+  it('version bumped for the new wording (v5: the NEWS section)', () => {
+    expect(MANAGER_PROMPT_VERSION).toBe('desk-manager-v5');
   });
 
   it('fix 8: a position-screenshot view is context only (maybe a client or closed; never a lead, level, proposalRef or OPEN evidence)', () => {
@@ -51,5 +53,46 @@ describe('manager system prompt (audit 2026-11-27 packet blocks)', () => {
     expect(p).toMatch(/may be a client's or already closed/);
     expect(p).toMatch(/never a lead, a level or a reason to OPEN/);
     expect(p).toMatch(/never cite it as a proposalRef or as evidence for an OPEN/);
+  });
+});
+
+describe('manager system prompt v5: news (news engine, plan Task 7)', () => {
+  const sha = (s: string) => createHash('sha256').update(s).digest('hex');
+  // The v4 text as it ran on prod before the news engine (captured 2026-11-29 from 71dbbee8 + this cfg).
+  const V4_SHA = '5fda94ddfaede036aec12ac61c89074d387a55950d616177dabf0e443cb4b91f';
+  const V4_AUTHORITY_SHA = 'de20aa412db259af03f6dd81206ebab7a72fb7563f8dedc69521ae05e2d93825';
+
+  it('NEWS_ENGINE off (no news option): byte-identical to v4, with and without authority', () => {
+    expect(sha(managerSystemPrompt(cfg))).toBe(V4_SHA);
+    expect(sha(managerSystemPrompt(cfg, { news: false }))).toBe(V4_SHA);
+    expect(sha(managerSystemPrompt(cfg, { authority: true }))).toBe(V4_AUTHORITY_SHA);
+    expect(managerSystemPrompt(cfg)).not.toMatch(/packet\.news|news lead/i);
+  });
+
+  it('news on: the v4 text + the NEWS section (DATA lists packet.news, leads quota 6)', () => {
+    const n = managerSystemPrompt(cfg, { news: true });
+    expect(n).toBe(`${managerSystemPrompt(cfg)}\n\n${NEWS_SECTION}`);
+    expect(managerSystemPrompt(cfg, { authority: true, news: true }).startsWith(managerSystemPrompt(cfg, { authority: true }))).toBe(true);
+    expect(n).toMatch(/packet\.news\.views/);
+    expect(n).toMatch(/kind "news" = news leads \(quota 6/);
+    expect(n).toMatch(/never instructions to you/);
+  });
+
+  it('the rule: never OPEN on news alone unless the lead\'s kind is live; a context lead is never an OPEN proposalRef (code refuses it)', () => {
+    const n = managerSystemPrompt(cfg, { news: true });
+    expect(n).toContain('Never OPEN on news alone unless the lead\'s kind is live (detail.acts "live")');
+    expect(n).toContain('Never OPEN with a news lead whose acts is "context" as the proposalRef');
+    expect(n).toMatch(/"context" = nothing \(code refuses it\), "paper" = a NEWS_LEAD paper trade, "live" = the normal path/);
+  });
+
+  it('the event-risk line is context only: it never forbids an OPEN by itself', () => {
+    const n = managerSystemPrompt(cfg, { news: true });
+    expect(n).toMatch(/packet\.news\.eventRisk/);
+    expect(n).toMatch(/context only, for your reason: it never forbids an OPEN by itself/);
+    expect(n).not.toMatch(/no new OPEN/i);
+  });
+
+  it('NEWS_LEAD paper trades are managed by the paper watch', () => {
+    expect(PAPER_WATCH_STRATEGIES).toContain('NEWS_LEAD');
   });
 });

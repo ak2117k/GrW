@@ -89,7 +89,7 @@ describe('packet blocks', () => {
     expect(by('setup')).toHaveLength(6);
     expect(by('engine')).toHaveLength(10);
     expect(by('engine')[0].ref).toBe('engine:39');
-    expect(PROPOSAL_QUOTAS).toEqual({ reading: 16, signal_decision: 8, setup: 6, engine: 10 });
+    expect(PROPOSAL_QUOTAS).toEqual({ reading: 16, signal_decision: 8, setup: 6, engine: 10, news: 6 });
     // newest first overall
     const t = out.map((p) => Date.parse(p.at));
     expect([...t].sort((a, b) => b - a)).toEqual(t);

@@ -344,3 +344,42 @@ describe('channelViewsSince — position screenshots (fix 8 + review)', () => {
     expect(await new DeskStateRepository(q as never).channelViewsSince(at(600), new Date('2026-11-26T15:00:00+05:30'))).toHaveLength(1);
   });
 });
+
+describe('DeskStateRepository news leads (5th proposal source, news engine)', () => {
+  const since = new Date(NOW.getTime() - 7200_000);
+  const lead = { ref: 'news:v1:NIFTY', kind: 'news' as const, at: NOW.toISOString(), underlying: 'NIFTY', text: 'UP NIFTY', detail: { acts: 'context' } };
+  const withEngine = (p: ReturnType<typeof prismaMock>) => {
+    p.entryEngineDecision.findMany.mockResolvedValueOnce([{ id: 'e1', at: NOW, underlying: 'NIFTY', action: 'BUY_CE', reasons: ['x'], mode: 'paper', tradeId: null }]);
+    return p;
+  };
+
+  it('port absent or disabled: no news items and the port is never read (as before)', async () => {
+    const disabled = { enabled: () => false, leads: jest.fn(), block: jest.fn() };
+    const a = await new DeskStateRepository(withEngine(prismaMock()) as never).proposalsSince('owner', since, NOW);
+    const b = await new DeskStateRepository(withEngine(prismaMock()) as never, disabled).proposalsSince('owner', since, NOW);
+    expect(b).toEqual(a);
+    expect(disabled.leads).not.toHaveBeenCalled();
+  });
+
+  it('enabled: the news leads join the other four sources (read with since / now)', async () => {
+    const news = { enabled: () => true, leads: jest.fn(async () => [lead]), block: jest.fn() };
+    const out = await new DeskStateRepository(withEngine(prismaMock()) as never, news).proposalsSince('owner', since, NOW);
+    expect(out.map((x) => x.ref)).toEqual(['engine:e1', 'news:v1:NIFTY']);
+    expect(news.leads).toHaveBeenCalledWith(since, NOW);
+  });
+
+  it('a failing or slow news read drops only the news leads', async () => {
+    const failing = {
+      enabled: () => true,
+      leads: jest.fn(async () => {
+        throw new Error('news db down');
+      }),
+      block: jest.fn(),
+    };
+    expect((await new DeskStateRepository(withEngine(prismaMock()) as never, failing).proposalsSince('owner', since, NOW)).map((x) => x.ref)).toEqual(['engine:e1']);
+    const slow = { enabled: () => true, leads: () => new Promise<never>(() => undefined), block: jest.fn() };
+    const started = Date.now();
+    expect((await new DeskStateRepository(withEngine(prismaMock()) as never, slow).proposalsSince('owner', since, NOW)).map((x) => x.ref)).toEqual(['engine:e1']);
+    expect(Date.now() - started).toBeLessThan(2_900);
+  });
+});

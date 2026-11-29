@@ -62,8 +62,9 @@ export function cut(text: unknown, n = TEXT_CAP): string {
 /**
  * Per-source lead quotas (audit 2026-11-27: the single cap 40 was hit in 149/165 runs, 81% entry-engine items).
  * Newest first within each source; a source's unused quota is NOT given to another (never to the engine).
+ * news (2026-11-29, news engine leads): only present while NEWS_ENGINE is shadow / on; off = no news items at all.
  */
-export const PROPOSAL_QUOTAS: Readonly<Record<Proposal['kind'], number>> = Object.freeze({ reading: 16, signal_decision: 8, setup: 6, engine: 10 });
+export const PROPOSAL_QUOTAS: Readonly<Record<Proposal['kind'], number>> = Object.freeze({ reading: 16, signal_decision: 8, setup: 6, engine: 10, news: 6 });
 
 const atMs = (p: Pick<Proposal, 'at'>) => {
   const v = Date.parse(p.at);

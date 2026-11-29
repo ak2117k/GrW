@@ -42,6 +42,47 @@ export const DESK_MANAGER_SOURCE = 'desk-manager';
 export const DESK_MANAGER_TAG = 'desk-manager';
 export const deskDecisionTag = (decisionId: string) => `desk-decision:${decisionId}`;
 
+/** The paper brand of an OPEN on a news lead whose kind is in `paper` (news engine; its own ledger). */
+export const NEWS_LEAD_STRATEGY = 'NEWS_LEAD';
+export const NEWS_LEAD_SOURCE = 'news-engine';
+export const NEWS_LEAD_TAG = 'news-lead';
+export const newsThreadTag = (threadId: string) => `thread:${threadId}`;
+
+/** A news lead an OPEN acts on (read from the run's packet; carried on a pending entry's decision). */
+export interface NewsLeadRef {
+  ref: string;
+  threadId: string;
+  kind: string;
+  acts: 'paper' | 'live';
+}
+
+/**
+ * The news lead an OPEN names (proposalRef `news:…`), checked against the run's packet. null = not a news lead.
+ * A lead that is not in the packet, or whose kind may not trade (acts `context`), is refused: never OPEN on news
+ * alone unless the kind is live; a `paper` kind goes to the NEWS_LEAD paper ledger.
+ */
+export function newsLeadOf(d: Pick<OpenDecision, 'proposalRef'>, packet: DeskPacket): NewsLeadRef | { refusal: string } | null {
+  const ref = typeof d.proposalRef === 'string' ? d.proposalRef.trim() : '';
+  if (!ref.startsWith('news:')) return null;
+  const p = packet.proposals.status === 'present' ? (packet.proposals.value ?? []).find((x) => x.ref === ref && x.kind === 'news') : undefined;
+  if (!p) return { refusal: `news lead ${ref} is not in this packet` };
+  const acts = p.detail?.acts;
+  const kind = String(p.detail?.kind ?? 'unknown');
+  if (acts !== 'paper' && acts !== 'live') return { refusal: `news lead ${ref}: kind ${kind} is ${String(acts ?? 'context')} — never OPEN on news alone unless the kind is live` };
+  return { ref, threadId: String(p.detail?.threadId ?? ''), kind, acts };
+}
+
+/** The mode an OPEN on this lead runs in: a paper kind always takes the paper path (never live money). */
+function leadMode(mode: DeskMode, lead: NewsLeadRef | null | undefined): DeskMode {
+  if (!lead || mode === 'off') return mode;
+  return lead.acts === 'paper' ? 'shadow' : mode;
+}
+
+function isNewsLead(x: unknown): x is NewsLeadRef {
+  const l = x as NewsLeadRef | null;
+  return !!l && typeof l === 'object' && typeof l.threadId === 'string' && (l.acts === 'paper' || l.acts === 'live');
+}
+
 /** What a FILLED pending-entry row carries until its stop is armed (the pending-entry pass arms it). */
 export interface EntryStopState {
   underlying: number;
@@ -186,13 +227,17 @@ export class DeskActionsService implements DeskActionsPort {
   // ---- OPEN ----------------------------------------------------------------------------------------------------
 
   private async open(d: OpenDecision, ctx: ActionContext): Promise<ActionResult> {
-    const mode = ctx.cfg.mode;
+    // A news lead (news engine): context kinds are refused, paper kinds take the paper path (NEWS_LEAD brand).
+    const leadRead = newsLeadOf(d, ctx.packet);
+    if (leadRead && 'refusal' in leadRead) return refused(leadRead.refusal);
+    const lead = leadRead;
+    const mode = leadMode(ctx.cfg.mode, lead);
     const refusal = await this.openRefusal(d, mode, ctx.cfg, ctx.now);
     if (refusal) return refused(refusal);
     const shape = entryShapeProblem(d);
     if (shape) return refused(shape);
     const owner = ctx.cfg.ownerUserId as string;
-    const decision = { ...d, runId: ctx.runId };
+    const decision = { ...d, runId: ctx.runId, ...(lead ? { newsLead: lead } : {}) };
 
     if (d.entry.type !== 'NOW') {
       const validUntil = new Date(ctx.now.getTime() + d.entry.validMin * 60_000);
@@ -203,7 +248,7 @@ export class DeskActionsService implements DeskActionsPort {
 
     const id = await this.store.insertPending({ decisionId: ctx.decisionId, userId: owner, underlying: d.underlying, mode, decision, validUntil: ctx.now, status: 'FILLED', result: { stage: 'acting' } });
     if (!id) return refused('this decision already has an entry');
-    return this.actAndSettle(id, d, ctx.decisionId, mode, ctx.cfg, ctx.now);
+    return this.actAndSettle(id, d, ctx.decisionId, mode, ctx.cfg, ctx.now, lead);
   }
 
   /**
@@ -211,15 +256,16 @@ export class DeskActionsService implements DeskActionsPort {
    * refusal check (this row excluded), then act. The row ends FILLED (acted), REFUSED or FAILED.
    */
   async fire(row: PendingEntryRow, now: Date): Promise<ActionResult> {
-    const d = row.decision as OpenDecision;
-    const mode = this.cfg.mode;
+    const d = row.decision as OpenDecision & { newsLead?: unknown };
+    const lead = isNewsLead(d.newsLead) ? d.newsLead : null;
+    const mode = leadMode(this.cfg.mode, lead);
     const refusal = await this.openRefusal(d, mode, this.cfg, now, row.decisionId);
     if (refusal) {
       const r = refused(`at fire time: ${refusal}`);
       await this.store.move(row.id, 'FILLED', 'REFUSED', { result: r });
       return r;
     }
-    return this.actAndSettle(row.id, d, row.decisionId, mode, this.cfg, now);
+    return this.actAndSettle(row.id, d, row.decisionId, mode, this.cfg, now, lead);
   }
 
   /**
@@ -276,10 +322,10 @@ export class DeskActionsService implements DeskActionsPort {
   }
 
   /** Act on an OPEN whose row is FILLED (claimed); settle the row from the outcome. Never throws. */
-  private async actAndSettle(rowId: string, d: OpenDecision, decisionId: string, mode: DeskMode, cfg: DeskManagerConfig, now: Date): Promise<ActionResult> {
+  private async actAndSettle(rowId: string, d: OpenDecision, decisionId: string, mode: DeskMode, cfg: DeskManagerConfig, now: Date, lead: NewsLeadRef | null = null): Promise<ActionResult> {
     let out: Acted;
     try {
-      out = await this.act(d, decisionId, mode, cfg, now);
+      out = await this.act(d, decisionId, mode, cfg, now, lead);
     } catch (err) {
       out = { result: failed(`OPEN failed: ${errText(err).slice(0, 300)}`), keepFilled: false };
     }
@@ -295,7 +341,7 @@ export class DeskActionsService implements DeskActionsPort {
     return out.result;
   }
 
-  private async act(d: OpenDecision, decisionId: string, mode: DeskMode, cfg: DeskManagerConfig, now: Date): Promise<Acted> {
+  private async act(d: OpenDecision, decisionId: string, mode: DeskMode, cfg: DeskManagerConfig, now: Date, lead: NewsLeadRef | null = null): Promise<Acted> {
     const no = (detail: string): Acted => ({ result: refused(detail), keepFilled: false });
     const u = up(d.underlying);
     const kind = kindOf(d.side);
@@ -376,10 +422,14 @@ export class DeskActionsService implements DeskActionsPort {
         strike: spec.strike as number,
         expiry,
         why: `${d.reason}. Underlying stop ${stop}, targets ${d.targets.underlying.join(' / ') || '—'}; est. 1-lot loss ₹${loss} (ceiling ₹${ceiling}).`,
-        brand: { strategy: DESK_MANAGER_STRATEGY, source: DESK_MANAGER_SOURCE, tags: [DESK_MANAGER_TAG, deskDecisionTag(decisionId)], label: 'Desk manager' },
+        brand:
+          lead?.acts === 'paper'
+            ? { strategy: NEWS_LEAD_STRATEGY, source: NEWS_LEAD_SOURCE, tags: [NEWS_LEAD_TAG, newsThreadTag(lead.threadId)], label: 'News lead' }
+            : { strategy: DESK_MANAGER_STRATEGY, source: DESK_MANAGER_SOURCE, tags: [DESK_MANAGER_TAG, deskDecisionTag(decisionId)], label: 'Desk manager' },
       });
       if (!r.ok) return { result: failed(`paper open failed: ${r.reason}`), keepFilled: false, entry };
-      return { result: { status: 'DONE', detail: `shadow paper ${what}`, ref: r.tradeId }, keepFilled: true, entry, stop: stopState, tradeId: r.tradeId };
+      const label = lead?.acts === 'paper' ? `news-lead paper (${lead.kind}, thread ${lead.threadId})` : 'shadow paper';
+      return { result: { status: 'DONE', detail: `${label} ${what}`, ref: r.tradeId }, keepFilled: true, entry, stop: stopState, tradeId: r.tradeId };
     }
 
     // ---- live ----

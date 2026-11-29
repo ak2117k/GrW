@@ -386,3 +386,72 @@ describe('trade briefs (trade agent exit authority)', () => {
     for (const t of [off, none, shadow]) expect(t.briefs.write).not.toHaveBeenCalled();
   });
 });
+
+describe('DeskActionsService OPEN on a news lead (news engine, plan Task 7)', () => {
+  const lead = (acts: 'context' | 'paper' | 'live', ref = 'news:v1:NIFTY') => ({
+    ref,
+    kind: 'news' as const,
+    at: NOW.toISOString(),
+    underlying: 'NIFTY',
+    text: 'UP NIFTY 70%',
+    detail: { threadId: 'th-1', viewId: 'v1', kind: 'rates', kindState: acts, acts },
+  });
+  const withLead = (t: ReturnType<typeof setup>, acts: 'context' | 'paper' | 'live') => {
+    const c = t.ctx();
+    return { ...c, packet: { ...c.packet, proposals: { status: 'present' as const, value: [lead(acts)], source: 'test' } } };
+  };
+
+  it('kind context: the OPEN is refused, nothing placed, no paper trade, no entry row', async () => {
+    const t = setup({ mode: 'live' });
+    const r = await t.svc.execute(open({ proposalRef: 'news:v1:NIFTY' }), withLead(t, 'context'));
+    expect(r.status).toBe('REFUSED');
+    expect(r.detail).toMatch(/kind rates is context — never OPEN on news alone unless the kind is live/);
+    expect(t.place).not.toHaveBeenCalled();
+    expect(t.paper.open).not.toHaveBeenCalled();
+    expect(t.store.insertPending).not.toHaveBeenCalled();
+  });
+
+  it('a news ref that is not in the packet is refused', async () => {
+    const t = setup({ mode: 'live' });
+    const r = await t.svc.execute(open({ proposalRef: 'news:made-up:NIFTY' }), withLead(t, 'live'));
+    expect(r).toMatchObject({ status: 'REFUSED', detail: 'news lead news:made-up:NIFTY is not in this packet' });
+    expect(t.place).not.toHaveBeenCalled();
+  });
+
+  it('kind paper: the OPEN goes to the paper ledger with the NEWS_LEAD brand — never a live order, even with the desk live', async () => {
+    const t = setup({ mode: 'live' });
+    const r = await t.svc.execute(open({ proposalRef: 'news:v1:NIFTY' }), withLead(t, 'paper'));
+    expect(r).toMatchObject({ status: 'DONE', ref: 'trade-1' });
+    expect(r.detail).toMatch(/^news-lead paper \(rates, thread th-1\)/);
+    expect(t.place).not.toHaveBeenCalled();
+    expect(t.guard.check).not.toHaveBeenCalled();
+    const arg = (t.paper.open.mock.calls[0] as unknown[])[0] as Record<string, any>;
+    expect(arg.brand).toEqual({ strategy: 'NEWS_LEAD', source: 'news-engine', tags: ['news-lead', 'thread:th-1'], label: 'News lead' });
+    expect([...t.rows.values()][0]).toMatchObject({ mode: 'shadow', status: 'FILLED', tradeId: 'trade-1' });
+  });
+
+  it('kind paper, ZONE entry: the pending fire also takes the paper path (lead carried on the decision)', async () => {
+    const t = setup({ mode: 'live', spot: 26020 });
+    const r = await t.svc.execute(open({ proposalRef: 'news:v1:NIFTY', entry: { type: 'ZONE', low: 25990, high: 26005, validMin: 30 } }), withLead(t, 'paper'));
+    expect(r.status).toBe('PENDING');
+    t.market.prices.set('NSE:26000', 26000);
+    await t.watch.pass(new Date(NOW.getTime() + 10_000));
+    expect(t.place).not.toHaveBeenCalled();
+    expect(((t.paper.open.mock.calls[0] as unknown[])[0] as Record<string, any>).brand.strategy).toBe('NEWS_LEAD');
+  });
+
+  it('kind live: the normal live path with every check', async () => {
+    const t = setup({ mode: 'live' });
+    const r = await t.svc.execute(open({ proposalRef: 'news:v1:NIFTY' }), withLead(t, 'live'));
+    expect(r.status).toBe('DONE');
+    expect(t.place).toHaveBeenCalledTimes(1);
+    expect(t.guard.check).toHaveBeenCalled();
+    expect(t.paper.open).not.toHaveBeenCalled();
+  });
+
+  it('a non-news proposalRef is untouched (today\'s path)', async () => {
+    const t = setup({ mode: 'live' });
+    expect((await t.svc.execute(open({ proposalRef: 'reading:m1' }), t.ctx())).status).toBe('DONE');
+    expect(t.place).toHaveBeenCalledTimes(1);
+  });
+});

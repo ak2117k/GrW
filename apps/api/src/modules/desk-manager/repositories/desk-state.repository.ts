@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { paperTrackerId, PAPER_TRACKER_PREFIX } from '../../trade-sentinel/paper/paper-tracker';
@@ -16,7 +16,7 @@ import {
   underlyingFromSymbol,
 } from '../domain/packet-blocks';
 import { positionOpenPnl } from '../domain/pnl-path';
-import { DESK_MANAGER_TAG, type ChannelView, type Proposal, type Scorecard, type TradeOrigin } from '../domain/desk.types';
+import { DESK_MANAGER_TAG, DESK_NEWS, type ChannelView, type DeskNewsPort, type Proposal, type Scorecard, type TradeOrigin } from '../domain/desk.types';
 import { isDrillReason } from '../../exit-authority/domain/drill';
 import { originsOf } from './desk-day.repository';
 import { resultPostReason } from '../../signal-intake/domain/result-post';
@@ -25,6 +25,9 @@ import { buildVocabulary } from '../../signal-intake/domain/vocabulary';
 import { parseSignalIntakeConfig } from '../../signal-intake/signal-intake.config';
 import { istMinuteOf, venueSession } from '../../exit-discipline/session-bars';
 import { isExchangeOpen } from '../../trade-sentinel/market-sessions';
+
+/** The news leads read's own box inside the proposals block's 3 s: a slow news read never costs the other sources. */
+export const NEWS_LEADS_MS = 2_000;
 
 /** Engine rows read per packet before the (underlying, side) merge: 2 h of a ~1-min engine over a few underlyings. */
 const ENGINE_ROWS_READ = 400;
@@ -161,7 +164,13 @@ const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFi
  */
 @Injectable()
 export class DeskStateRepository {
-  constructor(private readonly prisma: PrismaService) {}
+  private readonly logger = new Logger(DeskStateRepository.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    // News leads (the 5th proposal source): the news engine's desk provider. Absent or disabled = none (as before).
+    @Optional() @Inject(DESK_NEWS) private readonly news?: DeskNewsPort | null,
+  ) {}
 
   /**
    * The desk's open positions: kind POSITION only (F&O / MCX / intraday), the same rule as the desk guard.
@@ -302,8 +311,12 @@ export class DeskStateRepository {
    * Readings, AI setups, the owner's signal decisions and entry-engine decisions at or after `since`. Each source
    * reads more rows than its packet quota (PROPOSAL_QUOTAS): bare UPDATE readings are dropped and engine rows are
    * merged per (underlying, side) afterwards (quotaProposals), so the quota is filled from what is left.
+   * 5th source (news engine, NEWS_ENGINE shadow / on only): news leads from the desk news port, in their own 2 s box;
+   * a failed or slow news read drops only the news leads (logged), never the other four sources.
    */
-  async proposalsSince(userId: string, since: Date): Promise<Proposal[]> {
+  async proposalsSince(userId: string, since: Date, now: Date = new Date()): Promise<Proposal[]> {
+    const news = this.news;
+    const newsLeads = news && news.enabled() ? timedValue(() => news.leads(since, now), NEWS_LEADS_MS) : null;
     const [readings, setups, decisions, engine] = await Promise.all([
       this.prisma.messageReading.findMany({
         where: { postedAt: { gte: since }, kind: { in: ['CALL', 'UPDATE'] } },
@@ -379,6 +392,11 @@ export class DeskStateRepository {
         text: cut(reasons.join('; ')),
         detail: { action: e.action, mode: e.mode, tradeId: e.tradeId ?? null },
       });
+    }
+    if (newsLeads) {
+      const r = await newsLeads;
+      if (r.ok) out.push(...(r.value ?? []).filter((p) => p && p.kind === 'news'));
+      else this.logger.warn(`[desk-manager] news leads unavailable this packet: ${r.reason}`);
     }
     return out;
   }

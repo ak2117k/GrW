@@ -99,4 +99,15 @@ describe('ManagerLlmService.decide', () => {
     expect(p).toMatch(/inside the ceiling.*else NO_ACTION/);
     expect(p).toContain('When you decline a proposal, return NO_ACTION with its proposalRef');
   });
+
+  it('news engine: a packet without a news block gets today\'s prompt; with one, the prompt + the NEWS section', async () => {
+    const a = make();
+    await a.svc.decide('owner-1', packet);
+    expect(a.req().system[0].text).toBe(managerSystemPrompt(a.cfg));
+    const b = make();
+    const withNews = { ...packet, news: { status: 'present', value: { views: [], eventRisk: [] }, source: 'x' } } as unknown as DeskPacket;
+    await b.svc.decide('owner-1', withNews);
+    expect(b.req().system[0].text).toBe(managerSystemPrompt(b.cfg, { news: true }));
+    expect(b.svc.systemPrompt()).toBe(managerSystemPrompt(b.cfg));
+  });
 });

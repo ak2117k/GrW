@@ -12,7 +12,7 @@ import { minutesToClose } from '../../trade-sentinel/market-sessions';
 import { isPaperTracker } from '../../trade-sentinel/paper/paper-tracker';
 import type { DeskManagerConfig } from '../desk-manager.config';
 import { authorityLive } from '../domain/authority';
-import { BRIEF_MAX_CHARS } from '../domain/desk.types';
+import { BRIEF_MAX_CHARS, DESK_NEWS, type DeskNewsBlock, type DeskNewsPort } from '../domain/desk.types';
 
 /** A brief in the packet is cut to this (up to 50 positions must fit PACKET_MAX_CHARS); the agent reads it whole. */
 const PACKET_BRIEF_CHARS = Math.min(800, BRIEF_MAX_CHARS);
@@ -101,6 +101,7 @@ const SRC = {
   memory: 'desk_manager_decisions+agent_lessons',
   channelViews: 'message_readings(kind INFO, 3h)+telegram_channels; position screenshots: message_readings+signal_message_classes.llm_result.description+telegram_messages (trusted channels)',
   funds: 'broker RMS net (signal-trader funds read)+instrument master+ATM premiums',
+  news: 'news_threads+news_thread_views+news_kind_status+market_events (news engine; event-risk = shadow, context only)',
 } as const;
 
 /**
@@ -161,6 +162,8 @@ export class DeskStateService {
     @Optional() @Inject(DESK_LOT_MARKET) private readonly lotMarket?: DeskMarket | null,
     // The order path's funds buffer (SIGNAL_FUNDS_BUFFER_PCT): `fits` asks what the order path will ask.
     @Optional() @Inject(SIGNAL_TRADER_CONFIG) private traderCfg?: Pick<SignalTraderConfig, 'fundsBufferPct' | 'futMarginPct'> | null,
+    // The news engine's block (NEWS_ENGINE shadow / on). Absent or disabled ⇒ no `news` key: the packet is as before.
+    @Optional() @Inject(DESK_NEWS) private readonly news?: DeskNewsPort | null,
   ) {}
 
   private fundsCfg(): { fundsBufferPct: number; futMarginPct: number } {
@@ -184,7 +187,7 @@ export class DeskStateService {
       timedBlock<GuardState>(SRC.guard, () => guardRead),
       timedBlock<PositionView[]>(SRC.positions, () => this.positions(userId, now, hold)),
       timedBlock<RecentExit[]>(SRC.recentExits, () => this.recentExits(userId, now), SLOW_BLOCK_MS),
-      timedBlock<Proposal[]>(SRC.proposals, () => this.repo.proposalsSince(userId, new Date(now.getTime() - PROPOSAL_WINDOW_MS))),
+      timedBlock<Proposal[]>(SRC.proposals, () => this.repo.proposalsSince(userId, new Date(now.getTime() - PROPOSAL_WINDOW_MS), now)),
       timedBlock<MemoryView>(SRC.memory, () => this.memory(userId, now)),
       timedBlock<ChannelView[]>(SRC.channelViews, () => this.repo.channelViewsSince(new Date(now.getTime() - CHANNEL_VIEW_WINDOW_MS), now)),
       this.lotMarket ? timedValue(() => (this.lotMarket as DeskMarket).master()) : Promise.resolve({ ok: false as const, reason: 'lot market not wired' }),
@@ -219,7 +222,12 @@ export class DeskStateService {
       undefined,
       names,
     );
-    const instruments = await timedBlock<Record<string, InstrumentView>>(SRC.instruments, () => this.instruments(underlyings, now), INSTRUMENTS_BLOCK_MS);
+    // The news block runs beside the instruments block (it needs the packet underlyings for its event-risk lines).
+    const newsPort = this.news && this.news.enabled() ? this.news : null;
+    const [instruments, news] = await Promise.all([
+      timedBlock<Record<string, InstrumentView>>(SRC.instruments, () => this.instruments(underlyings, now), INSTRUMENTS_BLOCK_MS),
+      newsPort ? timedBlock<DeskNewsBlock>(SRC.news, () => newsPort.block(now, underlyings)) : Promise.resolve(null),
+    ]);
     if (recentExits.status === 'present' && instruments.status === 'present') {
       for (const e of recentExits.value ?? []) {
         const k = e.underlying ? normaliseUnderlyingKey(e.underlying, names) : null;
@@ -236,10 +244,10 @@ export class DeskStateService {
     const lotUnderlyings = underlyings.filter((u) => actOn.has(u));
     const funds = await timedBlock<FundsView>(SRC.funds, () => this.fundsView(fundsRead, lotUnderlyings, instruments.value ?? {}, rows, now), FUNDS_BLOCK_MS);
 
-    const failed = failedBlocks({ day, pnl, guard, positions, recentExits, proposals, instruments, memory, channelViews, funds });
+    const failed = failedBlocks({ day, pnl, guard, positions, recentExits, proposals, instruments, memory, channelViews, funds, ...(news ? { news } : {}) });
     const health = await timedBlock<HealthView>(SRC.health, () => this.health(now, failed));
 
-    const packet: DeskPacket = { at: now.toISOString(), mode: cfg.mode, day, pnl, guard, positions, recentExits, proposals, instruments, health, memory, funds, channelViews };
+    const packet: DeskPacket = { at: now.toISOString(), mode: cfg.mode, day, pnl, guard, positions, recentExits, proposals, instruments, health, memory, funds, channelViews, ...(news ? { news } : {}) };
     return fitPacket(packet);
   }
 

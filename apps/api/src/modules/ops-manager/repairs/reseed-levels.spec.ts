@@ -26,7 +26,7 @@ describe('reseed-levels', () => {
 
   it('M1: a level-book incident reseeds only the missing underlying; once its day limit is spent, no healthy packet name is reseeded', async () => {
     const lv = levels();
-    const repo = { actionsToday: jest.fn(async () => 0), lastAction: jest.fn(async () => null) };
+    const repo = { actionsToday: jest.fn(async (_k: string) => 0), lastAction: jest.fn(async () => null) };
     const r = buildRepairs({ repo, levels: lv }).find((x) => x.id === 'reseed-levels')!;
     const numbers = { underlyings: 'NIFTY,BANKNIFTY,GOLD', missing: 'GOLD', missingCount: 1 };
     await r.run(ctx(numbers));

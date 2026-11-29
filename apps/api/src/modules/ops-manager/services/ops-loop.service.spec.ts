@@ -711,7 +711,7 @@ describe('final fix wave', () => {
 
   it('C1: a hung pass (running stays true) gets no idle heartbeat, so the watchdog sees it stale', async () => {
     const repo = fakeRepo();
-    repo.recordCheck.mockImplementation(() => new Promise<void>(() => undefined)); // phase 1 never finishes
+    repo.recordCheck.mockImplementation(() => new Promise<undefined>(() => undefined)); // phase 1 never finishes
     const { svc } = build({ repo, mode: 'observe', contracts: [contract()] });
     void svc.tick();
     await sleep(10);

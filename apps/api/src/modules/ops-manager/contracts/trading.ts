@@ -11,6 +11,8 @@ import { istMidnight, istMinutes, istYmd, minutesSinceAnyOpen, minutesSinceOpen 
 
 /** A desk manager run must complete at least this often while a venue is open (brief: 15 min). */
 export const DESK_RUN_MAX_GAP_MIN = 15;
+/** After the first venue opens, the desk is not expected to have run for this long (first closed 15 m bars). */
+export const DESK_WARMUP_MIN = 30;
 /** A desk run unfinished for longer than this is stuck (brief: 60 min). */
 export const DESK_RUN_STUCK_MIN = 60;
 /** Slack on top of SENTINEL_LIVE_MAX_GAP_MIN before a missing look is a breach (one cycle + a judge call). */
@@ -38,10 +40,6 @@ const DESK_FILES = [
   'apps/api/src/modules/desk-manager/services/manager-llm.service.ts',
 ];
 
-function deskMode(): string {
-  return parseDeskManagerConfig(process.env).mode;
-}
-
 const deskRunRecent: HealthContract = {
   id: 'trading.desk-run-recent',
   module: 'desk-manager',
@@ -55,19 +53,20 @@ const deskRunRecent: HealthContract = {
     const cfg = parseDeskManagerConfig(process.env);
     const mode = cfg.mode;
     if (mode === 'off') return green({ mode }, 'DESK_MANAGER=off — not expected to run');
+    const owner = cfg.ownerUserId;
+    if (!owner) return green({ mode }, 'HUB_OWNER_USER_ID unset — the desk manager does not run');
     const open = minutesSinceAnyOpen(now);
-    // The first run of the day lands after the first closed 15 m bar; allow two bars.
-    if (open !== null && open < 2 * DESK_RUN_MAX_GAP_MIN) return green({ mode, minSinceOpen: open }, 'venue just opened — warming up');
+    if (open !== null && open < DESK_WARMUP_MIN) return green({ mode, minSinceOpen: open }, 'venue just opened — warming up');
     const since = new Date(now.getTime() - 2 * HOUR_MS);
     const today = istMidnight(istYmd(now));
     const from = new Date(Math.min(since.getTime(), today.getTime()));
-    // aiRunsToday = the runner's own cap counter (desk-manager.repository countAiCallsSince: runs today with ai_ms).
+    // aiRunsToday = the runner's own cap counter (desk-manager.repository countAiCallsSince: the OWNER's runs today with ai_ms).
     const rows = await prisma.$queryRaw<Array<{ last: unknown; started: unknown; errors: unknown; aiRunsToday: unknown }>>`
       /* ops:desk-run-recent */
       SELECT max(finished_at) FILTER (WHERE error IS NULL AND started_at >= ${since}) AS last,
              count(*) FILTER (WHERE started_at >= ${since}) AS started,
              count(*) FILTER (WHERE error IS NOT NULL AND started_at >= ${since}) AS errors,
-             count(*) FILTER (WHERE started_at >= ${today} AND ai_ms IS NOT NULL) AS "aiRunsToday"
+             count(*) FILTER (WHERE started_at >= ${today} AND ai_ms IS NOT NULL AND user_id = ${owner}) AS "aiRunsToday"
       FROM "desk_manager_runs" WHERE started_at >= ${from}`;
     const last = asDate(rows[0]?.last);
     const gap = ageMin(last, now);
@@ -135,11 +134,22 @@ const levelBooks: HealthContract = {
            jsonb_each(CASE WHEN jsonb_typeof(r.packet->'instruments'->'value') = 'object'
                            THEN r.packet->'instruments'->'value' ELSE '{}'::jsonb END) k`;
     if (rows.length === 0) {
-      const mode = deskMode();
-      const empty = { mode, underlyingCount: 0, missingCount: 0, underlyings: null, missing: null };
-      return mode === 'off'
-        ? green(empty, 'DESK_MANAGER=off — no desk packet to read')
-        : red(empty, 'no desk packet in 30 min while a venue is open — level books cannot be checked');
+      const cfg = parseDeskManagerConfig(process.env);
+      const empty = { mode: cfg.mode, underlyingCount: 0, missingCount: 0, underlyings: null, missing: null };
+      if (cfg.mode === 'off' || !cfg.ownerUserId) return green(empty, 'desk manager not running (off / no owner) — no desk packet to read');
+      // Same gates as trading.desk-run-recent: while the desk is not expected to have run, its absence is that contract's.
+      const open = minutesSinceAnyOpen(now);
+      if (open !== null && open < DESK_WARMUP_MIN) return green({ ...empty, minSinceOpen: open }, 'venue just opened — desk-run-recent covers absence');
+      const today = istMidnight(istYmd(now));
+      const cap = await prisma.$queryRaw<Array<{ aiRunsToday: unknown }>>`
+        /* ops:desk-cap */
+        SELECT count(*) AS "aiRunsToday" FROM "desk_manager_runs"
+        WHERE started_at >= ${today} AND ai_ms IS NOT NULL AND user_id = ${cfg.ownerUserId}`;
+      const aiRunsToday = asNum(cap[0]?.aiRunsToday);
+      if (aiRunsToday >= cfg.maxCalls) {
+        return green({ ...empty, aiRunsToday, maxCalls: cfg.maxCalls }, 'desk at its daily call cap — desk-run-recent covers absence');
+      }
+      return red({ ...empty, aiRunsToday, maxCalls: cfg.maxCalls }, 'no desk packet in 30 min while a venue is open and the desk runs — level books cannot be checked');
     }
     const names = rows.map((r) => String(r.underlying));
     const missing = rows.filter((r) => asNum(r.levels) === 0).map((r) => String(r.underlying));

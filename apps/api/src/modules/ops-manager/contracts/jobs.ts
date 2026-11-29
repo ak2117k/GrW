@@ -7,8 +7,20 @@ import type { HealthContract, ProbeDeps, ProbeResult, RepairId } from '../domain
 import { DAY_MS, HOUR_MS, MIN_MS, REALERT_MIN, asDate, asNum, green, iso, jobCandidates, red, rerunJobId } from './probe-kit';
 import { istMidnight, istYmd, lastDueTradingDay } from './window';
 import { liveSessionClock } from '../../trade-sentinel/overnight/overnight-calendar';
+import { JOB_RUN_RETENTION_DAYS } from '../../../common/job-registry/job-run.types';
+import { RERUN_JOBS } from '../repairs/rerun-job';
 
 const JOB_LOOKBACK_MS = 8 * DAY_MS;
+/** Schedules are learned over job_runs' whole retention (JOB_RUN_RETENTION_DAYS = 30)… */
+const JOB_LEARN_MS = JOB_RUN_RETENTION_DAYS * DAY_MS;
+/** …and misses are judged over the last 8 days. */
+const JOB_JUDGE_MS = 8 * DAY_MS;
+/** A job_runs row started this soon after an ops-manager `rerun-job:<alias>` DONE action was triggered by it. */
+const RERUN_ATTRIBUTION_MS = 2 * MIN_MS;
+/** (jobName, alias) for every name a Task 4 rerun alias may record under. */
+const RERUN_PAIRS: ReadonlyArray<{ job: string; alias: string }> = Object.entries(RERUN_JOBS).flatMap(([alias, names]) =>
+  names.map((job) => ({ job, alias })),
+);
 const IST_OFFSET_MS = 5.5 * HOUR_MS;
 /** A scheduled hour only counts as missed once it is over by this much (the run may still be landing). */
 const JOB_SLACK_MS = 30 * MIN_MS;
@@ -29,6 +41,8 @@ type SlotRow = {
   ok: unknown;
   failed: unknown;
   running: unknown;
+  /** SUCCESS/FAILED runs here NOT started by an ops-manager rerun — the only ones that teach the schedule. */
+  learn: unknown;
   lastOk: unknown;
   lastRunning: unknown;
 };
@@ -41,51 +55,72 @@ interface JobVerdict {
 }
 
 /**
- * One job's schedule, learned from its own rows: an IST hour counts as scheduled when the job ran (SUCCESS
- * or FAILED) in it on ≥ 2 different dates in the lookback, on the weekdays it ran then. One-off hours (a boot
- * run, a manual trigger) never become a schedule. RUNNING rows are not runs: an orphan left by a deploy is
- * neither a success nor a death; a RUNNING row younger than 2× the job's period (≤ 26 h) covers a long run.
+ * One job, judged on the schedule {@link learnSchedule} learns from its own rows (30 days), over the last 8.
+ * RUNNING rows are neither successes nor failures. A RUNNING row newer than the last success and younger than
+ * min(2× the job's period, 26 h) suppresses RED — a long run still in flight. An orphan RUNNING row left by a
+ * deploy therefore suppresses RED for at most that long; after it the job is judged on its successes alone.
  */
 export function judgeJob(name: string, rows: SlotRow[], now: Date): JobVerdict {
   const clock = liveSessionClock();
   let lastOk: Date | null = null;
   let lastRunning: Date | null = null;
   let runs = 0;
-  const hours = new Map<number, { dates: Set<string>; dows: Set<number> }>();
   for (const r of rows) {
     const ok = asDate(r.lastOk);
     const run = asDate(r.lastRunning);
     if (ok && (!lastOk || ok > lastOk)) lastOk = ok;
     if (run && (!lastRunning || run > lastRunning)) lastRunning = run;
-    const done = asNum(r.ok) + asNum(r.failed);
-    runs += done;
-    const slot = asDate(r.slot);
-    if (!slot || done === 0) continue;
-    const h = slot.getUTCHours();
-    const e = hours.get(h) ?? { dates: new Set<string>(), dows: new Set<number>() };
-    e.dates.add(slot.toISOString().slice(0, 10));
-    e.dows.add(slot.getUTCDay());
-    hours.set(h, e);
+    runs += asNum(r.ok) + asNum(r.failed);
   }
-  const period = JOB_LOOKBACK_MS / Math.max(1, runs);
+  const period = JOB_LEARN_MS / Math.max(1, runs);
   const runningGrace = Math.min(2 * period, 26 * HOUR_MS);
   const covered = !!lastRunning && (!lastOk || lastRunning > lastOk) && now.getTime() - lastRunning.getTime() < runningGrace;
   if (!lastOk) return { name, missed: 0, lastOk, reason: covered ? null : 'NO_SUCCESS' };
 
-  const recurring = new Map([...hours].filter(([, e]) => e.dates.size >= 2));
+  const schedule = learnSchedule(rows);
+  // RED after 2 missed slots — or 1 for a job scheduled once a week (a weekly job's "2× period" is past the window).
+  const threshold = Math.max(1, Math.min(JOB_MISSED_SLOTS_RED, schedule.size));
   const nowIst = now.getTime() + IST_OFFSET_MS;
-  let t = Math.floor((lastOk.getTime() + IST_OFFSET_MS) / HOUR_MS) * HOUR_MS + HOUR_MS;
+  // Misses are judged over the last 8 days only, but from the schedule learned over 30: a stopped job stays RED.
+  const judgeFrom = Math.max(lastOk.getTime(), now.getTime() - JOB_JUDGE_MS) + IST_OFFSET_MS;
+  let t = Math.floor(judgeFrom / HOUR_MS) * HOUR_MS + HOUR_MS;
   let missed = 0;
   for (let i = 0; t + HOUR_MS + JOB_SLACK_MS <= nowIst && i < 24 * 9; t += HOUR_MS, i++) {
     const d = new Date(t);
-    const e = recurring.get(d.getUTCHours());
-    if (!e || !e.dows.has(d.getUTCDay())) continue;
     const dow = d.getUTCDay();
+    if (!schedule.has(`${dow}:${d.getUTCHours()}`)) continue;
     // An exchange holiday on a weekday: a trading-calendar job rightly skips it.
     if (dow >= 1 && dow <= 5 && !clock.isTradingDay('NSE', new Date(t - IST_OFFSET_MS + 30 * MIN_MS))) continue;
     missed++;
   }
-  return { name, missed, lastOk, reason: missed >= JOB_MISSED_SLOTS_RED && !covered ? 'MISSED' : null };
+  return { name, missed, lastOk, reason: missed >= threshold && !covered ? 'MISSED' : null };
+}
+
+/**
+ * A job's schedule as `"<IST weekday>:<IST hour>"` keys, learned from its rows over the 30-day retention.
+ * Only runs that may teach count (`learn`: SUCCESS/FAILED not started by an ops-manager rerun, and not
+ * RUNNING). A weekday-hour is scheduled when it was seen on ≥ 2 different dates, or — for a job with a short
+ * history (≥ 2 dates in all) — on at least half the dates the job ran. A stray run (boot, manual trigger, a
+ * one-off on another weekday) therefore never adds a slot.
+ */
+export function learnSchedule(rows: SlotRow[]): Set<string> {
+  const seen = new Map<string, Set<string>>();
+  const allDates = new Set<string>();
+  for (const r of rows) {
+    const slot = asDate(r.slot);
+    if (!slot || asNum(r.learn) === 0) continue;
+    const date = slot.toISOString().slice(0, 10);
+    allDates.add(date);
+    const key = `${slot.getUTCDay()}:${slot.getUTCHours()}`;
+    const dates = seen.get(key) ?? new Set<string>();
+    dates.add(date);
+    seen.set(key, dates);
+  }
+  const out = new Set<string>();
+  for (const [key, dates] of seen) {
+    if (dates.size >= 2 || (allDates.size >= 2 && dates.size * 2 >= allDates.size)) out.add(key);
+  }
+  return out;
 }
 
 /** Every job recorded in job_runs in the 8-day lookback succeeds on its own schedule. */
@@ -93,31 +128,49 @@ const jobRunsSucceed: HealthContract = {
   id: 'jobs.job-runs-succeed',
   module: 'job-registry',
   files: ['apps/api/src/common/job-registry/job-run.repository.ts', 'apps/api/src/common/job-registry/cron-recorder.service.ts'],
-  purpose: `every job recorded in job_runs in 8 days has a SUCCESS before ${JOB_MISSED_SLOTS_RED} of its scheduled hours pass without one`,
+  purpose: `every job in job_runs (schedule learned over 30 days) has a SUCCESS before ${JOB_MISSED_SLOTS_RED} of its scheduled hours (1 for a weekly job) pass without one in the last 8 days`,
   when: 'always',
   severity: 'DATA',
   realertMin: REALERT_MIN.DATA,
   repairs: [],
   async probe({ prisma, now }: ProbeDeps) {
-    const since = new Date(now.getTime() - JOB_LOOKBACK_MS);
+    const since = new Date(now.getTime() - JOB_LEARN_MS);
+    const pairs = Prisma.join(RERUN_PAIRS.map((p) => Prisma.sql`(${p.job}, ${p.alias})`));
+    const window = `${RERUN_ATTRIBUTION_MS / 1000} seconds`;
+    // `triggered`: started within 2 min after an ops-manager rerun of this job (ops_actions DONE) — such runs
+    // still count as successes but never teach the schedule.
     const rows = await prisma.$queryRaw<SlotRow[]>`
       /* ops:job-runs */
-      SELECT "jobName" AS name,
-             date_trunc('hour', "startedAt" + interval '5 hours 30 minutes') AS slot,
-             count(*) FILTER (WHERE outcome::text IN ('SUCCESS', 'SKIPPED_LEASE')) AS ok,
-             count(*) FILTER (WHERE outcome::text = 'FAILED') AS failed,
-             count(*) FILTER (WHERE outcome::text = 'RUNNING') AS running,
-             max("startedAt") FILTER (WHERE outcome::text IN ('SUCCESS', 'SKIPPED_LEASE')) AS "lastOk",
-             max("startedAt") FILTER (WHERE outcome::text = 'RUNNING') AS "lastRunning"
-      FROM "job_runs"
-      WHERE "startedAt" >= ${since}
+      SELECT x.name,
+             date_trunc('hour', x."startedAt" + interval '5 hours 30 minutes') AS slot,
+             count(*) FILTER (WHERE x.outcome IN ('SUCCESS', 'SKIPPED_LEASE')) AS ok,
+             count(*) FILTER (WHERE x.outcome = 'FAILED') AS failed,
+             count(*) FILTER (WHERE x.outcome = 'RUNNING') AS running,
+             count(*) FILTER (WHERE x.outcome IN ('SUCCESS', 'SKIPPED_LEASE', 'FAILED') AND NOT x.triggered) AS learn,
+             max(x."startedAt") FILTER (WHERE x.outcome IN ('SUCCESS', 'SKIPPED_LEASE')) AS "lastOk",
+             max(x."startedAt") FILTER (WHERE x.outcome = 'RUNNING') AS "lastRunning"
+      FROM (
+        SELECT j."jobName" AS name, j."startedAt", j.outcome::text AS outcome,
+               EXISTS (
+                 SELECT 1 FROM "ops_actions" a
+                 JOIN (VALUES ${pairs}) AS rr(job, alias) ON a.repair_id = 'rerun-job:' || rr.alias
+                 WHERE rr.job = j."jobName" AND a.outcome = 'DONE' AND a.at >= ${since}
+                   AND j."startedAt" >= a.at AND j."startedAt" < a.at + ${window}::interval
+               ) AS triggered
+        FROM "job_runs" j
+        WHERE j."startedAt" >= ${since}
+      ) x
       GROUP BY 1, 2`;
     const byJob = new Map<string, SlotRow[]>();
-    for (const r of rows) byJob.set(r.name, [...(byJob.get(r.name) ?? []), r]);
+    for (const r of rows) {
+      const list = byJob.get(r.name);
+      if (list) list.push(r);
+      else byJob.set(r.name, [r]);
+    }
     const verdicts = [...byJob].map(([name, rs]) => judgeJob(name, rs, now));
     const late = verdicts.filter((v) => v.reason !== null);
     const numbers = {
-      jobsSeen8d: byJob.size,
+      jobsSeen30d: byJob.size,
       late: late.length,
       lateJobs: late.map((l) => l.name).join(',') || null,
     };
@@ -126,7 +179,7 @@ const jobRunsSucceed: HealthContract = {
       : red(
           numbers,
           `${late.length} job(s) without a SUCCESS on schedule: ${late
-            .map((l) => (l.reason === 'NO_SUCCESS' ? `${l.name} (no success in 8 d)` : `${l.name} (${l.missed} missed since ${iso(l.lastOk)})`))
+            .map((l) => (l.reason === 'NO_SUCCESS' ? `${l.name} (no success in 30 d)` : `${l.name} (${l.missed} missed since ${iso(l.lastOk)})`))
             .join(', ')}`,
         );
   },

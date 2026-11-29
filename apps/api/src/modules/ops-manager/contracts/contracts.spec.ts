@@ -4,6 +4,8 @@ import type { HealthContract, ProbeDeps } from '../domain/ops.types';
 import { HEALTH_CONTRACTS, KNOWN_REPAIR_IDS } from './index';
 import { PINNED_INDEX_NAMES } from './data';
 import { REALERT_MIN } from './probe-kit';
+import { learnSchedule } from './jobs';
+import { mcxCalendarGap } from './infra';
 
 const ist = (s: string) => new Date(`${s}+05:30`);
 /** Wed 2026-12-02 11:00 IST: NSE and MCX both open for over an hour. */
@@ -22,19 +24,31 @@ type Rows = Array<Record<string, unknown>>;
 const indexTokens = PINNED_INDEX_NAMES.map((n) => INDEX_UNDERLYINGS[n].token);
 
 /** One job_runs hour-slot row (the job-runs query's shape). */
-const jobSlot = (name: string, at: string, kind: 'ok' | 'running' = 'ok', startedAt?: string) => ({
+const jobSlot = (name: string, at: string, kind: 'ok' | 'running' | 'triggered' = 'ok', startedAt?: string) => ({
   name,
   slot: slot(`${at.slice(0, 13)}:00:00`),
-  ok: BigInt(kind === 'ok' ? 1 : 0),
+  ok: BigInt(kind === 'running' ? 0 : 1),
   failed: BigInt(0),
   running: BigInt(kind === 'running' ? 1 : 0),
-  lastOk: kind === 'ok' ? ist(startedAt ?? at) : null,
+  /** runs that may teach the schedule (not started by an ops-manager rerun) */
+  learn: BigInt(kind === 'ok' ? 1 : 0),
+  lastOk: kind === 'running' ? null : ist(startedAt ?? at),
   lastRunning: kind === 'running' ? ist(startedAt ?? at) : null,
 });
 
-/** A Mon–Fri 08:00 job's slots for 11-23..11-27 — last run Friday. */
-const weekdayDaily = (name: string): Rows =>
-  ['2026-11-23', '2026-11-24', '2026-11-25', '2026-11-26', '2026-11-27'].map((d) => jobSlot(name, `${d}T08:00:30`));
+/** IST dates from `from` for `days` days whose weekday is in `dows` (0 = Sunday). */
+function datesFrom(from: string, days: number, dows: number[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < days; i++) {
+    const d = new Date(Date.parse(`${from}T12:00:00Z`) + i * 86_400_000);
+    if (dows.includes(d.getUTCDay())) out.push(d.toISOString().slice(0, 10));
+  }
+  return out;
+}
+const WEEKDAYS = [1, 2, 3, 4, 5];
+
+/** A Mon–Fri 08:00 job over the 30-day learning window, last run Friday 11-27. */
+const weekdayDaily = (name: string): Rows => datesFrom('2026-11-02', 26, WEEKDAYS).map((d) => jobSlot(name, `${d}T08:00:30`));
 
 /** Rows each tagged query returns, per scenario. */
 const FIXTURES: Record<string, Record<Scenario, Rows>> = {
@@ -62,6 +76,7 @@ const FIXTURES: Record<string, Record<Scenario, Rows>> = {
     fresh: [{ last: ago(3), started: BigInt(40), errors: BigInt(0), aiRunsToday: BigInt(40) }],
     stale: [{ last: ago(50), started: BigInt(5), errors: BigInt(3), aiRunsToday: BigInt(40) }],
   },
+  'desk-cap': { fresh: [{ aiRunsToday: BigInt(40) }], stale: [{ aiRunsToday: BigInt(40) }] },
   'desk-run-unfinished': { fresh: [{ n: BigInt(0), oldest: null }], stale: [{ n: BigInt(2), oldest: ago(3000) }] },
   'level-book': {
     fresh: [{ startedAt: ago(2), underlying: 'NIFTY', levels: 6 }, { startedAt: ago(2), underlying: 'CRUDEOIL', levels: 4 }],
@@ -145,12 +160,13 @@ function deps(scenario: Scenario, seen: string[] = [], now: Date = NOW, override
 
 const calls = (d: ProbeDeps) => (d.prisma as unknown as { $queryRaw: jest.Mock }).$queryRaw.mock.calls.length;
 
-const ENV_KEYS = ['DESK_MANAGER', 'DESK_MANAGER_MAX_CALLS', 'AI_AUTO_EXIT_HOLD', 'HUB_MCX_LATE_CLOSE', 'SENTINEL_LIVE_MAX_GAP_MIN'] as const;
+const ENV_KEYS = ['DESK_MANAGER', 'DESK_MANAGER_MAX_CALLS', 'AI_AUTO_EXIT_HOLD', 'HUB_MCX_LATE_CLOSE', 'SENTINEL_LIVE_MAX_GAP_MIN', 'HUB_OWNER_USER_ID'] as const;
 const saved: Record<string, string | undefined> = {};
 beforeAll(() => {
   for (const k of ENV_KEYS) saved[k] = process.env[k];
   process.env.DESK_MANAGER = 'live';
   for (const k of ENV_KEYS.slice(1)) delete process.env[k];
+  process.env.HUB_OWNER_USER_ID = 'owner-1';
 });
 afterAll(() => {
   for (const k of ENV_KEYS) {
@@ -314,6 +330,38 @@ describe('probe edge cases', () => {
     expect(r.status).toBe('RED');
   });
 
+  it('level-book: GREEN with no packet in the 30-min warm-up after the first venue opens', async () => {
+    const r = await byId('trading.level-book-present').probe(deps('fresh', [], ist('2026-12-02T09:20:00'), { 'level-book': [] }));
+    expect(r.status).toBe('GREEN');
+    expect(r.note).toContain('desk-run-recent covers absence');
+  });
+
+  it('level-book: GREEN with no packet when the desk hit its daily cap', async () => {
+    process.env.DESK_MANAGER_MAX_CALLS = '40';
+    try {
+      const r = await byId('trading.level-book-present').probe(deps('fresh', [], NOW, { 'level-book': [] }));
+      expect(r.status).toBe('GREEN');
+      expect(r.note).toContain('desk-run-recent covers absence');
+    } finally {
+      delete process.env.DESK_MANAGER_MAX_CALLS;
+    }
+  });
+
+  it('desk-run-recent counts the cap for the owner only, and is GREEN with no owner set', async () => {
+    const seen: string[] = [];
+    await byId('trading.desk-run-recent').probe(deps('fresh', seen));
+    expect(seen.join('\n')).toMatch(/user_id = \?/);
+    delete process.env.HUB_OWNER_USER_ID;
+    try {
+      const none: string[] = [];
+      const r = await byId('trading.desk-run-recent').probe(deps('stale', none));
+      expect(r.status).toBe('GREEN');
+      expect(none).toHaveLength(0);
+    } finally {
+      process.env.HUB_OWNER_USER_ID = 'owner-1';
+    }
+  });
+
   it('level-book: GREEN with no packet when the desk is off', async () => {
     process.env.DESK_MANAGER = 'off';
     try {
@@ -388,9 +436,7 @@ describe('probe edge cases', () => {
   });
 
   it('job-runs gives a Tue–Sat nightly job the weekend', async () => {
-    const rows = ['2026-11-24', '2026-11-25', '2026-11-26', '2026-11-27', '2026-11-28'].map((d) =>
-      jobSlot('hub-candle-fixup', `${d}T00:15:00`),
-    );
+    const rows = datesFrom('2026-11-03', 26, [2, 3, 4, 5, 6]).map((d) => jobSlot('hub-candle-fixup', `${d}T00:15:00`));
     for (const at of ['2026-11-30T23:00:00', '2026-12-01T00:14:00']) {
       const r = await byId('jobs.job-runs-succeed').probe(deps('fresh', [], ist(at), { 'job-runs': rows }));
       expect(r.status).toBe('GREEN');
@@ -414,6 +460,56 @@ describe('probe edge cases', () => {
     expect((await byId('jobs.job-runs-succeed').probe(deps('fresh', [], tue, { 'job-runs': healthy }))).status).toBe('GREEN');
     const running = [...weekdayDaily('core-mtf-interest'), jobSlot('core-mtf-interest', '2026-12-01T09:40:00', 'running')];
     expect((await byId('jobs.job-runs-succeed').probe(deps('fresh', [], tue, { 'job-runs': running }))).status).toBe('GREEN');
+  });
+
+  it('job-runs: learns from 30 days, so a daily job stopped 7 (or 20) days ago stays RED', async () => {
+    // weekday 08:00 job over Oct 26 – Nov 25, last run Wed 11-25
+    const stopped7 = datesFrom('2026-10-26', 31, WEEKDAYS).map((d) => jobSlot('core-recon-nightly', `${d}T08:00:30`));
+    const r7 = await byId('jobs.job-runs-succeed').probe(deps('fresh', [], ist('2026-12-02T11:00:00'), { 'job-runs': stopped7 }));
+    expect(r7.status).toBe('RED');
+    // last run 11-11: nothing of it is inside the 8-day judging window, yet it is still RED
+    const stopped20 = datesFrom('2026-11-02', 10, WEEKDAYS).map((d) => jobSlot('core-recon-nightly', `${d}T08:00:30`));
+    const r20 = await byId('jobs.job-runs-succeed').probe(deps('fresh', [], ist('2026-12-01T11:00:00'), { 'job-runs': stopped20 }));
+    expect(r20.status).toBe('RED');
+  });
+
+  it('job-runs: a weekly job is judged, RED once its slot is missed', async () => {
+    // Sunday 23:00 weekly report, last run Sun 11-22
+    const weekly = datesFrom('2026-11-01', 22, [0]).map((d) => jobSlot('weekly-report', `${d}T23:00:10`));
+    const before = await byId('jobs.job-runs-succeed').probe(deps('fresh', [], ist('2026-11-29T22:00:00'), { 'job-runs': weekly }));
+    expect(before.status).toBe('GREEN');
+    const after = await byId('jobs.job-runs-succeed').probe(deps('fresh', [], ist('2026-11-30T01:00:00'), { 'job-runs': weekly }));
+    expect(after.status).toBe('RED');
+  });
+
+  it('job-runs: two days of 16:00 ops-manager reruns do not create a 16:00 slot', () => {
+    const rows = [
+      ...weekdayDaily('hub-candle-fixup'),
+      jobSlot('hub-candle-fixup', '2026-11-16T16:00:20', 'triggered'),
+      jobSlot('hub-candle-fixup', '2026-11-23T16:00:20', 'triggered'),
+    ];
+    const schedule = learnSchedule(rows as never);
+    expect(schedule.has('1:16')).toBe(false);
+    expect(schedule.has('1:8')).toBe(true);
+  });
+
+  it('job-runs: stray runs on two different weekdays do not create a slot', () => {
+    const rows = [
+      ...weekdayDaily('hub-candle-fixup'),
+      jobSlot('hub-candle-fixup', '2026-11-16T16:00:20'),
+      jobSlot('hub-candle-fixup', '2026-11-24T16:00:20'),
+    ];
+    const schedule = learnSchedule(rows as never);
+    expect(schedule.has('1:16')).toBe(false);
+    expect(schedule.has('2:16')).toBe(false);
+  });
+
+  it('job-runs learns over the 30-day retention and excludes ops-manager reruns in SQL', async () => {
+    const seen: string[] = [];
+    await byId('jobs.job-runs-succeed').probe(deps('fresh', seen));
+    const sql = seen.join('\n');
+    expect(sql).toMatch(/ops_actions/);
+    expect(sql).toMatch(/rerun-job:/);
   });
 
   it('self-review: numbers carry session/sessionDate; RED when the last closed session has no diagnose call', async () => {
@@ -456,5 +552,20 @@ describe('infra.holiday-calendar-present', () => {
     const r = await c().probe(deps('fresh', [], ist('2026-12-02T12:00:00')));
     expect(r.status).toBe('RED');
     expect(r.numbers.missingYear).toBe(2027);
+  });
+});
+
+describe('mcxCalendarGap (mirrors how the clock reads MCX_HOLIDAYS)', () => {
+  const dec = ist('2026-12-02T12:00:00');
+  const nov = ist('2026-11-15T12:00:00');
+  it('a listed year counts as present even when its list is empty (no MCX-only closures)', () => {
+    expect(mcxCalendarGap(nov, { 2026: [] })).toBeNull();
+  });
+  it("from December, next year's key must exist", () => {
+    expect(mcxCalendarGap(dec, { 2026: [] })).toBe(2027);
+    expect(mcxCalendarGap(dec, { 2026: [], 2027: [] })).toBeNull();
+  });
+  it('a missing current year is a gap', () => {
+    expect(mcxCalendarGap(nov, {})).toBe(2026);
   });
 });

@@ -94,6 +94,22 @@ const telegramOutbox: HealthContract = {
 };
 
 /**
+ * The MCX year missing from `lists` and needed at `now`, or null — calendarGap's timing (this year; from December
+ * also next year) over the MCX list. Mirrors how the clock READS that list, not hasCalendarFor's length rule:
+ * SessionClock.mcxDay looks a date up in MCX_HOLIDAYS[year] and, when the year has no entry for it, falls back to
+ * the NSE/generic list — an empty list and a missing year behave alike there. Only the author can say whether a
+ * year was checked, so a present key (even `2026: []` = checked, no MCX-only closures) counts as covered and an
+ * absent key does not. NSE uses the clock's own calendarGap (hasCalendarFor: a non-empty list).
+ */
+export function mcxCalendarGap(now: Date, lists: Readonly<Record<number, readonly unknown[]>> = MCX_HOLIDAYS): number | null {
+  const ist = new Date(now.getTime() + 5.5 * HOUR_MS);
+  const year = ist.getUTCFullYear();
+  if (!(year in lists)) return year;
+  if (ist.getUTCMonth() === 11 && !(year + 1 in lists)) return year + 1;
+  return null;
+}
+
+/**
  * The trading calendar knows the coming year. SessionClock.calendarGap is the clock's own check (NSE list for
  * this year, and from December next year's); MCX keeps its own list (mcx-holidays.ts), checked the same way.
  * Without them every holiday is a "trading day": contracts page on closed markets and jobs run for nothing.
@@ -112,7 +128,7 @@ const holidayCalendar: HealthContract = {
     const ist = new Date(now.getTime() + 5.5 * HOUR_MS);
     const year = ist.getUTCFullYear();
     const december = ist.getUTCMonth() === 11;
-    const mcxGap = !(year in MCX_HOLIDAYS) ? year : december && !(year + 1 in MCX_HOLIDAYS) ? year + 1 : null;
+    const mcxGap = mcxCalendarGap(now);
     const missingYear = nseGap ?? mcxGap;
     const numbers = { year, nseMissingYear: nseGap, mcxMissingYear: mcxGap, missingYear };
     if (missingYear === null) return green(numbers, `holiday lists present for ${december ? `${year} and ${year + 1}` : year}`);

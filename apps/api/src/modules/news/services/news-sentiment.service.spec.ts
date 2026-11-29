@@ -1,5 +1,5 @@
 import { throwError, of } from 'rxjs';
-import { ENGINE_BACKOFF_MS, NewsSentimentService } from './news-sentiment.service';
+import { ENGINE_BACKOFF_MS, NewsSentimentService, sentimentEngineUrl } from './news-sentiment.service';
 
 function make(ai: 'down' | { relatedSymbols?: unknown }, url: string | null = 'http://ai-engine:5000') {
   const http = {
@@ -53,5 +53,49 @@ describe('NewsSentimentService — no repeated ECONNREFUSED', () => {
     const { svc, http } = make({});
     await svc.analyzeSentiment('x', '');
     expect((http.post.mock.calls[0] as unknown[])[0]).toBe('http://ai-engine:5000/api/sentiment');
+  });
+});
+
+describe('NewsSentimentService — a reserved .invalid placeholder host is "not configured"', () => {
+  it.each(['https://ai-engine.invalid', 'https://ai-engine.invalid/', 'http://x.INVALID:5000', ' https://invalid '])(
+    '%s => no engine URL (keyword only)',
+    (raw) => expect(sentimentEngineUrl(raw)).toBeNull(),
+  );
+
+  it.each([
+    [undefined, null],
+    ['', null],
+    ['  ', null],
+    ['http://ai-engine:5000/', 'http://ai-engine:5000'],
+    ['https://ai.example.com', 'https://ai.example.com'],
+  ])('%p => %p', (raw, want) => expect(sentimentEngineUrl(raw)).toBe(want));
+
+  it('prod placeholder: never calls the engine and logs ONE boot line, no per-article warns', async () => {
+    const http = { post: jest.fn() };
+    const index = { symbols: jest.fn(async () => new Set<string>()) };
+    const prev = process.env.AI_ENGINE_URL;
+    process.env.AI_ENGINE_URL = 'https://ai-engine.invalid';
+    try {
+      const svc = new NewsSentimentService(http as never, index as never);
+      const logger = (svc as unknown as { logger: { log: () => void; warn: () => void } }).logger;
+      const log = jest.spyOn(logger, 'log').mockImplementation(() => undefined);
+      const warn = jest.spyOn(logger, 'warn').mockImplementation(() => undefined);
+      svc.onModuleInit();
+      for (const t of ['a', 'b', 'c']) await svc.analyzeSentiment(t, '');
+      expect(http.post).not.toHaveBeenCalled();
+      expect(log).toHaveBeenCalledTimes(1);
+      expect(String((log.mock.calls[0] as unknown[])[0])).toMatch(/not configured/);
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      if (prev === undefined) delete process.env.AI_ENGINE_URL;
+      else process.env.AI_ENGINE_URL = prev;
+    }
+  });
+
+  it('a configured engine logs nothing at boot', () => {
+    const { svc } = make({});
+    const log = jest.spyOn((svc as unknown as { logger: { log: () => void } }).logger, 'log').mockImplementation(() => undefined);
+    svc.onModuleInit();
+    expect(log).not.toHaveBeenCalled();
   });
 });

@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { extractSymbols } from './extract-symbols';
 import { aliasSymbols } from './underlying-news-aliases';
 import { NewsSymbolIndexService } from './news-symbol-index.service';
@@ -28,8 +28,26 @@ const BEARISH_KEYWORDS = [
 /** After a failed AI-engine call, keyword analysis only for this long. */
 export const ENGINE_BACKOFF_MS = 30 * 60_000;
 
+/**
+ * The sentiment engine base URL from AI_ENGINE_URL, or null = not configured (keyword only).
+ * A host under the RFC 2606 reserved `.invalid` TLD can never resolve: prod sets
+ * `https://ai-engine.invalid` only to pass boot validation (no Python engine runs there), and
+ * calling it logged `getaddrinfo ENOTFOUND` every 30 min. An unparseable value is unset too.
+ */
+export function sentimentEngineUrl(raw: string | undefined): string | null {
+  const url = (raw ?? '').trim().replace(/\/+$/, '');
+  if (!url) return null;
+  let host: string;
+  try {
+    host = new URL(url).hostname.toLowerCase().replace(/\.$/, '');
+  } catch {
+    return null;
+  }
+  return host === 'invalid' || host.endsWith('.invalid') ? null : url;
+}
+
 @Injectable()
-export class NewsSentimentService {
+export class NewsSentimentService implements OnModuleInit {
   private readonly logger = new Logger(NewsSentimentService.name);
 
   constructor(
@@ -44,10 +62,18 @@ export class NewsSentimentService {
    * {@link ENGINE_BACKOFF_MS} (one log line per back-off), so a dead engine costs nothing per article.
    * Once the news-impact model has read a story, its impact overwrites this sentiment (news-impact module).
    */
-  engineUrl: string | null = (process.env.AI_ENGINE_URL ?? '').trim().replace(/\/+$/, '') || null;
+  engineUrl: string | null = sentimentEngineUrl(process.env.AI_ENGINE_URL);
   private engineDownUntil = 0;
   /** Test seam. */
   now: () => number = () => Date.now();
+
+  /** ONE boot line when there is no engine to call (instead of a warn per back-off). */
+  onModuleInit(): void {
+    if (this.engineUrl) return;
+    this.logger.log(
+      'AI sentiment engine not configured (AI_ENGINE_URL unset or a reserved .invalid placeholder) — keyword sentiment only; the news-impact AI read overwrites it for analysed stories',
+    );
+  }
 
   async analyzeSentiment(
     title: string,

@@ -92,6 +92,13 @@ describe('manager system prompt v5: news (news engine, plan Task 7)', () => {
     expect(n).not.toMatch(/no new OPEN/i);
   });
 
+  it('I1: a news-lead OPEN trades the lead\'s underlying in its direction; news support goes in evidence, proposalRef is the setup\'s own ref', () => {
+    const n = managerSystemPrompt(cfg, { news: true });
+    expect(n).toMatch(/must trade the lead's underlying in its direction \(UP = BUY_CE \/ BUY_FUT, DOWN = BUY_PE\)/);
+    expect(n).toMatch(/proposalRef is that setup's own ref \(or null\), and the news support is cited in evidence \(its threadId\), never as the proposalRef/);
+    expect(n).toMatch(/paper-news positions/);
+  });
+
   it('NEWS_LEAD paper trades are managed by the paper watch', () => {
     expect(PAPER_WATCH_STRATEGIES).toContain('NEWS_LEAD');
   });

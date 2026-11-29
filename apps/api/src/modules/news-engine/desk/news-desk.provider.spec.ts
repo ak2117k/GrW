@@ -54,8 +54,14 @@ const status = (kind: NewsKindStatusRow['kind'], state: NewsKindStatusRow['state
 function repoOf(threads: NewsThreadRow[], views: Map<string, NewsThreadViewRow>, statuses: NewsKindStatusRow[] = []) {
   return {
     openThreads: jest.fn(async () => threads),
-    latestView: jest.fn(async (id: string) => views.get(id) ?? null),
+    latestViews: jest.fn(async (ids: readonly string[]) => new Map(ids.filter((id) => views.has(id)).map((id) => [id, views.get(id) as NewsThreadViewRow] as const))),
+    latestView: jest.fn(async () => {
+      throw new Error('per-thread read: use latestViews');
+    }),
     listKindStatus: jest.fn(async () => statuses),
+    getView: jest.fn(async (id: string) => [...views.values()].find((v) => v.id === id) ?? null),
+    getThread: jest.fn(async (id: string) => threads.find((t) => t.id === id) ?? null),
+    kindStatus: jest.fn(async (kind: NewsKindStatusRow['kind']) => statuses.find((s) => s.kind === kind) ?? { ...status(kind, 'context'), stored: false }),
   };
 }
 
@@ -105,6 +111,11 @@ describe('NewsDeskProvider', () => {
     }
     expect(JSON.stringify(b).length).toBeLessThan(15_000);
     expect(repo.openThreads).toHaveBeenCalledTimes(1);
+    // I6: one batched latest-view read for the 40 threads, never one per thread.
+    expect(repo.latestViews).toHaveBeenCalledTimes(1);
+    expect((repo.latestViews.mock.calls[0] as unknown as [string[]])[0]).toHaveLength(40);
+    expect(repo.latestView).not.toHaveBeenCalled();
+    expect(b.views.every((v) => v.acts === 'context')).toBe(true);
     expect(b.eventRiskNote).toMatch(/not wired/);
   });
 
@@ -140,6 +151,17 @@ describe('NewsDeskProvider', () => {
     expect(leads.find((l) => l.ref === 'news:v-t2:RELIANCE')?.detail.acts).toBe('live');
     const shadow = await make('shadow', repo, prisma).leads(new Date(NOW.getTime() - 7200_000), NOW);
     expect(shadow.every((l) => l.detail.acts === 'context')).toBe(true);
+  });
+
+  it('I3 actsNow: re-reads the kind state and the mode now (on: the state; shadow / off / unknown view: context)', async () => {
+    const statuses = [status('rates', 'live')];
+    const repo = repoOf([thread(1, { kind: 'rates' })], new Map([['t1', view('t1', [tv()])]]), statuses);
+    expect(await make('on', repo).actsNow('v-t1')).toBe('live');
+    statuses[0] = status('rates', 'paper');
+    expect(await make('on', repo).actsNow('v-t1')).toBe('paper');
+    expect(await make('shadow', repo).actsNow('v-t1')).toBe('context');
+    expect(await make('off', repo).actsNow('v-t1')).toBe('context');
+    expect(await make('on', repo).actsNow('nope')).toBe('context');
   });
 
   it('event-risk lines come from the port (packet underlyings + view underlyings); a slow port costs only the lines', async () => {

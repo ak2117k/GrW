@@ -15,7 +15,8 @@ export interface Block<T> {
   source: string;
 }
 
-export type TradeOrigin = 'manual' | 'signal' | 'reentry' | 'manager' | 'engine' | 'setup' | 'unknown';
+/** 'paper-news': a NEWS_LEAD paper trade (the manager's OPEN on a paper-kind news lead; never counted by the guard). */
+export type TradeOrigin = 'manual' | 'signal' | 'reentry' | 'manager' | 'engine' | 'setup' | 'unknown' | 'paper-news';
 
 export interface ClosedTrade {
   trackerId: string;
@@ -203,6 +204,8 @@ export interface DeskNewsView extends ThreadView {
   corroboration: number;
   /** The linked market event's start (ISO), or null. */
   eventAt: string | null;
+  /** What an OPEN on this thread may do now (NEWS_ENGINE mode × kind state). */
+  acts?: DeskNewsAct;
 }
 
 /** A high-impact event ahead for an underlying; inWindow = inside the event-risk window (context only, shadow rule). */
@@ -229,8 +232,20 @@ export interface DeskNewsPort {
   enabled(): boolean;
   block(now: Date, underlyings: readonly string[]): Promise<DeskNewsBlock>;
   leads(since: Date, now: Date): Promise<Proposal[]>;
+  /** Re-read at act / fire time: what an OPEN on this view's thread may do NOW (mode × current kind state). */
+  actsNow(viewId: string): Promise<DeskNewsAct>;
 }
-export const DESK_NEWS = 'DESK_NEWS';
+export const DESK_NEWS = Symbol('DESK_NEWS');
+
+/** The paper brand of an OPEN on a news lead whose kind is in `paper` (news engine; its own ledger). */
+export const NEWS_LEAD_STRATEGY = 'NEWS_LEAD';
+export const NEWS_LEAD_SOURCE = 'news-engine';
+export const NEWS_LEAD_TAG = 'news-lead';
+export const newsThreadTag = (threadId: string) => `thread:${threadId}`;
+/** desk_manager_pending_entries.mode of a paper news-lead entry: its own cap and one-per-underlying, never the live caps. */
+export const NEWS_PAPER_MODE = 'paper-news';
+/** Paper news-lead entries per IST day (NEWS_LEAD_MAX_ENTRIES). */
+export const NEWS_LEAD_MAX_ENTRIES_DEFAULT = 3;
 
 type Why = { reason: string; evidence: string[] };
 
@@ -273,6 +288,8 @@ export interface ActionResult {
   status: 'DONE' | 'PENDING' | 'REFUSED' | 'FAILED' | 'RECORDED';
   detail: string;
   ref?: string;
+  /** What `ref` names for an OPEN when it is not what the desk mode implies (a paper news lead with the desk live: a trade). */
+  refKind?: 'order' | 'trade';
 }
 
 export interface ActionContext {

@@ -187,6 +187,14 @@ describe('DeskExitActions', () => {
       expect(h.paper.closeTrade).toHaveBeenCalledWith('tr1', expect.objectContaining({ exitReasonTag: 'DESK_MANAGER_BOOK', reason: 'DESK_MANAGER BOOK: target 1' }));
     });
 
+    it('news engine I2: a NEWS_LEAD paper trade (the manager\'s OPEN on a paper-kind news lead) closes on EXIT and is a manager tracker', async () => {
+      const h = harness({ trade: { id: 'tr3', isPaperTrade: true, strategy: 'NEWS_LEAD', status: 'OPEN' } });
+      const r = await h.svc.exit('paper:tr3', 'EXIT', 'event passed', ctx('live', [pos({ trackerId: 'paper:tr3' })]));
+      expect(r.status).toBe('DONE');
+      expect(h.paper.closeTrade).toHaveBeenCalledWith('tr3', expect.objectContaining({ exitReasonTag: 'DESK_MANAGER_EXIT' }));
+      expect(await h.svc.isManagerTracker('paper:tr3')).toBe(true);
+    });
+
     it('never closes a paper trade that is not the manager’s own', async () => {
       const h = harness({ trade: { id: 'tr2', isPaperTrade: true, strategy: 'AI_SETUP', status: 'OPEN' } });
       const r = await h.svc.exit('paper:tr2', 'EXIT', 'x', ctx('shadow', [pos({ trackerId: 'paper:tr2' })]));

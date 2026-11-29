@@ -16,7 +16,7 @@ import {
   underlyingFromSymbol,
 } from '../domain/packet-blocks';
 import { positionOpenPnl } from '../domain/pnl-path';
-import { DESK_MANAGER_TAG, DESK_NEWS, type ChannelView, type DeskNewsPort, type Proposal, type Scorecard, type TradeOrigin } from '../domain/desk.types';
+import { DESK_MANAGER_TAG, DESK_NEWS, NEWS_LEAD_TAG, type ChannelView, type DeskNewsPort, type Proposal, type Scorecard, type TradeOrigin } from '../domain/desk.types';
 import { isDrillReason } from '../../exit-authority/domain/drill';
 import { originsOf } from './desk-day.repository';
 import { resultPostReason } from '../../signal-intake/domain/result-post';
@@ -187,11 +187,19 @@ export class DeskStateRepository {
         take: 50,
       }),
       this.prisma.trade.findMany({
-        where: { userId, status: 'OPEN', isPaperTrade: true, entryTags: { has: DESK_MANAGER_TAG } },
+        // The manager's shadow paper trades and its paper news-lead trades (NEWS_LEAD, labelled origin 'paper-news').
+        where: { userId, status: 'OPEN', isPaperTrade: true, entryTags: { hasSome: [DESK_MANAGER_TAG, NEWS_LEAD_TAG] } },
         select: { id: true, quantity: true, entryPrice: true, pnl: true, entryTime: true, createdAt: true, entryTags: true, instrument: { select: { symbol: true, exchange: true, name: true } } },
         take: 20,
       }),
     ]);
+    // A paper news-lead trade carries no desk-decision tag: its OPEN decision is its entry row's.
+    const newsIds = paper.filter((p) => p.entryTags.includes(NEWS_LEAD_TAG) && !p.entryTags.includes(DESK_MANAGER_TAG)).map((p) => p.id);
+    const newsDecision = new Map<string, string>();
+    if (newsIds.length > 0) {
+      const entries = await this.prisma.deskManagerPendingEntry.findMany({ where: { tradeId: { in: newsIds } }, select: { tradeId: true, decisionId: true } });
+      for (const e of entries) if (e.tradeId) newsDecision.set(e.tradeId, e.decisionId);
+    }
     const orders = await originsOf(this.prisma, userId, trackers.map((t) => ({ id: t.id, symbol: t.symbol, exchange: t.exchange, token: t.token ?? null, entryTime: t.entryTime })), now);
     const live: OpenPositionRow[] = trackers.map((t) => {
       const o = orders.get(t.id);
@@ -214,6 +222,7 @@ export class DeskStateRepository {
     });
     const shadow: OpenPositionRow[] = paper.map((p) => {
       const tag = p.entryTags.find((x) => x.startsWith(DECISION_TAG_PREFIX));
+      const news = p.entryTags.includes(NEWS_LEAD_TAG) && !p.entryTags.includes(DESK_MANAGER_TAG);
       return {
         trackerId: paperTrackerId(p.id),
         symbol: p.instrument?.symbol ?? '',
@@ -224,9 +233,9 @@ export class DeskStateRepository {
         ltp: null,
         pnl: num(p.pnl),
         entryAt: p.entryTime ?? p.createdAt,
-        origin: 'manager',
+        origin: news ? 'paper-news' : 'manager',
         paper: true,
-        openDecisionId: tag ? tag.slice(DECISION_TAG_PREFIX.length) : null,
+        openDecisionId: tag ? tag.slice(DECISION_TAG_PREFIX.length) : news ? (newsDecision.get(p.id) ?? null) : null,
       };
     });
     return [...live, ...shadow];
@@ -500,7 +509,7 @@ export class DeskStateRepository {
     const since = new Date(now.getTime() - BUSY_PROPOSAL_MS);
     const counts = await Promise.all([
       this.prisma.tradeTracker.count({ where: { userId, status: 'OPEN', NOT: { id: { startsWith: PAPER_TRACKER_PREFIX } } } }),
-      this.prisma.trade.count({ where: { userId, status: 'OPEN', isPaperTrade: true, entryTags: { has: DESK_MANAGER_TAG } } }),
+      this.prisma.trade.count({ where: { userId, status: 'OPEN', isPaperTrade: true, entryTags: { hasSome: [DESK_MANAGER_TAG, NEWS_LEAD_TAG] } } }),
       this.prisma.messageReading.count({ where: { postedAt: { gte: since }, kind: { in: ['CALL', 'UPDATE'] } } }),
       this.prisma.aiSetup.count({ where: { createdAt: { gte: since } } }),
       this.prisma.signalDecision.count({ where: { userId, decidedAt: { gte: since } } }),

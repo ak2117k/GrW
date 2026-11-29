@@ -236,6 +236,18 @@ describe('ManagerRunnerService', () => {
     expect(m.repo.finishRun).toHaveBeenCalledWith('run1', expect.objectContaining({ summary: 'ok' }));
   });
 
+  it('news engine: a live-desk OPEN whose ref is a paper trade (refKind trade, a paper news lead) is stored as tradeId; others as before', async () => {
+    const live = make({ env: { DESK_MANAGER: 'live' }, text: reply(OPEN) });
+    live.actions.execute.mockResolvedValueOnce({ status: 'DONE', detail: 'news-lead paper', ref: 'trade-9', refKind: 'trade' });
+    await live.svc.runOnce(['cadence'], T0);
+    expect(live.repo.setDecisionResult).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ tradeId: 'trade-9' }));
+    expect((live.repo.setDecisionResult.mock.calls[0] as unknown[])[1]).not.toHaveProperty('orderRowId');
+    const plain = make({ env: { DESK_MANAGER: 'live' }, text: reply(OPEN) });
+    plain.actions.execute.mockResolvedValueOnce({ status: 'DONE', detail: 'live', ref: 'ord-1' });
+    await plain.svc.runOnce(['cadence'], T0);
+    expect(plain.repo.setDecisionResult).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ orderRowId: 'ord-1' }));
+  });
+
   it('an action that throws is stored FAILED and the rest still run', async () => {
     const m = make({ text: reply(EXIT, OPEN) });
     m.actions.execute.mockRejectedValueOnce(new Error('broker down'));

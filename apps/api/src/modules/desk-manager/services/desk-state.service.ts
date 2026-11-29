@@ -212,10 +212,12 @@ export class DeskStateService {
         .map(({ messageId: _id, ...v }) => v);
     }
     const pos = positions.value ?? [];
+    // I5: news leads never take an instrument slot or a lot pricing (shadow news must not displace real instruments).
+    const leadable = (proposals.value ?? []).filter((p) => p.kind !== 'news');
     const underlyings = pickUnderlyings(
       [
         pos.filter((p) => !isEquityLine(p.exchange)).map((p) => p.underlying),
-        [...(proposals.value ?? []).map((p) => p.underlying), ...(channelViews.value ?? []).map((v) => v.subject)],
+        [...leadable.map((p) => p.underlying), ...(channelViews.value ?? []).map((v) => v.subject)],
         (recentExits.value ?? []).map((e) => e.underlying),
         pos.filter((p) => isEquityLine(p.exchange)).map((p) => p.underlying),
       ],
@@ -237,7 +239,7 @@ export class DeskStateService {
     // Lots only for what can be OPENed or is held (final review item 8): an underlying with an open position, a
     // proposal or a channel view — not a recent-exit-only slot — so lot pricing never widens the hub's 30-slot watch.
     const actOn = new Set(
-      [...pos.map((p) => p.underlying), ...(proposals.value ?? []).map((p) => p.underlying), ...(channelViews.value ?? []).map((v) => v.subject)]
+      [...pos.map((p) => p.underlying), ...leadable.map((p) => p.underlying), ...(channelViews.value ?? []).map((v) => v.subject)]
         .map((u) => normaliseUnderlyingKey(u, names))
         .filter((k): k is string => !!k),
     );

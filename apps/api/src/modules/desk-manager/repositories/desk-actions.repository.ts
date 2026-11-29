@@ -4,6 +4,16 @@ import { mcxUnderlyingOf } from '@td/shared';
 import { contractsByTokens } from '../../../common/instruments/contract-by-token';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { istDayStart } from '../../signal-trader/domain/execution';
+import { PAPER_TRACKER_PREFIX } from '../../trade-sentinel/paper/paper-tracker';
+import { NEWS_PAPER_MODE } from '../domain/desk.types';
+
+/**
+ * Which entries a check counts (news engine, Task 7 C1): 'desk' = every manager entry except paper news-lead ones
+ * (they never count against the live caps); 'news-paper' = only paper news-lead entries (their own cap and
+ * one-per-underlying).
+ */
+export type EntryScope = 'desk' | 'news-paper';
+const modeWhere = (scope: EntryScope) => (scope === 'news-paper' ? { mode: NEWS_PAPER_MODE } : { mode: { not: NEWS_PAPER_MODE } });
 
 /** A desk_manager_pending_entries row as the actions read it. */
 export interface PendingEntryRow {
@@ -47,13 +57,14 @@ export class DeskActionsRepository {
     return this.prisma as any;
   }
 
-  /** Manager OPENs today (IST): pending or acted, the given decision excluded. */
-  async entriesToday(userId: string, now: Date, excludeDecisionId?: string): Promise<number> {
+  /** Manager OPENs today (IST): pending or acted, the given decision excluded, of the given scope. */
+  async entriesToday(userId: string, now: Date, excludeDecisionId?: string, scope: EntryScope = 'desk'): Promise<number> {
     return this.db.deskManagerPendingEntry.count({
       where: {
         userId,
         createdAt: { gte: istDayStart(now) },
         status: { in: ['PENDING', 'FILLED'] },
+        ...modeWhere(scope),
         ...(excludeDecisionId ? { decisionId: { not: excludeDecisionId } } : {}),
       },
     });
@@ -62,42 +73,54 @@ export class DeskActionsRepository {
   /**
    * Underlyings that already hold something, upper-case → what: the owner's open live trackers, live entries in
    * flight (signal / re-entry / manager), PENDING manager entries, and open manager paper trades.
+   * scope 'desk' leaves paper news-lead entries / trades out; 'news-paper' reads only those (C1).
    */
-  async busyUnderlyings(userId: string, now: Date, excludeDecisionId?: string): Promise<Map<string, string>> {
+  async busyUnderlyings(userId: string, now: Date, excludeDecisionId?: string, scope: EntryScope = 'desk'): Promise<Map<string, string>> {
     const out = new Map<string, string>();
     const add = (u: string | null | undefined, what: string) => {
       const k = up(u);
       if (k && !out.has(k)) out.set(k, what);
     };
-    const [trackers, orders, pending, filled] = await Promise.all([
-      this.db.tradeTracker.findMany({ where: { userId, status: 'OPEN', kind: 'POSITION' }, select: { id: true, symbol: true, exchange: true, token: true } }),
-      this.db.signalOrder.findMany({
-        where: { userId, createdAt: { gte: istDayStart(now) }, status: { in: IN_FLIGHT_ORDER_STATUSES } },
-        select: { id: true, tradingsymbol: true, exchange: true, token: true, source: true },
-      }),
+    const news = scope === 'news-paper';
+    const [trackers, orders, pending, filled, newsFilled] = await Promise.all([
+      news ? Promise.resolve([]) : this.db.tradeTracker.findMany({ where: { userId, status: 'OPEN', kind: 'POSITION' }, select: { id: true, symbol: true, exchange: true, token: true } }),
+      news
+        ? Promise.resolve([])
+        : this.db.signalOrder.findMany({
+            where: { userId, createdAt: { gte: istDayStart(now) }, status: { in: IN_FLIGHT_ORDER_STATUSES } },
+            select: { id: true, tradingsymbol: true, exchange: true, token: true, source: true },
+          }),
       this.db.deskManagerPendingEntry.findMany({
-        where: { userId, status: 'PENDING', ...(excludeDecisionId ? { decisionId: { not: excludeDecisionId } } : {}) },
+        where: { userId, status: 'PENDING', ...modeWhere(scope), ...(excludeDecisionId ? { decisionId: { not: excludeDecisionId } } : {}) },
         select: { decisionId: true, underlying: true },
       }),
       this.db.deskManagerPendingEntry.findMany({
-        where: { userId, status: 'FILLED', tradeId: { not: null }, createdAt: { gte: new Date(now.getTime() - 3 * 86_400_000) } },
+        where: { userId, status: 'FILLED', tradeId: { not: null }, createdAt: { gte: new Date(now.getTime() - 3 * 86_400_000) }, ...modeWhere(scope) },
         select: { underlying: true, tradeId: true },
       }),
+      // desk scope: a paper news-lead trade's paper tracker (if one exists) is not a desk position either.
+      news
+        ? Promise.resolve([])
+        : this.db.deskManagerPendingEntry.findMany({
+            where: { userId, status: 'FILLED', tradeId: { not: null }, createdAt: { gte: new Date(now.getTime() - 3 * 86_400_000) }, mode: NEWS_PAPER_MODE },
+            select: { tradeId: true },
+          }),
     ]);
+    const newsTrackers = new Set((newsFilled as Array<{ tradeId: string }>).map((r) => `${PAPER_TRACKER_PREFIX}${r.tradeId}`));
     const refs = [
-      ...(trackers as Array<{ id: string; symbol: string; exchange: string; token: string }>).map((t) => ({ exchange: t.exchange, token: t.token, symbol: t.symbol, what: `open position ${t.symbol} (tracker ${t.id})` })),
+      ...(trackers as Array<{ id: string; symbol: string; exchange: string; token: string }>).filter((t) => !newsTrackers.has(t.id)).map((t) => ({ exchange: t.exchange, token: t.token, symbol: t.symbol, what: `open position ${t.symbol} (tracker ${t.id})` })),
       ...(orders as Array<{ id: string; tradingsymbol: string; exchange: string; token: string; source: string | null }>).map((o) => ({ exchange: o.exchange, token: o.token, symbol: o.tradingsymbol, what: `${o.source ?? 'signal'} entry in flight ${o.tradingsymbol} (order ${o.id})` })),
     ];
     if (refs.length > 0) {
       const rows = await contractsByTokens(this.db, refs.map((r) => ({ exchange: r.exchange, token: r.token, symbol: r.symbol })));
       refs.forEach((r, i) => add(rows[i]?.name || nameOf(r.symbol), r.what));
     }
-    for (const p of pending as Array<{ decisionId: string; underlying: string }>) add(p.underlying, `pending manager entry (decision ${p.decisionId})`);
+    for (const p of pending as Array<{ decisionId: string; underlying: string }>) add(p.underlying, `pending ${news ? 'paper news-lead' : 'manager'} entry (decision ${p.decisionId})`);
     const paper = filled as Array<{ underlying: string; tradeId: string }>;
     if (paper.length > 0) {
       const open = (await this.db.trade.findMany({ where: { id: { in: paper.map((p) => p.tradeId) }, status: { in: ['OPEN', 'PARTIALLY_FILLED', 'PENDING'] } }, select: { id: true } })) as Array<{ id: string }>;
       const ids = new Set(open.map((t) => t.id));
-      for (const p of paper) if (ids.has(p.tradeId)) add(p.underlying, `open manager paper trade ${p.tradeId}`);
+      for (const p of paper) if (ids.has(p.tradeId)) add(p.underlying, `open ${news ? 'paper news-lead' : 'manager paper'} trade ${p.tradeId}`);
     }
     return out;
   }

@@ -47,3 +47,44 @@ describe('DeskActionsRepository.busyUnderlyings', () => {
     expect(where.createdAt.gte.toISOString()).toBe('2026-11-25T18:30:00.000Z');
   });
 });
+
+describe('DeskActionsRepository scopes (news engine C1: paper news leads never count against the live caps)', () => {
+  type Row = { decisionId: string; underlying: string; mode: string; status: string; tradeId: string | null; createdAt: Date };
+  const rows: Row[] = [
+    { decisionId: 'n1', underlying: 'NIFTY', mode: 'paper-news', status: 'FILLED', tradeId: 'pt1', createdAt: NOW },
+    { decisionId: 'n2', underlying: 'GOLD', mode: 'paper-news', status: 'PENDING', tradeId: null, createdAt: NOW },
+    { decisionId: 'm1', underlying: 'SENSEX', mode: 'live', status: 'PENDING', tradeId: null, createdAt: NOW },
+  ];
+  const matches = (r: Row, w: any) =>
+    r.status === w.status &&
+    (w.mode === undefined || (typeof w.mode === 'string' ? r.mode === w.mode : r.mode !== w.mode.not)) &&
+    (w.tradeId === undefined || r.tradeId !== null);
+  const countOf = (w: any) => rows.filter((r) => w.status.in.includes(r.status) && (typeof w.mode === 'string' ? r.mode === w.mode : r.mode !== w.mode.not)).length;
+  const prisma = () => ({
+    tradeTracker: { findMany: jest.fn(async () => [{ id: 'paper:pt1', symbol: 'NIFTY02DEC2626000CE', exchange: 'NFO', token: '502' }]) },
+    signalOrder: { findMany: jest.fn(async () => []) },
+    deskManagerPendingEntry: {
+      findMany: jest.fn(async (args: { where: any }) => rows.filter((r) => matches(r, args.where))),
+      count: jest.fn(async (args: { where: any }) => countOf(args.where)),
+    },
+    trade: { findMany: jest.fn(async () => [{ id: 'pt1' }]) },
+    instrument: { findMany: jest.fn(async () => [inst('502', 'NIFTY', 'NIFTY02DEC2626000CE')]) },
+  });
+
+  it('desk scope (default): paper news-lead rows, trades and their paper tracker are left out', async () => {
+    const p = prisma();
+    const repo = new DeskActionsRepository(p as never);
+    expect(await repo.entriesToday('u', NOW)).toBe(1);
+    expect([...(await repo.busyUnderlyings('u', NOW)).keys()]).toEqual(['SENSEX']);
+  });
+
+  it('news-paper scope: only the paper news-lead rows (own cap, own one-per-underlying)', async () => {
+    const p = prisma();
+    const repo = new DeskActionsRepository(p as never);
+    expect(await repo.entriesToday('u', NOW, undefined, 'news-paper')).toBe(2);
+    const busy = await repo.busyUnderlyings('u', NOW, undefined, 'news-paper');
+    expect([...busy.keys()].sort()).toEqual(['GOLD', 'NIFTY']);
+    expect(busy.get('NIFTY')).toContain('paper news-lead trade pt1');
+    expect(p.tradeTracker.findMany).not.toHaveBeenCalled();
+  });
+});

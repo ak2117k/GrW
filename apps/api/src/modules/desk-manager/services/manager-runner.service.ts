@@ -263,7 +263,8 @@ export class ManagerRunnerService implements DeskWakePort, OnModuleInit, OnModul
   /** Where an action's ref is stored: live OPEN → signal_orders row, shadow OPEN → trades row, EXIT/BOOK → ai_exit_executions. */
   private refsOf(d: ManagerDecision, r: ActionResult): { orderRowId?: string; tradeId?: string; execId?: string } {
     if (!r.ref) return {};
-    if (d.action === 'OPEN') return this.cfg.mode === 'live' ? { orderRowId: r.ref } : { tradeId: r.ref };
+    // refKind: a paper news-lead OPEN with the desk live is a trades row, not an order (news engine, Task 7).
+    if (d.action === 'OPEN') return (r.refKind ?? (this.cfg.mode === 'live' ? 'order' : 'trade')) === 'order' ? { orderRowId: r.ref } : { tradeId: r.ref };
     if (d.action === 'EXIT' || d.action === 'BOOK') return { execId: r.ref };
     return {};
   }

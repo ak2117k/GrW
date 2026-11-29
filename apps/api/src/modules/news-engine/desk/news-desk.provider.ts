@@ -100,6 +100,7 @@ export class NewsDeskProvider implements DeskNewsPort {
       kindState: e.kindState,
       corroboration: Number(e.view.corroboration?.independent ?? 0) || 0,
       eventAt: e.eventAt,
+      acts: newsLeadAct(this.mode, e.kindState),
     }));
     const out: DeskNewsBlock = { views, eventRisk: [] };
     const port = this.eventRisk;
@@ -147,6 +148,20 @@ export class NewsDeskProvider implements DeskNewsPort {
       });
   }
 
+  /**
+   * What an OPEN on this view's thread may do NOW (I3: re-read at act / fire time, never the packet's copy):
+   * NEWS_ENGINE mode × the kind's current state. Off, an unknown view or thread → context.
+   */
+  async actsNow(viewId: string): Promise<DeskNewsAct> {
+    if (!this.enabled()) return 'context';
+    const view = await this.repo.getView(viewId);
+    if (!view) return 'context';
+    const thread = await this.repo.getThread(view.threadId);
+    if (!thread) return 'context';
+    const status = await this.repo.kindStatus(thread.kind);
+    return newsLeadAct(this.mode, status.state);
+  }
+
   private snapshot(now: Date): Promise<Entry[]> {
     const at = now.getTime();
     if (this.memo && this.memo.at === at) return this.memo.snap;
@@ -160,7 +175,9 @@ export class NewsDeskProvider implements DeskNewsPort {
   private async read(now: Date): Promise<Entry[]> {
     const [threads, statuses] = await Promise.all([this.repo.openThreads(DESK_NEWS_THREADS_READ), this.repo.listKindStatus()]);
     const stateOf = new Map<NewsKind, NewsKindState>(statuses.map((s: NewsKindStatusRow) => [s.kind, s.state] as const));
-    const latest = await Promise.all(threads.map((t) => this.repo.latestView(t.id).then((v) => ({ t, v }))));
+    // One batched read (DISTINCT ON thread_id), never a call per thread.
+    const byThread = threads.length > 0 ? await this.repo.latestViews(threads.map((t) => t.id)) : new Map<string, NewsThreadViewRow>();
+    const latest = threads.map((t) => ({ t, v: byThread.get(t.id) ?? null }));
     const live = latest.filter((x): x is { t: NewsThreadRow; v: NewsThreadViewRow } => !!x.v && !x.v.backfilled && x.v.views.length > 0);
     const events = await this.eventStarts(live.map((x) => x.t.eventId).filter((id): id is string => !!id));
     const out: Entry[] = [];

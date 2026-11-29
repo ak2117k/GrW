@@ -365,6 +365,22 @@ export class NewsEngineRepository {
     return r ? toView(r) : null;
   }
 
+  /** Each thread's highest revision in ONE read (DISTINCT ON thread_id), keyed by thread id; threads with none are absent. */
+  async latestViews(threadIds: readonly string[]): Promise<Map<string, NewsThreadViewRow>> {
+    const ids = [...new Set(threadIds)].filter((id) => typeof id === 'string' && id.length > 0);
+    const out = new Map<string, NewsThreadViewRow>();
+    if (ids.length === 0) return out;
+    const rows: any[] = await this.db.$queryRaw(Prisma.sql`
+      SELECT DISTINCT ON (thread_id)
+             id, thread_id AS "threadId", revision, made_at AS "madeAt", trigger, model, backfilled, corroboration,
+             market, history, views, raw, first_due_at AS "firstDueAt", grades_complete AS "gradesComplete"
+        FROM news_thread_views
+       WHERE thread_id IN (${Prisma.join(ids)})
+       ORDER BY thread_id, revision DESC`);
+    for (const r of rows) out.set(r.threadId, toView(r));
+    return out;
+  }
+
   /** The thread's views, newest revision first. */
   async viewsOf(threadId: string, limit = LIST_LIMIT): Promise<NewsThreadViewRow[]> {
     const rows = await this.db.newsThreadView.findMany({ where: { threadId }, orderBy: { revision: 'desc' }, take: Math.min(limit, LIST_LIMIT) });

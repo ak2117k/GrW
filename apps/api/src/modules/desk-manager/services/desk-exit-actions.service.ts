@@ -12,10 +12,12 @@ import { TradeExecutionService } from '../../trade-engine/services/trade-executi
 import { isPaperTracker, tradeIdOf } from '../../trade-sentinel/paper/paper-tracker';
 import type { ManagerTrackerLookup } from '../../trade-sentinel/ports/manager-trackers.port';
 import { authorityLive } from '../domain/authority';
-import type { ActionContext, ActionResult, PositionView } from '../domain/desk.types';
+import { NEWS_LEAD_STRATEGY, type ActionContext, type ActionResult, type PositionView } from '../domain/desk.types';
 
 /** The paper trades the desk manager opens (Task 5's EntryEnginePaperService brand). */
 export const DESK_MANAGER_STRATEGY = 'DESK_MANAGER';
+/** The manager's own paper strategies: its shadow OPENs and its OPENs on paper-kind news leads (news engine, I2). */
+export const MANAGER_PAPER_STRATEGIES: ReadonlySet<string> = new Set([DESK_MANAGER_STRATEGY, NEWS_LEAD_STRATEGY]);
 /** The synthetic caller of a manager EXIT/BOOK (ManualExitService: the MANUAL trigger — no thesis gate, no AI cap). */
 export const DESK_MANAGER_CALLER_EMAIL = 'desk-manager';
 /** sentinel_verdicts.promptVersion / triggeredBy of a manager TIGHTEN (the trigger watch arms it, tighten-only). */
@@ -212,7 +214,7 @@ export class DeskExitActions implements ManagerTrackerLookup {
     try {
       const t = await this.prisma.trade.findUnique({ where: { id: tradeId }, select: { id: true, isPaperTrade: true, strategy: true, status: true } });
       if (!t) return refused(`NO_TRADE: paper trade ${tradeId} not found`);
-      if (!t.isPaperTrade || t.strategy !== DESK_MANAGER_STRATEGY) return refused(`NOT_MANAGER_PAPER: trade ${tradeId} is not a paper ${DESK_MANAGER_STRATEGY} trade`);
+      if (!t.isPaperTrade || !MANAGER_PAPER_STRATEGIES.has(String(t.strategy))) return refused(`NOT_MANAGER_PAPER: trade ${tradeId} is not a paper ${[...MANAGER_PAPER_STRATEGIES].join(' / ')} trade`);
       if (!OPEN_TRADE.has(String(t.status))) return refused(`TRADE_CLOSED: paper trade ${tradeId} is ${t.status}`);
       const closed = (await this.paper.closeTrade(tradeId, {
         exitReasonTag: tag,
@@ -231,7 +233,7 @@ export class DeskExitActions implements ManagerTrackerLookup {
   async isManagerTracker(trackerId: string): Promise<boolean> {
     if (isPaperTracker(trackerId)) {
       const t = await this.prisma.trade.findUnique({ where: { id: tradeIdOf(trackerId) }, select: { strategy: true } });
-      return t?.strategy === DESK_MANAGER_STRATEGY;
+      return MANAGER_PAPER_STRATEGIES.has(String(t?.strategy));
     }
     return (await this.prisma.signalOrder.count({ where: { trackerId, source: 'manager' } })) > 0;
   }

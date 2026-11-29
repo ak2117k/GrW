@@ -345,6 +345,24 @@ describe('channelViewsSince — position screenshots (fix 8 + review)', () => {
   });
 });
 
+describe('DeskStateRepository paper news-lead positions (news engine C1)', () => {
+  it('NEWS_LEAD paper trades are in the positions block labelled paper-news, with their OPEN decision from the entry row', async () => {
+    const p = { ...prismaMock(), deskManagerPendingEntry: { findMany: jest.fn(async () => [{ tradeId: 'tr5', decisionId: 'dec5' }]) } };
+    const entryTime = new Date('2026-11-26T05:00:00Z');
+    p.trade.findMany.mockResolvedValueOnce([
+      { id: 'tr9', quantity: 75, entryPrice: 90, pnl: null, entryTime, createdAt: entryTime, entryTags: ['desk-manager', 'desk-decision:dec9'], instrument: { symbol: 'NIFTY27NOV2624700CE', exchange: 'NFO', name: 'NIFTY' } },
+      { id: 'tr5', quantity: 30, entryPrice: 200, pnl: 100, entryTime, createdAt: entryTime, entryTags: ['news-lead', 'thread:th1'], instrument: { symbol: 'BANKNIFTY30DEC2659000PE', exchange: 'NFO', name: 'BANKNIFTY' } },
+    ]);
+    const rows = await new DeskStateRepository(p as never).openPositions('owner');
+    expect(rows.map((r) => [r.trackerId, r.origin, r.openDecisionId, r.paper])).toEqual([
+      ['paper:tr9', 'manager', 'dec9', true],
+      ['paper:tr5', 'paper-news', 'dec5', true],
+    ]);
+    const where = (p.trade.findMany.mock.calls[0] as unknown as [{ where: { entryTags: unknown } }])[0].where;
+    expect(where.entryTags).toEqual({ hasSome: ['desk-manager', 'news-lead'] });
+  });
+});
+
 describe('DeskStateRepository news leads (5th proposal source, news engine)', () => {
   const since = new Date(NOW.getTime() - 7200_000);
   const lead = { ref: 'news:v1:NIFTY', kind: 'news' as const, at: NOW.toISOString(), underlying: 'NIFTY', text: 'UP NIFTY', detail: { acts: 'context' } };
@@ -354,7 +372,7 @@ describe('DeskStateRepository news leads (5th proposal source, news engine)', ()
   };
 
   it('port absent or disabled: no news items and the port is never read (as before)', async () => {
-    const disabled = { enabled: () => false, leads: jest.fn(), block: jest.fn() };
+    const disabled = { enabled: () => false, leads: jest.fn(), block: jest.fn(), actsNow: jest.fn() };
     const a = await new DeskStateRepository(withEngine(prismaMock()) as never).proposalsSince('owner', since, NOW);
     const b = await new DeskStateRepository(withEngine(prismaMock()) as never, disabled).proposalsSince('owner', since, NOW);
     expect(b).toEqual(a);
@@ -362,7 +380,7 @@ describe('DeskStateRepository news leads (5th proposal source, news engine)', ()
   });
 
   it('enabled: the news leads join the other four sources (read with since / now)', async () => {
-    const news = { enabled: () => true, leads: jest.fn(async () => [lead]), block: jest.fn() };
+    const news = { enabled: () => true, leads: jest.fn(async () => [lead]), block: jest.fn(), actsNow: jest.fn() };
     const out = await new DeskStateRepository(withEngine(prismaMock()) as never, news).proposalsSince('owner', since, NOW);
     expect(out.map((x) => x.ref)).toEqual(['engine:e1', 'news:v1:NIFTY']);
     expect(news.leads).toHaveBeenCalledWith(since, NOW);
@@ -375,9 +393,10 @@ describe('DeskStateRepository news leads (5th proposal source, news engine)', ()
         throw new Error('news db down');
       }),
       block: jest.fn(),
+      actsNow: jest.fn(),
     };
     expect((await new DeskStateRepository(withEngine(prismaMock()) as never, failing).proposalsSince('owner', since, NOW)).map((x) => x.ref)).toEqual(['engine:e1']);
-    const slow = { enabled: () => true, leads: () => new Promise<never>(() => undefined), block: jest.fn() };
+    const slow = { enabled: () => true, leads: () => new Promise<never>(() => undefined), block: jest.fn(), actsNow: jest.fn() };
     const started = Date.now();
     expect((await new DeskStateRepository(withEngine(prismaMock()) as never, slow).proposalsSince('owner', since, NOW)).map((x) => x.ref)).toEqual(['engine:e1']);
     expect(Date.now() - started).toBeLessThan(2_900);

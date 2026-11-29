@@ -408,7 +408,7 @@ describe('DeskStateService news block (news engine, plan Task 7)', () => {
   it('Review Focus 5: 40 open threads → block present inside DESK_BLOCK_MS, top 8, the packet under PACKET_MAX_CHARS', async () => {
     const { NewsDeskProvider } = await import('../../news-engine/desk/news-desk.provider');
     const threads = Array.from({ length: 40 }, (_, i) => newsThread(i));
-    const nrepo = { openThreads: jest.fn(async () => threads), latestView: jest.fn(async (id: string) => newsView(id)), listKindStatus: jest.fn(async () => []) };
+    const nrepo = { openThreads: jest.fn(async () => threads), latestViews: jest.fn(async (ids: readonly string[]) => new Map(ids.map((id) => [id, newsView(id)] as const))), listKindStatus: jest.fn(async () => []) };
     const provider = new NewsDeskProvider('shadow', nrepo as never);
     const repo = repoMock({
       openPositions: jest.fn(async () => Array.from({ length: 10 }, (_, i) => pos(i))),
@@ -431,5 +431,17 @@ describe('DeskStateService news block (news engine, plan Task 7)', () => {
     expect(p.news).toEqual({ status: 'unavailable', reason: `timed out after ${DESK_BLOCK_MS} ms`, source: expect.stringMatching(/news_thread_views/) });
     for (const k of ['day', 'pnl', 'guard', 'positions', 'proposals', 'instruments', 'health', 'memory'] as const) expect(p[k].status).toBe('present');
     expect(p.health.value?.failedBlocks.join(' ')).toMatch(/news: timed out/);
+  });
+
+  it('I5: news-lead underlyings never take an instrument slot or a lot pricing', async () => {
+    const lead = (u: string): Proposal => ({ ref: `news:v:${u}`, kind: 'news', at: NOW.toISOString(), underlying: u, text: 'x', detail: { acts: 'context' } });
+    const repo = repoMock({
+      proposalsSince: jest.fn(async () => [lead('RELIANCE'), lead('HDFCBANK'), proposal(1)]),
+    });
+    const news = { enabled: () => true, block: async () => ({ views: [], eventRisk: [] }), leads: async () => [], actsNow: async () => 'context' as const };
+    const p = await withNews(repo, news).build('owner', NOW, cfg);
+    expect((p.proposals.value ?? []).filter((x) => x.kind === 'news')).toHaveLength(2);
+    expect(Object.keys(p.instruments.value ?? {})).toEqual(['NIFTY']);
+    expect(Object.keys(p.funds?.value?.lots ?? {})).not.toContain('RELIANCE');
   });
 });

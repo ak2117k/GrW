@@ -126,15 +126,22 @@ export interface CodeFixStatusResponse {
  * own character class), so a long `aaaa…` / `a-a-a…` run is scanned once, not once per position; no quantified group
  * overlaps the next token. Input is also cut to 4×max before any regex runs.
  */
-const SECRET_NAMES = String.raw`[\w-]*?(?:token|key)|secret|password|passwd|pwd|totp|pin|client_?code|authorization`;
 /**
- * name (starting at a word run), an optional (escaped) closing quote, `=`/`:`, an optional auth scheme, then the
- * WHOLE value: an escaped `\"…\"`, a `"…"` or `'…'` with spaces, or a bare run.
+ * One lazy prefix from the start of a `[\w-]` run, ending in a secret word: `--password`, `DB-PASSWORD`,
+ * `client_secret`, `userpin`, `x-api-key`, `clientCode`… The prefix is anchored on the run start by the lookbehind,
+ * so a run is walked once (each lazy step tries a fixed set of words), not once per position.
+ */
+const SECRET_NAMES = String.raw`[\w-]*?(?:token|key|secret|password|passwd|pwd|totp|pin|client_?code|authorization)`;
+/**
+ * name, an optional (escaped) closing quote, `=`/`:`, an optional auth scheme, then the WHOLE value: an escaped
+ * `\"…\"`, a `"…"` or `'…'` with spaces — an unterminated quote runs to the end — or a bare run.
  */
 const KEY_VALUE = new RegExp(
-  String.raw`(?<![\w-])(${SECRET_NAMES})((?:\\?["'])?\s*[=:]\s*)(?:(?:Basic|Bearer|Token)\s+)?(\\"[^"\\]*\\"|"[^"]*"|'[^']*'|[^\s&"',;}]+)`,
+  String.raw`(?<![\w-])(${SECRET_NAMES})((?:\\?["'])?\s*[=:]\s*)(?:(?:Basic|Bearer|Token)\s+)?(\\"[^"\\]*\\"|"[^"]*"?|'[^']*'?|[^\s&"',;}]+)`,
   'gi',
 );
+/** Telegram bot token, e.g. in an api.telegram.org URL: `bot<id>:<secret>`. */
+const BOT_TOKEN = /(?<![A-Za-z0-9])bot\d{6,}:[A-Za-z0-9_-]{30,}/g;
 const BASIC_AUTH = /\bBasic\s+[A-Za-z0-9+/]{8,}={0,2}/g;
 const EMAIL = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
 /** 10+ digits in a row (phones, account numbers, order ids). */
@@ -168,6 +175,7 @@ function maskValue(v: string): string {
 export function redactForWorker(text: unknown, max = TEXT_MAX): string {
   try {
     const s = redactSecretsInText(redactBrokerLogLine(String(text ?? '').slice(0, 4 * max)))
+      .replace(BOT_TOKEN, 'bot<redacted>')
       .replace(KEY_VALUE, (_m, k: string, sep: string, v: string) => `${k}${sep}${maskValue(v)}`)
       .replace(BASIC_AUTH, 'Basic <redacted>')
       .replace(EMAIL, '<email>')

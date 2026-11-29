@@ -363,6 +363,29 @@ describe('CodeFixQueueController', () => {
       const r = redactForWorker('clientcode=A123 client_code: B456 {"clientCode":"C789"} {\\"clientcode\\":\\"D012\\"}');
       expect(r).not.toMatch(/A123|B456|C789|D012/);
     });
+    it.each([
+      ['--password=hunter2', 'hunter2'],
+      ['run --pin=1234', '1234'],
+      ['--pwd=xsecretval', 'xsecretval'],
+      ['DB-PASSWORD=xsecretval', 'xsecretval'],
+      ['user-secret=abc', 'abc'],
+      ['-totp=123456', '123456'],
+      ['client_secret=xsecretval', 'xsecretval'],
+      ['APP_PASSWORD=xsecretval', 'xsecretval'],
+      ['db_password=xsecretval', 'xsecretval'],
+      ['userpin=1234', '1234'],
+      ['mypassword=xsecretval', 'xsecretval'],
+      ['unterminated password="abc def', 'abc def'],
+    ])('masks a prefixed / unterminated secret: %s', (input, secret) => {
+      const r = redactForWorker(input);
+      expect(r).not.toContain(secret);
+      expect(r).toContain('<redacted>');
+    });
+    it('masks a Telegram bot token', () => {
+      const r = redactForWorker('GET https://api.telegram.org/bot1234567890:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw_x/sendMessage');
+      expect(r).not.toContain('AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw_x');
+      expect(r).not.toContain('1234567890');
+    });
     it('masks Authorization: Basic … and full quoted values with spaces', () => {
       const r = redactForWorker('Authorization: Basic dXNlcjpwYXNz password="my secret phrase" {"api_key": "k one two"} secret=\'a b c\' end');
       expect(r).not.toMatch(/dXNlcjpwYXNz|my secret phrase|phrase|k one two|a b c/);

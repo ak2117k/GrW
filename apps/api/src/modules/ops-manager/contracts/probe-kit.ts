@@ -6,6 +6,7 @@
  * lets the contract spec route a mocked `$queryRaw` to the right fixture.
  */
 import type { ProbeResult, Severity } from '../domain/ops.types';
+import { RERUN_JOBS } from '../repairs/rerun-job';
 
 export const MIN_MS = 60_000;
 export const HOUR_MS = 60 * MIN_MS;
@@ -49,16 +50,22 @@ export function iso(at: Date | null): string | null {
 }
 
 /**
- * `job_runs.jobName` of the jobs contracts and repairs name. Existing registered names where the job
- * already has one (JobRunnerService name or the @Cron `name` option); otherwise the `Class.method` name
- * the cron recorder (Task 5) gives it.
+ * The jobs contracts name, by Task 4's alias (the `rerun-job:<alias>` repair id). Each alias maps to the
+ * `job_runs.jobName` candidates it may be recorded under — Task 4's RERUN_JOBS map (registered name,
+ * then the cron recorder's `Class.method`), so a contract reads exactly the rows its repair re-runs.
  */
-export const JOB_NAMES = Object.freeze({
-  hubCandleFixup: 'hub-candle-fixup',
-  oiHistoryBackfill: 'oi-history-backfill',
-  selfReview: 'self-review',
-  /** systemd grw-mbm-export on the VPS (scripts/ops/mbm-export.sh) — the host script must record it. */
-  mbmExport: 'mbm-export',
-  billingSweep: 'BillingSweepService.runDailySweep',
-  instrumentMasterRefresh: 'InstrumentMasterRefreshCron.refreshDaily',
+export const JOB_CANDIDATES: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  ...RERUN_JOBS,
+  /** @Cron name option on SelfReviewCron (not re-runnable as a job; its repair is rerun-self-review-stage). */
+  'self-review': ['self-review'],
 });
+
+/** The candidate jobNames of an alias (the alias itself when unknown). */
+export function jobCandidates(alias: string): string[] {
+  return [...(JOB_CANDIDATES[alias] ?? [alias])];
+}
+
+/** The repair id that re-runs `alias` (must be one of Task 4's REPAIR_IDS). */
+export function rerunJobId(alias: keyof typeof RERUN_JOBS | string): string {
+  return `rerun-job:${alias}`;
+}

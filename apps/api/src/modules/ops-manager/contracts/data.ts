@@ -3,25 +3,44 @@
  * trading decision reads (seeded from docs/reviews/2026-11-29-full-check/data.md).
  */
 import { Prisma } from '@prisma/client';
+import { futureExchangeFor, parseLineFutures } from '../../market-hub/hub-lines';
 import { INDEX_UNDERLYINGS } from '../../market-hub/underlying';
+import { liveSessionClock } from '../../trade-sentinel/overnight/overnight-calendar';
 import type { HealthContract, ProbeDeps, ProbeResult } from '../domain/ops.types';
-import { DAY_MS, HOUR_MS, JOB_NAMES, MIN_MS, REALERT_MIN, ageMin, asDate, asNum, green, iso, red } from './probe-kit';
+import { DAY_MS, HOUR_MS, MIN_MS, REALERT_MIN, ageMin, asDate, asNum, green, iso, red, rerunJobId } from './probe-kit';
 import { istMidnight, istYmd, lastDueTradingDay, minutesSinceOpen } from './window';
 
 /** Index lines the hub pins for the whole session (always subscribed, not on demand). */
 export const PINNED_INDEX_NAMES = ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'SENSEX'] as const;
 /** Index underlyings that are tradable but only pinned on demand; they must still have stored bars. */
 export const ON_DEMAND_INDEX_NAMES = ['MIDCPNIFTY', 'BANKEX'] as const;
-/** MCX underlyings whose near-month FUT line is pinned. */
-export const MCX_PINNED_NAMES = ['CRUDEOIL', 'CRUDEOILM', 'GOLD', 'SILVER', 'NATURALGAS', 'COPPER'] as const;
+/**
+ * MCX names the hub pins as line futures: the SAME parse the hub uses (HUB_LINE_FUTURES, else its default
+ * list), read when this module loads. COPPER is a line only when configured.
+ */
+export function mcxLineNames(raw: string | undefined = process.env.HUB_LINE_FUTURES): string[] {
+  return parseLineFutures(raw).filter((n) => futureExchangeFor(n) === 'MCX');
+}
+/** MCX underlyings the app trades options on (chain capture is checked whether or not they are lines). */
+export const MCX_CHAIN_NAMES = ['CRUDEOIL', 'CRUDEOILM', 'GOLD', 'SILVER', 'NATURALGAS', 'COPPER'] as const;
+type Venue = 'NSE' | 'BSE' | 'MCX';
 /** Underlyings the app trades options on: their chain (oi_snapshots) must be captured in session. */
-export const CHAIN_UNDERLYINGS: ReadonlyArray<{ name: string; venue: 'NSE' | 'MCX' }> = [
-  ...['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX', 'BANKEX'].map((name) => ({ name, venue: 'NSE' as const })),
-  ...MCX_PINNED_NAMES.map((name) => ({ name, venue: 'MCX' as const })),
+export const CHAIN_UNDERLYINGS: ReadonlyArray<{ name: string; venue: Venue }> = [
+  ...['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY'].map((name) => ({ name, venue: 'NSE' as const })),
+  ...['SENSEX', 'BANKEX'].map((name) => ({ name, venue: 'BSE' as const })),
+  ...MCX_CHAIN_NAMES.map((name) => ({ name, venue: 'MCX' as const })),
 ];
 
-/** In-session candles_1m staleness limit (brief: ≤ 3 min). */
-export const CANDLE_STALE_MAX_MIN = 3;
+/**
+ * BSE has no ContractWindow of its own: SENSEX/BANKEX contracts ride 'nse-session' and their probe is GREEN
+ * (not judged) while BSE itself is closed — the clock keeps BSE's own holiday list.
+ */
+function bseClosed(venue: Venue, now: Date): boolean {
+  return venue === 'BSE' && !liveSessionClock().isOpen('BSE', now);
+}
+
+/** In-session candles_1m staleness limit (review round 1: 5 min). */
+export const CANDLE_STALE_MAX_MIN = 5;
 /** First minutes after a venue opens in which the first bars may still be landing. */
 export const CANDLE_OPEN_GRACE_MIN = 5;
 /** In-session option-chain snapshot age limit (brief: ≤ 10 min). */
@@ -51,10 +70,11 @@ function indexRef(name: string): { exchange: string; token: string } {
 
 // ---------------------------------------------------------------- candles_1m freshness
 
-function staleness(now: Date, last: Date | null, token: string | null, venue: string, grace: number): ProbeResult {
+function staleness(now: Date, last: Date | null, exchange: string, token: string | null, venue: Venue, grace: number): ProbeResult {
   const since = minutesSinceOpen(venue, now);
   const stale = ageMin(last, now);
-  const numbers = { token, lastBarAt: iso(last), staleMin: stale, maxMin: CANDLE_STALE_MAX_MIN, minSinceOpen: since };
+  const numbers = { exchange, token, lastBarAt: iso(last), staleMin: stale, maxMin: CANDLE_STALE_MAX_MIN, minSinceOpen: since };
+  if (bseClosed(venue, now)) return green(numbers, 'BSE closed — not judged');
   if (since !== null && since < grace) return green(numbers, `${venue} opened ${since} min ago — warming up`);
   if (stale === null) return red(numbers, `no candles_1m bar in the last 24 h for token ${token}`);
   return stale <= CANDLE_STALE_MAX_MIN
@@ -64,7 +84,7 @@ function staleness(now: Date, last: Date | null, token: string | null, venue: st
 
 function indexFreshness(name: string): HealthContract {
   const ref = indexRef(name);
-  const venue = ref.exchange === 'BSE' ? 'BSE' : 'NSE';
+  const venue: Venue = ref.exchange === 'BSE' ? 'BSE' : 'NSE';
   return {
     id: `data.candles-1m-fresh.${name}`,
     module: 'market-hub',
@@ -80,7 +100,7 @@ function indexFreshness(name: string): HealthContract {
         /* ops:candles-1m-index */
         SELECT max(ts) AS last FROM "candles_1m"
         WHERE exchange = ${ref.exchange} AND token = ${ref.token} AND ts >= ${since}`;
-      return staleness(now, asDate(rows[0]?.last), ref.token, venue, CANDLE_OPEN_GRACE_MIN);
+      return staleness(now, asDate(rows[0]?.last), ref.exchange, ref.token, venue, CANDLE_OPEN_GRACE_MIN);
     },
   };
 }
@@ -108,7 +128,7 @@ function mcxFreshness(name: string): HealthContract {
             WHERE i.exchange = 'MCX' AND i.name = ${name} AND i."isActive" AND i.symbol LIKE '%FUT'
               AND i.expiry >= ${today})
         GROUP BY c.token ORDER BY last DESC LIMIT 1`;
-      return staleness(now, asDate(rows[0]?.last), rows[0]?.token ?? null, 'MCX', CANDLE_OPEN_GRACE_MIN);
+      return staleness(now, asDate(rows[0]?.last), 'MCX', rows[0]?.token ?? null, 'MCX', CANDLE_OPEN_GRACE_MIN);
     },
   };
 }
@@ -153,7 +173,7 @@ function hubFixupTable(table: 'candles_1d' | 'candles_1h'): HealthContract {
     when: 'always',
     severity: 'DATA',
     realertMin: REALERT_MIN.DATA,
-    repairs: [`rerun-job:${JOB_NAMES.hubCandleFixup}`],
+    repairs: [rerunJobId('hub-candle-fixup')],
     async probe({ prisma, now }: ProbeDeps) {
       const day = lastDueTradingDay(now, FIXUP_DUE_MIN);
       if (!day) return green({ expectedDay: null }, 'no trading day due');
@@ -222,7 +242,7 @@ const legacyDaily: HealthContract = {
 
 // ---------------------------------------------------------------- option chain capture
 
-function chainFreshness(name: string, venue: 'NSE' | 'MCX'): HealthContract {
+function chainFreshness(name: string, venue: Venue): HealthContract {
   return {
     id: `data.option-chain-fresh.${name}`,
     module: 'options-chain',
@@ -233,6 +253,7 @@ function chainFreshness(name: string, venue: 'NSE' | 'MCX'): HealthContract {
     realertMin: REALERT_MIN.DATA,
     repairs: [],
     async probe({ prisma, now }: ProbeDeps) {
+      if (bseClosed(venue, now)) return green({ venue }, 'BSE closed — not judged');
       const open = minutesSinceOpen(venue, now);
       const since = new Date(now.getTime() - CHAIN_LOOKBACK_MS);
       if (open !== null && open < CHAIN_OPEN_GRACE_MIN) {
@@ -254,6 +275,10 @@ function chainFreshness(name: string, venue: 'NSE' | 'MCX'): HealthContract {
   };
 }
 
+/** nifty_oi_history is a 1.7 M-row table: its probe result is reused for this long (per prisma client). */
+export const OI_HISTORY_CACHE_MS = 30 * MIN_MS;
+const oiHistoryCache = new WeakMap<object, { at: number; result: ProbeResult }>();
+
 /** nifty_oi_history (MBM OI features): the nightly backfill brought the last trading day in. */
 const oiHistory: HealthContract = {
   id: 'data.nifty-oi-history-current',
@@ -263,8 +288,17 @@ const oiHistory: HealthContract = {
   when: 'always',
   severity: 'DATA',
   realertMin: REALERT_MIN.DATA,
-  repairs: [`rerun-job:${JOB_NAMES.oiHistoryBackfill}`],
+  repairs: [rerunJobId('oi-history-backfill')],
   async probe({ prisma, now }: ProbeDeps) {
+    const hit = oiHistoryCache.get(prisma);
+    if (hit && now.getTime() - hit.at >= 0 && now.getTime() - hit.at < OI_HISTORY_CACHE_MS) return hit.result;
+    const result = await probeOiHistory(prisma, now);
+    oiHistoryCache.set(prisma, { at: now.getTime(), result });
+    return result;
+  },
+};
+
+async function probeOiHistory(prisma: ProbeDeps['prisma'], now: Date): Promise<ProbeResult> {
     const day = lastDueTradingDay(now, OI_HISTORY_DUE_MIN);
     if (!day) return green({ expectedDay: null }, 'no trading day due');
     const dayStart = istMidnight(day);
@@ -279,8 +313,7 @@ const oiHistory: HealthContract = {
     return last && last.getTime() >= dayStart.getTime()
       ? green(numbers, `current to ${iso(last)}`)
       : red(numbers, `nifty_oi_history newest ${iso(last) ?? 'none in 5 d'}, expected rows on ${day}`);
-  },
-};
+}
 
 /** MBM shadow (move-size model): predictions written for the last trading day. */
 const mbmPredictions: HealthContract = {
@@ -369,7 +402,7 @@ const newsSentiment: HealthContract = {
 
 export const DATA_CONTRACTS: HealthContract[] = [
   ...PINNED_INDEX_NAMES.map(indexFreshness),
-  ...MCX_PINNED_NAMES.map(mcxFreshness),
+  ...mcxLineNames().map(mcxFreshness),
   ...ON_DEMAND_INDEX_NAMES.map(onDemandStored),
   hubFixupTable('candles_1d'),
   hubFixupTable('candles_1h'),

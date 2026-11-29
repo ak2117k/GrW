@@ -4,6 +4,7 @@
  */
 import { parseDeskManagerConfig } from '../../desk-manager/desk-manager.config';
 import { isHeld } from '../../sentinel-executor/domain/guards';
+import { isAgentLookRow } from '../../trade-sentinel/services/alarm-look';
 import type { HealthContract, ProbeDeps } from '../domain/ops.types';
 import { DAY_MS, HOUR_MS, MIN_MS, REALERT_MIN, ageMin, asDate, asNum, green, iso, red } from './probe-kit';
 import { istMidnight, istMinutes, istYmd, minutesSinceAnyOpen, minutesSinceOpen } from './window';
@@ -12,8 +13,21 @@ import { istMidnight, istMinutes, istYmd, minutesSinceAnyOpen, minutesSinceOpen 
 export const DESK_RUN_MAX_GAP_MIN = 15;
 /** A desk run unfinished for longer than this is stuck (brief: 60 min). */
 export const DESK_RUN_STUCK_MIN = 60;
-/** Live, non-held positions get a sentinel look at least this often (brief: ≤ 10 min). */
-export const SENTINEL_LOOK_MAX_GAP_MIN = 10;
+/** Slack on top of SENTINEL_LIVE_MAX_GAP_MIN before a missing look is a breach (one cycle + a judge call). */
+export const SENTINEL_LOOK_SLACK_MIN = 3;
+
+/**
+ * SENTINEL_LIVE_MAX_GAP_MIN as the sentinel reads it (trade-sentinel/services/judge-gate.ts nonNegative:
+ * default 10, 0 = off, garbage = default). Returns null when the forced live look is off.
+ */
+export function sentinelLiveMaxGapMin(raw: string | undefined = process.env.SENTINEL_LIVE_MAX_GAP_MIN): number | null {
+  let n = 10;
+  if (raw !== undefined && raw.trim() !== '') {
+    const v = Number(raw);
+    if (Number.isFinite(v) && v >= 0) n = v;
+  }
+  return n === 0 ? null : n;
+}
 /** NSE-session silence on every channel longer than this = the reader is not receiving (11-27 max gap: 40 min). */
 export const TELEGRAM_SILENCE_MAX_MIN = 90;
 /** A stored telegram post must be classified within this long. */
@@ -36,30 +50,41 @@ const deskRunRecent: HealthContract = {
   when: 'any-venue',
   severity: 'TRADING',
   realertMin: REALERT_MIN.TRADING,
-  repairs: ['mark-stuck-desk-run'],
+  repairs: [],
   async probe({ prisma, now }: ProbeDeps) {
-    const mode = deskMode();
+    const cfg = parseDeskManagerConfig(process.env);
+    const mode = cfg.mode;
     if (mode === 'off') return green({ mode }, 'DESK_MANAGER=off — not expected to run');
     const open = minutesSinceAnyOpen(now);
     // The first run of the day lands after the first closed 15 m bar; allow two bars.
     if (open !== null && open < 2 * DESK_RUN_MAX_GAP_MIN) return green({ mode, minSinceOpen: open }, 'venue just opened — warming up');
     const since = new Date(now.getTime() - 2 * HOUR_MS);
-    const rows = await prisma.$queryRaw<Array<{ last: unknown; started: unknown; errors: unknown }>>`
+    const today = istMidnight(istYmd(now));
+    const from = new Date(Math.min(since.getTime(), today.getTime()));
+    // aiRunsToday = the runner's own cap counter (desk-manager.repository countAiCallsSince: runs today with ai_ms).
+    const rows = await prisma.$queryRaw<Array<{ last: unknown; started: unknown; errors: unknown; aiRunsToday: unknown }>>`
       /* ops:desk-run-recent */
-      SELECT max(finished_at) FILTER (WHERE error IS NULL) AS last,
-             count(*) AS started,
-             count(*) FILTER (WHERE error IS NOT NULL) AS errors
-      FROM "desk_manager_runs" WHERE started_at >= ${since}`;
+      SELECT max(finished_at) FILTER (WHERE error IS NULL AND started_at >= ${since}) AS last,
+             count(*) FILTER (WHERE started_at >= ${since}) AS started,
+             count(*) FILTER (WHERE error IS NOT NULL AND started_at >= ${since}) AS errors,
+             count(*) FILTER (WHERE started_at >= ${today} AND ai_ms IS NOT NULL) AS "aiRunsToday"
+      FROM "desk_manager_runs" WHERE started_at >= ${from}`;
     const last = asDate(rows[0]?.last);
     const gap = ageMin(last, now);
+    const aiRunsToday = asNum(rows[0]?.aiRunsToday);
     const numbers = {
       mode,
+      aiRunsToday,
+      maxCalls: cfg.maxCalls,
       lastCompletedAt: iso(last),
       gapMin: gap,
       maxMin: DESK_RUN_MAX_GAP_MIN,
       runs2h: asNum(rows[0]?.started),
       errors2h: asNum(rows[0]?.errors),
     };
+    if (aiRunsToday >= cfg.maxCalls) {
+      return green(numbers, `desk hit its daily cap (${aiRunsToday}/${cfg.maxCalls} AI runs) — stopped by design`);
+    }
     return gap !== null && gap <= DESK_RUN_MAX_GAP_MIN
       ? green(numbers, `last completed run ${gap} min ago`)
       : red(numbers, `no completed desk run for ${gap ?? '> 120'} min while a venue is open`);
@@ -109,13 +134,21 @@ const levelBooks: HealthContract = {
             ORDER BY started_at DESC LIMIT 1) r,
            jsonb_each(CASE WHEN jsonb_typeof(r.packet->'instruments'->'value') = 'object'
                            THEN r.packet->'instruments'->'value' ELSE '{}'::jsonb END) k`;
-    if (rows.length === 0) return green({ underlyings: 0 }, 'no desk packet in 30 min (trading.desk-run-recent covers absence)');
+    if (rows.length === 0) {
+      const mode = deskMode();
+      const empty = { mode, underlyingCount: 0, missingCount: 0, underlyings: null, missing: null };
+      return mode === 'off'
+        ? green(empty, 'DESK_MANAGER=off — no desk packet to read')
+        : red(empty, 'no desk packet in 30 min while a venue is open — level books cannot be checked');
+    }
+    const names = rows.map((r) => String(r.underlying));
     const missing = rows.filter((r) => asNum(r.levels) === 0).map((r) => String(r.underlying));
     const numbers = {
       packetAt: iso(asDate(rows[0].startedAt)),
-      underlyings: rows.length,
-      missing: missing.length,
-      missingUnderlyings: missing.join(',') || null,
+      underlyingCount: rows.length,
+      underlyings: names.join(','),
+      missingCount: missing.length,
+      missing: missing.join(',') || null,
     };
     return missing.length === 0
       ? green(numbers, `${rows.length} packet underlyings all have levels`)
@@ -131,20 +164,35 @@ const sentinelCadence: HealthContract = {
   id: 'trading.sentinel-look-cadence',
   module: 'trade-sentinel',
   files: ['apps/api/src/modules/trade-sentinel/services/sentinel-cycle.service.ts'],
-  purpose: `every live, non-held open position gets a sentinel look at least every ${SENTINEL_LOOK_MAX_GAP_MIN} min while its venue is open`,
+  purpose: `every live, non-held open position gets an agent sentinel look within SENTINEL_LIVE_MAX_GAP_MIN + ${SENTINEL_LOOK_SLACK_MIN} min while its venue is open`,
   when: 'any-venue',
   severity: 'TRADING',
   realertMin: REALERT_MIN.TRADING,
   repairs: [],
   async probe({ prisma, now }: ProbeDeps) {
+    const gapMin = sentinelLiveMaxGapMin();
+    if (gapMin === null) return green({ liveMaxGapMin: 0 }, 'SENTINEL_LIVE_MAX_GAP_MIN=0 — forced live looks are off');
+    const maxMin = gapMin + SENTINEL_LOOK_SLACK_MIN;
     const since = new Date(now.getTime() - DAY_MS);
-    const rows = await prisma.$queryRaw<Array<{ id: string; symbol: string; exchange: string; entryTime: unknown; lastLook: unknown }>>`
+    // Newest verdict per (tracker, stamp); which stamps are agent looks is decided by isAgentLookRow below.
+    const raw = await prisma.$queryRaw<
+      Array<{ id: string; symbol: string; exchange: string; entryTime: unknown; promptVersion: string | null; last: unknown }>
+    >`
       /* ops:sentinel-cadence */
-      SELECT t.id, t.symbol, t.exchange, t."entryTime", max(v."createdAt") AS "lastLook"
+      SELECT t.id, t.symbol, t.exchange, t."entryTime", v."promptVersion", max(v."createdAt") AS last
       FROM "trade_trackers" t
       LEFT JOIN "sentinel_verdicts" v ON v."trackerId" = t.id AND v."createdAt" >= ${since}
       WHERE t.status = 'OPEN' AND t.kind = 'POSITION' AND t.exchange IN ('NFO', 'BFO', 'MCX')
-      GROUP BY t.id, t.symbol, t.exchange, t."entryTime"`;
+      GROUP BY t.id, t.symbol, t.exchange, t."entryTime", v."promptVersion"`;
+    const byTracker = new Map<string, { id: string; symbol: string; exchange: string; entryTime: unknown; lastLook: Date | null }>();
+    for (const r of raw) {
+      const cur = byTracker.get(r.id) ?? { id: r.id, symbol: r.symbol, exchange: r.exchange, entryTime: r.entryTime, lastLook: null };
+      const at = asDate(r.last);
+      // A LEFT JOIN miss has last = null; rule:/desk-manager/signal-trader stamps are not agent looks.
+      if (at && isAgentLookRow({ promptVersion: r.promptVersion }) && (!cur.lastLook || at > cur.lastLook)) cur.lastLook = at;
+      byTracker.set(r.id, cur);
+    }
+    const rows = [...byTracker.values()];
     const hold = String(process.env.AI_AUTO_EXIT_HOLD ?? '')
       .split(',')
       .map((s) => s.trim().toUpperCase())
@@ -164,9 +212,9 @@ const sentinelCadence: HealthContract = {
       if (sinceOpen === null) continue; // its venue is closed now
       watched++;
       const openedAt = todayMidnight + (istMinutes(now) - sinceOpen) * MIN_MS;
-      const ref = Math.max(asDate(r.lastLook)?.getTime() ?? 0, asDate(r.entryTime)?.getTime() ?? 0, openedAt);
+      const ref = Math.max(r.lastLook?.getTime() ?? 0, asDate(r.entryTime)?.getTime() ?? 0, openedAt);
       const gap = Math.round(((now.getTime() - ref) / MIN_MS) * 10) / 10;
-      if (gap > SENTINEL_LOOK_MAX_GAP_MIN) late.push({ symbol: r.symbol, gap });
+      if (gap > maxMin) late.push({ symbol: r.symbol, gap });
     }
     late.sort((a, b) => b.gap - a.gap);
     const numbers = {
@@ -176,11 +224,11 @@ const sentinelCadence: HealthContract = {
       late: late.length,
       worstGapMin: late[0]?.gap ?? 0,
       worstSymbol: late[0]?.symbol ?? null,
-      maxMin: SENTINEL_LOOK_MAX_GAP_MIN,
+      maxMin,
     };
     return late.length === 0
-      ? green(numbers, `${watched} live position(s) looked at within ${SENTINEL_LOOK_MAX_GAP_MIN} min`)
-      : red(numbers, `${late.length} live position(s) without a sentinel look for > ${SENTINEL_LOOK_MAX_GAP_MIN} min: ${late.map((l) => `${l.symbol} ${l.gap}m`).join(', ')}`);
+      ? green(numbers, `${watched} live position(s) looked at within ${maxMin} min`)
+      : red(numbers, `${late.length} live position(s) without an agent sentinel look for > ${maxMin} min: ${late.map((l) => `${l.symbol} ${l.gap}m`).join(', ')}`);
   },
 };
 
@@ -190,7 +238,7 @@ const exitDailyCap: HealthContract = {
   module: 'sentinel-executor',
   files: ['apps/api/src/modules/sentinel-executor/domain/guards.ts', 'apps/api/src/modules/sentinel-executor/domain/auto-exit.config.ts'],
   purpose: 'no AI exit skipped by the daily cap today (ai_exit_executions SKIPPED reason DAILY_CAP = 0)',
-  when: 'always',
+  when: 'any-venue',
   severity: 'TRADING',
   realertMin: REALERT_MIN.TRADING,
   repairs: [],

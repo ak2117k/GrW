@@ -4,6 +4,8 @@
  * and belong to the host watchdog (Task 9), not here.
  */
 import type { HealthContract, ProbeDeps } from '../domain/ops.types';
+import { MCX_HOLIDAYS } from '../../market-data/services/mcx-holidays';
+import { liveSessionClock } from '../../trade-sentinel/overnight/overnight-calendar';
 import { DAY_MS, HOUR_MS, REALERT_MIN, asDate, asNum, green, iso, red } from './probe-kit';
 
 /** ai_calls failure-rate limit per job over 1 h (brief: < 10 %). */
@@ -11,7 +13,7 @@ export const AI_FAILURE_RATE_MAX = 0.1;
 /** Fewer calls than this in the hour is too small a sample to judge a rate. */
 export const AI_FAILURE_MIN_CALLS = 5;
 
-type AiJobRow = { job: string; calls: unknown; errors: unknown; lastError: string | null };
+type AiJobRow = { job: string; calls: unknown; errors: unknown; maxErrorClass: string | null };
 
 /** `trading`: jobs served by the trading agent (sentinel/desk/entry/signal judges); `other`: everything else. */
 function aiFailureRate(group: 'trading' | 'other'): HealthContract {
@@ -20,7 +22,7 @@ function aiFailureRate(group: 'trading' | 'other'): HealthContract {
     module: 'ai-gateway',
     files: ['apps/api/src/modules/ai-gateway/', 'config/ai-agents.json'],
     purpose: `every ${group === 'trading' ? 'trading-agent' : 'non-trading'} AI job fails < ${AI_FAILURE_RATE_MAX * 100} % of its calls over the last hour`,
-    when: 'always',
+    when: group === 'trading' ? 'any-venue' : 'always',
     severity: group === 'trading' ? 'TRADING' : 'DATA',
     realertMin: group === 'trading' ? REALERT_MIN.TRADING : REALERT_MIN.DATA,
     repairs: [],
@@ -30,17 +32,17 @@ function aiFailureRate(group: 'trading' | 'other'): HealthContract {
         group === 'trading'
           ? await prisma.$queryRaw<AiJobRow[]>`
               /* ops:ai-failure-trading */
-              SELECT job, count(*) AS calls, count("errorClass") AS errors, max("errorClass") AS "lastError"
+              SELECT job, count(*) AS calls, count("errorClass") AS errors, max("errorClass") AS "maxErrorClass"
               FROM "ai_calls" WHERE "createdAt" >= ${since} AND agent = 'trading'
               GROUP BY job`
           : await prisma.$queryRaw<AiJobRow[]>`
               /* ops:ai-failure-other */
-              SELECT job, count(*) AS calls, count("errorClass") AS errors, max("errorClass") AS "lastError"
+              SELECT job, count(*) AS calls, count("errorClass") AS errors, max("errorClass") AS "maxErrorClass"
               FROM "ai_calls" WHERE "createdAt" >= ${since} AND agent IS DISTINCT FROM 'trading'
               GROUP BY job`;
       const judged = rows.filter((r) => asNum(r.calls) >= AI_FAILURE_MIN_CALLS);
       const bad = judged
-        .map((r) => ({ job: r.job, calls: asNum(r.calls), errors: asNum(r.errors), lastError: r.lastError }))
+        .map((r) => ({ job: r.job, calls: asNum(r.calls), errors: asNum(r.errors), maxErrorClass: r.maxErrorClass }))
         .filter((r) => r.errors / r.calls >= AI_FAILURE_RATE_MAX)
         .sort((a, b) => b.errors / b.calls - a.errors / a.calls);
       const calls = rows.reduce((s, r) => s + asNum(r.calls), 0);
@@ -51,7 +53,7 @@ function aiFailureRate(group: 'trading' | 'other'): HealthContract {
         errors1h: errors,
         failingJobs: bad.map((b) => b.job).join(',') || null,
         worstRatePct: bad[0] ? Math.round((bad[0].errors / bad[0].calls) * 1000) / 10 : 0,
-        worstError: bad[0]?.lastError ?? null,
+        maxErrorClass: bad[0]?.maxErrorClass ?? null,
       };
       return bad.length === 0
         ? green(numbers, `${calls} calls, ${errors} errors over ${rows.length} jobs in 1 h`)
@@ -91,4 +93,32 @@ const telegramOutbox: HealthContract = {
   },
 };
 
-export const INFRA_CONTRACTS: HealthContract[] = [aiFailureRate('trading'), aiFailureRate('other'), telegramOutbox];
+/**
+ * The trading calendar knows the coming year. SessionClock.calendarGap is the clock's own check (NSE list for
+ * this year, and from December next year's); MCX keeps its own list (mcx-holidays.ts), checked the same way.
+ * Without them every holiday is a "trading day": contracts page on closed markets and jobs run for nothing.
+ */
+const holidayCalendar: HealthContract = {
+  id: 'infra.holiday-calendar-present',
+  module: 'market-data',
+  files: ['apps/api/src/modules/market-data/services/market-holidays.service.ts', 'apps/api/src/modules/market-data/services/mcx-holidays.ts'],
+  purpose: "the NSE and MCX holiday lists cover this year and, from December, next year (else holidays count as trading days)",
+  when: 'always',
+  severity: 'DATA',
+  realertMin: REALERT_MIN.DATA,
+  repairs: [],
+  async probe({ now }: ProbeDeps) {
+    const nseGap = liveSessionClock().calendarGap(now);
+    const ist = new Date(now.getTime() + 5.5 * HOUR_MS);
+    const year = ist.getUTCFullYear();
+    const december = ist.getUTCMonth() === 11;
+    const mcxGap = !(year in MCX_HOLIDAYS) ? year : december && !(year + 1 in MCX_HOLIDAYS) ? year + 1 : null;
+    const missingYear = nseGap ?? mcxGap;
+    const numbers = { year, nseMissingYear: nseGap, mcxMissingYear: mcxGap, missingYear };
+    if (missingYear === null) return green(numbers, `holiday lists present for ${december ? `${year} and ${year + 1}` : year}`);
+    const which = [nseGap !== null ? `NSE ${nseGap}` : null, mcxGap !== null ? `MCX ${mcxGap}` : null].filter(Boolean).join(', ');
+    return red(numbers, `holiday calendar missing: ${which} (market-holidays.service.ts / mcx-holidays.ts)`);
+  },
+};
+
+export const INFRA_CONTRACTS: HealthContract[] = [aiFailureRate('trading'), aiFailureRate('other'), telegramOutbox, holidayCalendar];

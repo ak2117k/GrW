@@ -1,4 +1,5 @@
 import { INDEX_UNDERLYINGS } from '../../market-hub/underlying';
+import { REPAIR_IDS } from '../repairs';
 import type { HealthContract, ProbeDeps } from '../domain/ops.types';
 import { HEALTH_CONTRACTS, KNOWN_REPAIR_IDS } from './index';
 import { PINNED_INDEX_NAMES } from './data';
@@ -11,16 +12,34 @@ const MIN = 60_000;
 const ago = (min: number) => new Date(NOW.getTime() - min * MIN);
 /** Tue 2026-12-01 = the last trading day every "due" rule expects at NOW. */
 const TUE_MIDNIGHT = ist('2026-12-01T00:00:00');
+/** A job_runs hour slot as Prisma returns a naive IST timestamp: the Date's UTC fields are the IST wall clock. */
+const slot = (s: string) => new Date(`${s}Z`);
+const AGENT = 'v12+l1+d1+e1+s2+a2/t2';
 
 type Scenario = 'fresh' | 'stale';
 type Rows = Array<Record<string, unknown>>;
 
 const indexTokens = PINNED_INDEX_NAMES.map((n) => INDEX_UNDERLYINGS[n].token);
 
+/** One job_runs hour-slot row (the job-runs query's shape). */
+const jobSlot = (name: string, at: string, kind: 'ok' | 'running' = 'ok', startedAt?: string) => ({
+  name,
+  slot: slot(`${at.slice(0, 13)}:00:00`),
+  ok: BigInt(kind === 'ok' ? 1 : 0),
+  failed: BigInt(0),
+  running: BigInt(kind === 'running' ? 1 : 0),
+  lastOk: kind === 'ok' ? ist(startedAt ?? at) : null,
+  lastRunning: kind === 'running' ? ist(startedAt ?? at) : null,
+});
+
+/** A Mon–Fri 08:00 job's slots for 11-23..11-27 — last run Friday. */
+const weekdayDaily = (name: string): Rows =>
+  ['2026-11-23', '2026-11-24', '2026-11-25', '2026-11-26', '2026-11-27'].map((d) => jobSlot(name, `${d}T08:00:30`));
+
 /** Rows each tagged query returns, per scenario. */
 const FIXTURES: Record<string, Record<Scenario, Rows>> = {
-  'candles-1m-index': { fresh: [{ last: ago(1) }], stale: [{ last: ago(20) }] },
-  'candles-1m-mcx': { fresh: [{ token: '576264', last: ago(1) }], stale: [{ token: '576264', last: ago(20) }] },
+  'candles-1m-index': { fresh: [{ last: ago(4) }], stale: [{ last: ago(20) }] },
+  'candles-1m-mcx': { fresh: [{ token: '576264', last: ago(4) }], stale: [{ token: '576264', last: ago(20) }] },
   'index-bars-stored': { fresh: [{ bars: BigInt(3000), last: ago(1) }], stale: [{ bars: BigInt(0), last: null }] },
   'hub-fixup-1d': {
     fresh: indexTokens.map((token) => ({ token, last: TUE_MIDNIGHT })),
@@ -40,8 +59,8 @@ const FIXTURES: Record<string, Record<Scenario, Rows>> = {
     stale: [{ articles: BigInt(50), calls: BigInt(6), ok: BigInt(0) }],
   },
   'desk-run-recent': {
-    fresh: [{ last: ago(3), started: BigInt(40), errors: BigInt(0) }],
-    stale: [{ last: ago(50), started: BigInt(5), errors: BigInt(3) }],
+    fresh: [{ last: ago(3), started: BigInt(40), errors: BigInt(0), aiRunsToday: BigInt(40) }],
+    stale: [{ last: ago(50), started: BigInt(5), errors: BigInt(3), aiRunsToday: BigInt(40) }],
   },
   'desk-run-unfinished': { fresh: [{ n: BigInt(0), oldest: null }], stale: [{ n: BigInt(2), oldest: ago(3000) }] },
   'level-book': {
@@ -49,8 +68,13 @@ const FIXTURES: Record<string, Record<Scenario, Rows>> = {
     stale: [{ startedAt: ago(2), underlying: 'NIFTY', levels: 6 }, { startedAt: ago(2), underlying: 'GOLD', levels: 0 }],
   },
   'sentinel-cadence': {
-    fresh: [{ id: 't1', symbol: 'NIFTY08DEC2625750PE', exchange: 'NFO', entryTime: ago(90), lastLook: ago(3) }],
-    stale: [{ id: 't1', symbol: 'NIFTY08DEC2625750PE', exchange: 'NFO', entryTime: ago(90), lastLook: ago(25) }],
+    fresh: [{ id: 't1', symbol: 'NIFTY08DEC2625750PE', exchange: 'NFO', entryTime: ago(90), promptVersion: AGENT, last: ago(3) }],
+    // A code-rule row 2 min ago and a desk row 1 min ago are NOT looks; the agent's last look is 25 min old.
+    stale: [
+      { id: 't1', symbol: 'NIFTY08DEC2625750PE', exchange: 'NFO', entryTime: ago(90), promptVersion: AGENT, last: ago(25) },
+      { id: 't1', symbol: 'NIFTY08DEC2625750PE', exchange: 'NFO', entryTime: ago(90), promptVersion: 'rule:floor-hard/1', last: ago(2) },
+      { id: 't1', symbol: 'NIFTY08DEC2625750PE', exchange: 'NFO', entryTime: ago(90), promptVersion: 'desk-manager/1', last: ago(1) },
+    ],
   },
   'exit-daily-cap': {
     fresh: [{ n: BigInt(0), last: null, symbols: BigInt(0) }],
@@ -63,8 +87,10 @@ const FIXTURES: Record<string, Record<Scenario, Rows>> = {
     stale: [{ total: BigInt(30), unclassed: BigInt(4) }],
   },
   'job-runs': {
-    fresh: [{ name: 'hub-candle-fixup', runs: BigInt(5), first: ago(60 * 24 * 4), last: ago(60 * 11), lastOk: ago(60 * 11), lastFailed: null }],
-    stale: [{ name: 'core-mtf-interest', runs: BigInt(100), first: ago(60 * 99), last: ago(10), lastOk: ago(60 * 5), lastFailed: ago(10) }],
+    // ran this morning (Wed 08:00) → nothing missed
+    fresh: [...weekdayDaily('core-mtf-interest'), jobSlot('core-mtf-interest', '2026-12-02T08:00:30')],
+    // last ran Friday: Mon, Tue and Wed 08:00 missed
+    stale: weekdayDaily('core-mtf-interest'),
   },
   'output-count': {
     fresh: [{ startedAt: ist('2026-12-02T00:15:00'), outputCount: 81 }],
@@ -85,12 +111,12 @@ const FIXTURES: Record<string, Record<Scenario, Rows>> = {
   'fix-tickets': { fresh: [{ n: BigInt(0), oldest: null, cost: 0 }], stale: [{ n: BigInt(14), oldest: ago(60 * 24 * 20), cost: 100000 }] },
   'exit-noise': { fresh: [{ total: BigInt(66), missing: BigInt(0) }], stale: [{ total: BigInt(66), missing: BigInt(9) }] },
   'ai-failure-trading': {
-    fresh: [{ job: 'desk.manager', calls: BigInt(20), errors: BigInt(0), lastError: null }],
-    stale: [{ job: 'desk.manager', calls: BigInt(20), errors: BigInt(5), lastError: 'BadRequestError' }],
+    fresh: [{ job: 'desk.manager', calls: BigInt(20), errors: BigInt(0), maxErrorClass: null }],
+    stale: [{ job: 'desk.manager', calls: BigInt(20), errors: BigInt(5), maxErrorClass: 'BadRequestError' }],
   },
   'ai-failure-other': {
-    fresh: [{ job: 'news.sentiment', calls: BigInt(30), errors: BigInt(1), lastError: 'TimeoutError' }],
-    stale: [{ job: 'news.sentiment', calls: BigInt(30), errors: BigInt(9), lastError: 'TimeoutError' }],
+    fresh: [{ job: 'news.sentiment', calls: BigInt(30), errors: BigInt(1), maxErrorClass: 'TimeoutError' }],
+    stale: [{ job: 'news.sentiment', calls: BigInt(30), errors: BigInt(9), maxErrorClass: 'TimeoutError' }],
   },
   'telegram-outbox': {
     fresh: [{ total: BigInt(10), failed: BigInt(0), lastFailedAt: null, lastError: null }],
@@ -101,24 +127,30 @@ const FIXTURES: Record<string, Record<Scenario, Rows>> = {
 const sqlOf = (strings: TemplateStringsArray | string[]) => Array.from(strings).join('?');
 const tagOf = (sql: string) => /\/\*\s*ops:([a-z0-9-]+)\s*\*\//.exec(sql)?.[1] ?? null;
 
-function deps(scenario: Scenario, seen: string[]): ProbeDeps {
+function prismaFor(fixtures: Record<string, Rows>, seen: string[] = []) {
   const $queryRaw = jest.fn(async (strings: TemplateStringsArray) => {
     const sql = sqlOf(strings);
     seen.push(sql);
     const tag = tagOf(sql);
-    if (!tag || !FIXTURES[tag]) throw new Error(`no fixture for query tag ${tag}: ${sql.slice(0, 120)}`);
-    return FIXTURES[tag][scenario];
+    if (!tag || !fixtures[tag]) throw new Error(`no fixture for query tag ${tag}: ${sql.slice(0, 120)}`);
+    return fixtures[tag];
   });
-  return { prisma: { $queryRaw } as unknown as ProbeDeps['prisma'], now: NOW };
+  return { $queryRaw } as unknown as ProbeDeps['prisma'];
 }
 
-const ENV_KEYS = ['DESK_MANAGER', 'AI_AUTO_EXIT_HOLD', 'HUB_MCX_LATE_CLOSE'] as const;
+function deps(scenario: Scenario, seen: string[] = [], now: Date = NOW, override: Record<string, Rows> = {}): ProbeDeps {
+  const fixtures = Object.fromEntries(Object.entries(FIXTURES).map(([k, v]) => [k, v[scenario]]));
+  return { prisma: prismaFor({ ...fixtures, ...override }, seen), now };
+}
+
+const calls = (d: ProbeDeps) => (d.prisma as unknown as { $queryRaw: jest.Mock }).$queryRaw.mock.calls.length;
+
+const ENV_KEYS = ['DESK_MANAGER', 'DESK_MANAGER_MAX_CALLS', 'AI_AUTO_EXIT_HOLD', 'HUB_MCX_LATE_CLOSE', 'SENTINEL_LIVE_MAX_GAP_MIN'] as const;
 const saved: Record<string, string | undefined> = {};
 beforeAll(() => {
   for (const k of ENV_KEYS) saved[k] = process.env[k];
   process.env.DESK_MANAGER = 'live';
-  delete process.env.AI_AUTO_EXIT_HOLD;
-  delete process.env.HUB_MCX_LATE_CLOSE;
+  for (const k of ENV_KEYS.slice(1)) delete process.env[k];
 });
 afterAll(() => {
   for (const k of ENV_KEYS) {
@@ -128,6 +160,14 @@ afterAll(() => {
 });
 
 const hasNumbers = (n: Record<string, unknown>) => Object.values(n).some((v) => typeof v === 'number' || typeof v === 'string');
+const byId = (id: string): HealthContract => {
+  const c = HEALTH_CONTRACTS.find((x) => x.id === id);
+  if (!c) throw new Error(`no contract ${id}`);
+  return c;
+};
+
+/** Contracts whose probe reads no table (judged by date only), tested on their own below. */
+const NO_DB = new Set(['infra.holiday-calendar-present']);
 
 describe('HEALTH_CONTRACTS registry', () => {
   it('has unique ids', () => {
@@ -135,8 +175,9 @@ describe('HEALTH_CONTRACTS registry', () => {
     expect(new Set(ids).size).toBe(ids.length);
   });
 
-  it('names only known repair ids', () => {
-    for (const c of HEALTH_CONTRACTS) for (const r of c.repairs) expect(KNOWN_REPAIR_IDS).toContain(r);
+  it("names only repair ids Task 4's buildRepairs provides", () => {
+    expect([...KNOWN_REPAIR_IDS].sort()).toEqual([...REPAIR_IDS].sort());
+    for (const c of HEALTH_CONTRACTS) for (const r of c.repairs) expect(REPAIR_IDS).toContain(r);
   });
 
   it('uses the severity re-alert minutes', () => {
@@ -153,6 +194,7 @@ describe('HEALTH_CONTRACTS registry', () => {
       'data.hub-fixup-1d',
       'data.hub-fixup-1h',
       'data.option-chain-fresh.CRUDEOILM',
+      'data.option-chain-fresh.COPPER',
       'trading.level-book-present',
       'trading.desk-run-recent',
       'trading.desk-run-unfinished',
@@ -163,15 +205,33 @@ describe('HEALTH_CONTRACTS registry', () => {
       'jobs.job-runs-succeed',
       'jobs.output-count.hub-candle-fixup',
       'jobs.output-count.oi-history-backfill',
-      'jobs.output-count.mbm-export',
       'jobs.output-count.self-review',
       'jobs.billing-sweep-succeeds',
       'data.news-sentiment-up',
       'infra.ai-calls-failure-rate.trading',
       'trading.exit-daily-cap-skips',
       'infra.telegram-outbox-delivered',
+      'infra.holiday-calendar-present',
     ];
     for (const id of required) expect(ids).toContain(id);
+  });
+
+  it('drops the host-side mbm-export job (not an app cron)', () => {
+    expect(HEALTH_CONTRACTS.map((c) => c.id)).not.toContain('jobs.output-count.mbm-export');
+  });
+
+  it('builds MCX candle freshness from HUB_LINE_FUTURES (default list: no COPPER line)', () => {
+    const mcx = HEALTH_CONTRACTS.filter((c) => c.id.startsWith('data.candles-1m-fresh.') && c.when === 'mcx-session').map((c) => c.id);
+    expect(mcx.sort()).toEqual(['CRUDEOIL', 'CRUDEOILM', 'GOLD', 'SILVER', 'NATURALGAS'].map((n) => `data.candles-1m-fresh.${n}`).sort());
+  });
+
+  it('judges exits and trading-agent AI failures only while a venue is open', () => {
+    expect(byId('trading.exit-daily-cap-skips').when).toBe('any-venue');
+    expect(byId('infra.ai-calls-failure-rate.trading').when).toBe('any-venue');
+  });
+
+  it('desk-run-recent does not offer mark-stuck-desk-run', () => {
+    expect(byId('trading.desk-run-recent').repairs).not.toContain('mark-stuck-desk-run');
   });
 
   it('has a purpose, module and files on every contract', () => {
@@ -183,14 +243,14 @@ describe('HEALTH_CONTRACTS registry', () => {
   });
 });
 
-describe.each(HEALTH_CONTRACTS.map((c) => [c.id, c] as [string, HealthContract]))('%s', (_id, contract) => {
+describe.each(HEALTH_CONTRACTS.filter((c) => !NO_DB.has(c.id)).map((c) => [c.id, c] as [string, HealthContract]))('%s', (_id, contract) => {
   it('is GREEN on fresh data', async () => {
-    const r = await contract.probe(deps('fresh', []));
+    const r = await contract.probe(deps('fresh'));
     expect({ status: r.status, note: r.note }).toEqual({ status: 'GREEN', note: expect.any(String) });
   });
 
   it('is RED on stale data, with the numbers present', async () => {
-    const r = await contract.probe(deps('stale', []));
+    const r = await contract.probe(deps('stale'));
     expect(r.status).toBe('RED');
     expect(hasNumbers(r.numbers)).toBe(true);
     expect(r.note.length).toBeGreaterThan(0);
@@ -208,11 +268,18 @@ describe.each(HEALTH_CONTRACTS.map((c) => [c.id, c] as [string, HealthContract])
 });
 
 describe('probe edge cases', () => {
-  const byId = (id: string) => {
-    const c = HEALTH_CONTRACTS.find((x) => x.id === id);
-    if (!c) throw new Error(id);
-    return c;
-  };
+  it('candles freshness: limit 5 min, numbers carry the exchange', async () => {
+    const r = await byId('data.candles-1m-fresh.NIFTY').probe(deps('fresh'));
+    expect(r.status).toBe('GREEN');
+    expect(r.numbers).toMatchObject({ exchange: 'NSE', maxMin: 5 });
+    const m = await byId('data.candles-1m-fresh.CRUDEOIL').probe(deps('stale'));
+    expect(m.numbers).toMatchObject({ exchange: 'MCX' });
+  });
+
+  it('candles freshness is GREEN in the first minutes after the open', async () => {
+    const r = await byId('data.candles-1m-fresh.NIFTY').probe(deps('stale', [], ist('2026-12-02T09:17:00')));
+    expect(r.status).toBe('GREEN');
+  });
 
   it('desk-run-recent is GREEN without querying when DESK_MANAGER=off', async () => {
     process.env.DESK_MANAGER = 'off';
@@ -226,10 +293,41 @@ describe('probe edge cases', () => {
     }
   });
 
+  it('desk-run-recent is GREEN when the desk hit its daily AI call cap', async () => {
+    process.env.DESK_MANAGER_MAX_CALLS = '40';
+    try {
+      const r = await byId('trading.desk-run-recent').probe(deps('stale'));
+      expect(r.status).toBe('GREEN');
+      expect(r.numbers).toMatchObject({ aiRunsToday: 40, maxCalls: 40 });
+    } finally {
+      delete process.env.DESK_MANAGER_MAX_CALLS;
+    }
+  });
+
+  it('level-book: names in missing/underlyings, counts apart', async () => {
+    const r = await byId('trading.level-book-present').probe(deps('stale'));
+    expect(r.numbers).toMatchObject({ missing: 'GOLD', missingCount: 1, underlyings: 'NIFTY,GOLD', underlyingCount: 2 });
+  });
+
+  it('level-book: RED when no desk packet in 30 min while the desk runs', async () => {
+    const r = await byId('trading.level-book-present').probe(deps('fresh', [], NOW, { 'level-book': [] }));
+    expect(r.status).toBe('RED');
+  });
+
+  it('level-book: GREEN with no packet when the desk is off', async () => {
+    process.env.DESK_MANAGER = 'off';
+    try {
+      const r = await byId('trading.level-book-present').probe(deps('fresh', [], NOW, { 'level-book': [] }));
+      expect(r.status).toBe('GREEN');
+    } finally {
+      process.env.DESK_MANAGER = 'live';
+    }
+  });
+
   it('sentinel cadence ignores a position on the owner hold list', async () => {
     process.env.AI_AUTO_EXIT_HOLD = 'NIFTY08DEC2625750PE';
     try {
-      const r = await byId('trading.sentinel-look-cadence').probe(deps('stale', []));
+      const r = await byId('trading.sentinel-look-cadence').probe(deps('stale'));
       expect(r.status).toBe('GREEN');
       expect(r.numbers.held).toBe(1);
     } finally {
@@ -237,41 +335,126 @@ describe('probe edge cases', () => {
     }
   });
 
-  it('candles freshness is GREEN in the first minutes after the open', async () => {
-    const early = ist('2026-12-02T09:17:00');
-    const prisma = { $queryRaw: jest.fn(async () => [{ last: new Date(early.getTime() - 60 * 60 * MIN) }]) };
-    const r = await byId('data.candles-1m-fresh.NIFTY').probe({ prisma: prisma as never, now: early });
+  it('sentinel cadence: limit is SENTINEL_LIVE_MAX_GAP_MIN + 3', async () => {
+    process.env.SENTINEL_LIVE_MAX_GAP_MIN = '30';
+    try {
+      const r = await byId('trading.sentinel-look-cadence').probe(deps('stale'));
+      expect(r.status).toBe('GREEN');
+      expect(r.numbers.maxMin).toBe(33);
+    } finally {
+      delete process.env.SENTINEL_LIVE_MAX_GAP_MIN;
+    }
+    const d = await byId('trading.sentinel-look-cadence').probe(deps('fresh'));
+    expect(d.numbers.maxMin).toBe(13);
+  });
+
+  it('sentinel cadence: SENTINEL_LIVE_MAX_GAP_MIN=0 (off) is GREEN', async () => {
+    process.env.SENTINEL_LIVE_MAX_GAP_MIN = '0';
+    try {
+      const r = await byId('trading.sentinel-look-cadence').probe(deps('stale'));
+      expect(r.status).toBe('GREEN');
+    } finally {
+      delete process.env.SENTINEL_LIVE_MAX_GAP_MIN;
+    }
+  });
+
+  it('sentinel cadence: an agent look 12 min ago is within 10 + 3', async () => {
+    const rows = [{ id: 't1', symbol: 'X', exchange: 'NFO', entryTime: ago(90), promptVersion: AGENT, last: ago(12) }];
+    const r = await byId('trading.sentinel-look-cadence').probe(deps('fresh', [], NOW, { 'sentinel-cadence': rows }));
     expect(r.status).toBe('GREEN');
   });
 
   it('output-count skips a run after a non-trading day', async () => {
-    const sunday = ist('2026-11-29T12:00:00');
-    const prisma = { $queryRaw: jest.fn(async () => [{ startedAt: ist('2026-11-29T01:30:00'), outputCount: 0 }]) };
-    const r = await byId('jobs.output-count.oi-history-backfill').probe({ prisma: prisma as never, now: sunday });
+    const r = await byId('jobs.output-count.oi-history-backfill').probe(
+      deps('fresh', [], ist('2026-11-29T12:00:00'), { 'output-count': [{ startedAt: ist('2026-11-29T01:30:00'), outputCount: 0 }] }),
+    );
     expect(r.status).toBe('GREEN');
   });
 
   it('output-count is RED when the job never recorded a SUCCESS', async () => {
-    const prisma = { $queryRaw: jest.fn(async () => []) };
-    const r = await byId('jobs.output-count.mbm-export').probe({ prisma: prisma as never, now: NOW });
+    const r = await byId('jobs.output-count.self-review').probe(deps('fresh', [], NOW, { 'output-count': [] }));
     expect(r.status).toBe('RED');
   });
 
-  it('job-runs gives a Tue–Sat nightly job the weekend', async () => {
-    const tueEarly = ist('2026-12-01T00:14:00');
-    const prisma = {
-      $queryRaw: jest.fn(async () => [
-        {
-          name: 'hub-candle-fixup',
-          runs: BigInt(5),
-          first: ist('2026-11-24T00:15:00'),
-          last: ist('2026-11-28T00:15:00'),
-          lastOk: ist('2026-11-28T00:15:00'),
-          lastFailed: null,
-        },
-      ]),
-    };
-    const r = await byId('jobs.job-runs-succeed').probe({ prisma: prisma as never, now: tueEarly });
+  it('job-runs: a weekday daily job last run Friday is RED on Tuesday 10:00', async () => {
+    const r = await byId('jobs.job-runs-succeed').probe(deps('stale', [], ist('2026-12-01T10:00:00')));
+    expect(r.status).toBe('RED');
+    expect(String(r.numbers.lateJobs)).toContain('core-mtf-interest');
+  });
+
+  it('job-runs: the same job is GREEN on Monday 08:30 (one slot, not yet over)', async () => {
+    const r = await byId('jobs.job-runs-succeed').probe(deps('stale', [], ist('2026-11-30T08:30:00')));
     expect(r.status).toBe('GREEN');
+  });
+
+  it('job-runs gives a Tue–Sat nightly job the weekend', async () => {
+    const rows = ['2026-11-24', '2026-11-25', '2026-11-26', '2026-11-27', '2026-11-28'].map((d) =>
+      jobSlot('hub-candle-fixup', `${d}T00:15:00`),
+    );
+    for (const at of ['2026-11-30T23:00:00', '2026-12-01T00:14:00']) {
+      const r = await byId('jobs.job-runs-succeed').probe(deps('fresh', [], ist(at), { 'job-runs': rows }));
+      expect(r.status).toBe('GREEN');
+    }
+  });
+
+  it('job-runs judges every job in the 8-day lookback (no 48 h HAVING)', async () => {
+    const seen: string[] = [];
+    await byId('jobs.job-runs-succeed').probe(deps('fresh', seen));
+    expect(seen.join('\n')).not.toMatch(/HAVING/i);
+  });
+
+  it('job-runs: an orphaned RUNNING row is not a death; a young RUNNING row covers a long run', async () => {
+    const tue = ist('2026-12-01T10:00:00');
+    const healthy = [
+      ...weekdayDaily('core-mtf-interest'),
+      jobSlot('core-mtf-interest', '2026-11-30T08:00:30'),
+      jobSlot('core-mtf-interest', '2026-12-01T08:00:30'),
+      jobSlot('core-mtf-interest', '2026-11-28T13:31:00', 'running'),
+    ];
+    expect((await byId('jobs.job-runs-succeed').probe(deps('fresh', [], tue, { 'job-runs': healthy }))).status).toBe('GREEN');
+    const running = [...weekdayDaily('core-mtf-interest'), jobSlot('core-mtf-interest', '2026-12-01T09:40:00', 'running')];
+    expect((await byId('jobs.job-runs-succeed').probe(deps('fresh', [], tue, { 'job-runs': running }))).status).toBe('GREEN');
+  });
+
+  it('self-review: numbers carry session/sessionDate; RED when the last closed session has no diagnose call', async () => {
+    const r = await byId('jobs.self-review-diagnosis-complete').probe(deps('fresh'));
+    expect(r.numbers).toMatchObject({ session: '2026-12-01', sessionDate: '2026-12-01' });
+    const none = await byId('jobs.self-review-diagnosis-complete').probe(deps('fresh', [], NOW, { 'self-review-diagnose': [] }));
+    expect(none.status).toBe('RED');
+  });
+
+  it('nifty-oi-history runs its SQL at most every 30 min (per prisma)', async () => {
+    const d = deps('fresh');
+    const c = byId('data.nifty-oi-history-current');
+    await c.probe(d);
+    await c.probe({ ...d, now: new Date(NOW.getTime() + 10 * MIN) });
+    expect(calls(d)).toBe(1);
+    await c.probe({ ...d, now: new Date(NOW.getTime() + 31 * MIN) });
+    expect(calls(d)).toBe(2);
+  });
+
+  it('ai failure numbers name the max error class', async () => {
+    const r = await byId('infra.ai-calls-failure-rate.trading').probe(deps('stale'));
+    expect(r.numbers.maxErrorClass).toBe('BadRequestError');
+  });
+});
+
+describe('infra.holiday-calendar-present', () => {
+  const c = () => byId('infra.holiday-calendar-present');
+
+  it('is DATA, always', () => {
+    expect(c().severity).toBe('DATA');
+    expect(c().when).toBe('always');
+  });
+
+  it('is GREEN in November with this year listed', async () => {
+    const r = await c().probe(deps('fresh', [], ist('2026-11-15T12:00:00')));
+    expect(r.status).toBe('GREEN');
+  });
+
+  it("is RED in December when next year's holiday list is missing", async () => {
+    const r = await c().probe(deps('fresh', [], ist('2026-12-02T12:00:00')));
+    expect(r.status).toBe('RED');
+    expect(r.numbers.missingYear).toBe(2027);
   });
 });

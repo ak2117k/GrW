@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { Test, type TestingModule } from '@nestjs/testing';
 import { Cron, Interval, ScheduleModule, SchedulerRegistry } from '@nestjs/schedule';
 import { DiscoveryModule } from '@nestjs/core';
@@ -435,5 +435,111 @@ describe('CronRecorderService installed before the scheduler mounts', () => {
     recorder.setTriggerAllowlist(['Pollers.poll@ai-setups', 'Pollers.poll@stock-monitor', 'Pollers.poll']);
     recorder.install();
     expect(recorder.names()).toEqual(['Pollers.poll@ai-setups', 'Pollers.poll@stock-monitor']);
+  });
+
+  describe('a class also provided through useExisting aliases (the same instance, more wrappers)', () => {
+    const ALIAS_A = Symbol('ALIAS_A');
+    const ALIAS_B = Symbol('ALIAS_B');
+
+    @Injectable()
+    class AliasedJobs {
+      @Cron('0 15 0 * * 2-6', { name: 'aliased-named' })
+      fixup(): void {
+        calls.push('fixup');
+      }
+    }
+
+    it('records each job once under its plain name: no "registered N×" warning, no @module copies', async () => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+      const log = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+      const repo = makeRepo();
+      const mod = await Test.createTestingModule({
+        imports: [ScheduleModule.forRoot(), DiscoveryModule],
+        providers: [
+          AliasedJobs,
+          { provide: ALIAS_A, useExisting: AliasedJobs },
+          { provide: ALIAS_B, useExisting: AliasedJobs },
+          CronRecorderService,
+          { provide: JobRunnerService, useValue: { jobNames: () => new Set() } },
+          { provide: JobRunRepository, useValue: repo },
+        ],
+      }).compile();
+      try {
+        const rec = mod.get(CronRecorderService);
+        rec.setTriggerAllowlist(['aliased-named']);
+        await mod.init();
+        expect(rec.names()).toEqual(['aliased-named']);
+        const warnings = warn.mock.calls.map((c) => String(c[0]));
+        expect(warnings.filter((w) => /registered \d+×/.test(w))).toEqual([]);
+        const mapping = log.mock.calls.map((c) => String(c[0])).find((m) => m.startsWith('cron recorder:')) ?? '';
+        expect(mapping).toContain('1 scheduled job(s), 1 recorded');
+        // The scheduler kept one entry for the named job (an alias overwrites the same key), and it is recorded.
+        calls.length = 0;
+        await mod.get(SchedulerRegistry).getCronJob('aliased-named').fireOnTick();
+        await flush();
+        await flush();
+        expect(calls).toEqual(['fixup']);
+        expect(repo.rows).toEqual([expect.objectContaining({ jobName: 'aliased-named', outcome: 'SUCCESS' })]);
+      } finally {
+        await mod.close();
+        warn.mockRestore();
+        log.mockRestore();
+      }
+    });
+
+    it('an UNNAMED @Cron on an aliased class (which the scheduler really runs twice) is recorded once and warned about', async () => {
+      @Injectable()
+      class UnnamedAliased {
+        @Cron('0 0 5 * * *')
+        sweep(): void {
+          calls.push('unnamed');
+        }
+      }
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+      const mod = await Test.createTestingModule({
+        imports: [ScheduleModule.forRoot(), DiscoveryModule],
+        providers: [
+          UnnamedAliased,
+          { provide: ALIAS_A, useExisting: UnnamedAliased },
+          CronRecorderService,
+          { provide: JobRunnerService, useValue: { jobNames: () => new Set() } },
+          { provide: JobRunRepository, useValue: makeRepo() },
+        ],
+      }).compile();
+      try {
+        const rec = mod.get(CronRecorderService);
+        rec.setTriggerAllowlist(['UnnamedAliased.sweep', 'UnnamedAliased.sweep@unknown']);
+        await mod.init();
+        expect(mod.get(SchedulerRegistry).getCronJobs().size).toBe(2); // the double-run itself
+        expect(rec.names()).toEqual(['UnnamedAliased.sweep']);
+        expect(warn.mock.calls.map((c) => String(c[0])).some((w) => w.includes('"UnnamedAliased.sweep" is scheduled more than once'))).toBe(true);
+      } finally {
+        await mod.close();
+        warn.mockRestore();
+      }
+    });
+
+    it('an unnamed job on an aliased instance is one job, named Class.method — not Class.method@module ×N', () => {
+      const p = new Pollers();
+      const discovery = {
+        getControllers: () => [],
+        getProviders: () => [
+          { instance: p, name: 'POLLERS_ALIAS', host: host('SentinelModule'), isAlias: true, isDependencyTreeStatic: () => true },
+          { instance: p, name: 'Pollers', host: host('StockMonitorModule'), isDependencyTreeStatic: () => true },
+          // The same instance again without the flag (e.g. a factory handing back the instance): still one job.
+          { instance: p, name: 'OTHER_TOKEN', host: host('AiSetupsModule'), isDependencyTreeStatic: () => true },
+        ],
+      };
+      const recorder = new CronRecorderService(
+        discovery as never,
+        { getAllMethodNames: () => ['poll'] } as never,
+        { get: () => ({ cronJobs: {}, intervals: {} }) } as never,
+        makeRepo() as never,
+        { jobNames: () => new Set() } as never,
+      );
+      recorder.setTriggerAllowlist(['Pollers.poll', 'Pollers.poll@stock-monitor', 'Pollers.poll@sentinel']);
+      recorder.install();
+      expect(recorder.names()).toEqual(['Pollers.poll']);
+    });
   });
 });

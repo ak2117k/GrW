@@ -87,6 +87,8 @@ const describe = (e: unknown) => (e instanceof Error ? e.message : String(e)).re
  *
  * Name: the decorator's `name` if given, else `Class.method`. An unnamed `Class.method` found in more
  * than one module is `Class.method@<module>` on every copy (stable across boots, not discovery order).
+ * A `useExisting` alias is the same instance, not another copy: alias wrappers are skipped, one entry per
+ * instance (an unnamed @Cron on such a class is warned about — the scheduler does run it once per alias).
  * A name registered twice keeps the LAST registration, as the scheduler does.
  *
  * WHAT A ROW MEANS. `SUCCESS` means the method RETURNED, not that its work succeeded — most jobs here
@@ -200,9 +202,15 @@ export class CronRecorderService implements OnApplicationBootstrap, JobTriggers 
     this.discovered = true;
     const found: ScheduledJob[] = [];
     const wrappers = [...this.discovery.getControllers(), ...this.discovery.getProviders()];
+    // A `useExisting` alias is another wrapper around the SAME instance: the same jobs, not more of them (and
+    // its host module is not where the class lives). Skip the alias wrappers, then keep one entry per instance.
+    const seen = new Set<object>();
     for (const wrapper of wrappers) {
+      if ((wrapper as { isAlias?: boolean }).isAlias) continue;
       const instance = wrapper.instance as Record<string, unknown> | undefined;
       if (!instance || typeof instance !== 'object' || !Object.getPrototypeOf(instance)) continue;
+      if (seen.has(instance)) continue;
+      seen.add(instance);
       if (!wrapper.isDependencyTreeStatic()) continue;
       const className = (instance.constructor as { name?: string } | undefined)?.name || String(wrapper.name);
       const moduleBase = moduleBaseName((wrapper as { host?: { metatype?: { name?: string } } }).host?.metatype?.name);
@@ -286,7 +294,13 @@ export class CronRecorderService implements OnApplicationBootstrap, JobTriggers 
       const job =
         namedCron.get(key) ??
         all.find((j) => j.kind === 'cron' && !j.registeredName && !usedCron.has(j) && j.options === entry.options);
-      if (!job) continue;
+      if (!job) {
+        // The scheduler holds a second entry for a job already paired: an UNNAMED @Cron on a class with a
+        // `useExisting` alias is registered once per wrapper (keyed by randomUUID), so it really fires twice.
+        const twin = all.find((j) => j.kind === 'cron' && j.options === entry.options);
+        if (twin) this.logger.warn(`cron recorder: "${twin.name}" is scheduled more than once (unnamed @Cron on an aliased provider?) — it fires once per copy; give the @Cron a name`);
+        continue;
+      }
       usedCron.add(job);
       if (this.swap(entry, job)) n++;
     }

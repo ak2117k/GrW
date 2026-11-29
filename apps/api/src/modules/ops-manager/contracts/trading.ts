@@ -191,7 +191,7 @@ const sentinelCadence: HealthContract = {
       /* ops:sentinel-cadence */
       SELECT t.id, t.symbol, t.exchange, t."entryTime", v."promptVersion", max(v."createdAt") AS last
       FROM "trade_trackers" t
-      LEFT JOIN "sentinel_verdicts" v ON v."trackerId" = t.id AND v."createdAt" >= ${since}
+      LEFT JOIN "sentinel_verdicts" v ON v."trackerId" = t.id AND v."createdAt" >= (${since}::timestamptz AT TIME ZONE 'UTC')
       WHERE t.status = 'OPEN' AND t.kind = 'POSITION' AND t.exchange IN ('NFO', 'BFO', 'MCX')
       GROUP BY t.id, t.symbol, t.exchange, t."entryTime", v."promptVersion"`;
     const byTracker = new Map<string, { id: string; symbol: string; exchange: string; entryTime: unknown; lastLook: Date | null }>();
@@ -258,7 +258,7 @@ const exitDailyCap: HealthContract = {
       /* ops:exit-daily-cap */
       SELECT count(*) AS n, max("createdAt") AS last, count(DISTINCT symbol) AS symbols
       FROM "ai_exit_executions"
-      WHERE status = 'SKIPPED' AND "createdAt" >= ${from} AND reason = 'DAILY_CAP'`;
+      WHERE status = 'SKIPPED' AND "createdAt" >= (${from}::timestamptz AT TIME ZONE 'UTC') AND reason = 'DAILY_CAP'`;
     const n = asNum(rows[0]?.n);
     const numbers = { dailyCapSkipsToday: n, symbols: asNum(rows[0]?.symbols), lastAt: iso(asDate(rows[0]?.last)) };
     return n === 0
@@ -283,7 +283,7 @@ const exitStuck: HealthContract = {
     const rows = await prisma.$queryRaw<Array<{ n: unknown; oldest: unknown }>>`
       /* ops:exit-stuck */
       SELECT count(*) AS n, min("createdAt") AS oldest FROM "ai_exit_executions"
-      WHERE status = 'PLACED' AND "createdAt" >= ${from} AND "createdAt" < ${before}`;
+      WHERE status = 'PLACED' AND "createdAt" >= (${from}::timestamptz AT TIME ZONE 'UTC') AND "createdAt" < (${before}::timestamptz AT TIME ZONE 'UTC')`;
     const n = asNum(rows[0]?.n);
     const numbers = { placedOver24h: n, oldestAt: iso(asDate(rows[0]?.oldest)) };
     return n === 0 ? green(numbers, 'no stuck PLACED exit') : red(numbers, `${n} exit execution(s) PLACED for > 24 h`);
@@ -304,7 +304,7 @@ const telegramFresh: HealthContract = {
     const since = new Date(now.getTime() - DAY_MS);
     const rows = await prisma.$queryRaw<Array<{ last: unknown; lastPosted: unknown }>>`
       /* ops:telegram-fresh */
-      SELECT max("receivedAt") AS last, max("postedAt") AS "lastPosted" FROM "telegram_messages" WHERE "receivedAt" >= ${since}`;
+      SELECT max("receivedAt") AS last, max("postedAt") AS "lastPosted" FROM "telegram_messages" WHERE "receivedAt" >= (${since}::timestamptz AT TIME ZONE 'UTC')`;
     const last = asDate(rows[0]?.last);
     const age = ageMin(last, now);
     const numbers = { lastReceivedAt: iso(last), lastPostedAt: iso(asDate(rows[0]?.lastPosted)), ageMin: age, maxMin: TELEGRAM_SILENCE_MAX_MIN, minSinceOpen: open };
@@ -334,7 +334,7 @@ const signalClassified: HealthContract = {
       /* ops:signal-classified */
       SELECT count(*) AS total, count(*) FILTER (WHERE c.message_id IS NULL) AS unclassed
       FROM "telegram_messages" m LEFT JOIN "signal_message_classes" c ON c.message_id = m.id
-      WHERE m."receivedAt" >= ${from} AND m."receivedAt" < ${to}`;
+      WHERE m."receivedAt" >= (${from}::timestamptz AT TIME ZONE 'UTC') AND m."receivedAt" < (${to}::timestamptz AT TIME ZONE 'UTC')`;
     const total = asNum(rows[0]?.total);
     const unclassed = asNum(rows[0]?.unclassed);
     const numbers = { stored3h: total, unclassified: unclassed };

@@ -4,7 +4,7 @@ import type { HealthContract, ProbeDeps } from '../domain/ops.types';
 import { HEALTH_CONTRACTS, KNOWN_REPAIR_IDS } from './index';
 import { PINNED_INDEX_NAMES } from './data';
 import { REALERT_MIN } from './probe-kit';
-import { learnSchedule } from './jobs';
+import { RETIRED_JOB_NAMES, isRerunTriggered, learnSchedule, rerunSlotRows } from './jobs';
 import { mcxCalendarGap } from './infra';
 
 const ist = (s: string) => new Date(`${s}+05:30`);
@@ -23,10 +23,13 @@ type Rows = Array<Record<string, unknown>>;
 
 const indexTokens = PINNED_INDEX_NAMES.map((n) => INDEX_UNDERLYINGS[n].token);
 
-/** One job_runs hour-slot row (the job-runs query's shape). */
+/** One job_runs (jobName, IST date, weekday, hour) row — the job-runs query's shape. `at` is IST wall clock. */
 const jobSlot = (name: string, at: string, kind: 'ok' | 'running' | 'triggered' = 'ok', startedAt?: string) => ({
   name,
-  slot: slot(`${at.slice(0, 13)}:00:00`),
+  ymd: at.slice(0, 10),
+  dow: slot(`${at.slice(0, 13)}:00:00`).getUTCDay(),
+  hour: Number(at.slice(11, 13)),
+  first: ist(startedAt ?? at),
   ok: BigInt(kind === 'running' ? 0 : 1),
   failed: BigInt(0),
   running: BigInt(kind === 'running' ? 1 : 0),
@@ -107,6 +110,8 @@ const FIXTURES: Record<string, Record<Scenario, Rows>> = {
     // last ran Friday: Mon, Tue and Wed 08:00 missed
     stale: weekdayDaily('core-mtf-interest'),
   },
+  'job-runs-rerun': { fresh: [], stale: [] },
+  'rerun-actions': { fresh: [], stale: [] },
   'output-count': {
     fresh: [{ startedAt: ist('2026-12-02T00:15:00'), outputCount: 81 }],
     stale: [{ startedAt: ist('2026-12-02T00:15:00'), outputCount: 0 }],
@@ -160,7 +165,7 @@ function deps(scenario: Scenario, seen: string[] = [], now: Date = NOW, override
 
 const calls = (d: ProbeDeps) => (d.prisma as unknown as { $queryRaw: jest.Mock }).$queryRaw.mock.calls.length;
 
-const ENV_KEYS = ['DESK_MANAGER', 'DESK_MANAGER_MAX_CALLS', 'AI_AUTO_EXIT_HOLD', 'HUB_MCX_LATE_CLOSE', 'SENTINEL_LIVE_MAX_GAP_MIN', 'HUB_OWNER_USER_ID'] as const;
+const ENV_KEYS = ['DESK_MANAGER', 'DESK_MANAGER_MAX_CALLS', 'AI_AUTO_EXIT_HOLD', 'HUB_MCX_LATE_CLOSE', 'SENTINEL_LIVE_MAX_GAP_MIN', 'HUB_OWNER_USER_ID', 'OPS_RETIRED_JOBS'] as const;
 const saved: Record<string, string | undefined> = {};
 beforeAll(() => {
   for (const k of ENV_KEYS) saved[k] = process.env[k];
@@ -504,12 +509,79 @@ describe('probe edge cases', () => {
     expect(schedule.has('2:16')).toBe(false);
   });
 
-  it('job-runs learns over the 30-day retention and excludes ops-manager reruns in SQL', async () => {
+  it('job-runs reads rerun actions, converts timestamptz explicitly, and aggregates by IST date/weekday/hour', async () => {
     const seen: string[] = [];
     await byId('jobs.job-runs-succeed').probe(deps('fresh', seen));
     const sql = seen.join('\n');
     expect(sql).toMatch(/ops_actions/);
     expect(sql).toMatch(/rerun-job:/);
+    expect(sql).toMatch(/AT TIME ZONE 'UTC'/);
+    expect(sql).toMatch(/GROUP BY 1, 2, 3, 4/);
+  });
+
+  it('triggeredBy: a run starting 40 s BEFORE its ops_actions row (stamped after the repair returns) is the rerun', () => {
+    const at = ist('2026-11-24T16:01:00');
+    const actions = [{ repairId: 'rerun-job:hub-candle-fixup', at }];
+    const run = (s: string, name = 'hub-candle-fixup') => ({ name, startedAt: ist(s), outcome: 'SUCCESS' });
+    expect(isRerunTriggered(run('2026-11-24T16:00:20'), actions)).toBe(true);
+    expect(isRerunTriggered(run('2026-11-24T16:01:00'), actions)).toBe(true);
+    // the Class.method name of the same alias matches too
+    expect(isRerunTriggered(run('2026-11-24T16:00:20', 'MarketHubService.nightlyCandleFixup'), actions)).toBe(true);
+    expect(isRerunTriggered(run('2026-11-24T15:57:30'), actions)).toBe(false); // > 3 min before
+    expect(isRerunTriggered(run('2026-11-24T16:01:30'), actions)).toBe(false); // after the action
+    expect(isRerunTriggered(run('2026-11-24T16:00:20', 'billing-sweep'), actions)).toBe(false); // other job
+  });
+
+  it('job-runs: rerun-set runs are judged from raw rows + actions — reruns teach nothing, still count as success', async () => {
+    const tue = ist('2026-12-01T10:00:00');
+    const raw = [
+      ...datesFrom('2026-11-03', 26, [2, 3, 4, 5, 6]).map((d) => ({ name: 'hub-candle-fixup', startedAt: ist(`${d}T00:15:00`), outcome: 'SUCCESS' })),
+      // two Monday 16:00 reruns by the ops manager, 40 s before their action rows
+      { name: 'hub-candle-fixup', startedAt: ist('2026-11-16T16:00:20'), outcome: 'SUCCESS' },
+      { name: 'hub-candle-fixup', startedAt: ist('2026-11-23T16:00:20'), outcome: 'SUCCESS' },
+    ];
+    const actions = [
+      { repairId: 'rerun-job:hub-candle-fixup', at: ist('2026-11-16T16:01:00') },
+      { repairId: 'rerun-job:hub-candle-fixup', at: ist('2026-11-23T16:01:00') },
+    ];
+    const slots = rerunSlotRows(raw, actions);
+    expect(learnSchedule(slots).has('1:16')).toBe(false);
+    // Mon 11-30 16:00 is not a slot, so a Tuesday check with the nightly on time is GREEN
+    const r = await byId('jobs.job-runs-succeed').probe(
+      deps('fresh', [], tue, { 'job-runs': [], 'job-runs-rerun': raw, 'rerun-actions': actions }),
+    );
+    expect(r.status).toBe('GREEN');
+    // without the action rows those two reruns WOULD form a Monday 16:00 slot
+    expect(learnSchedule(rerunSlotRows(raw, [])).has('1:16')).toBe(true);
+  });
+
+  it('job-runs: a retired job (RETIRED_JOB_NAMES or OPS_RETIRED_JOBS) is never judged', async () => {
+    expect(Array.isArray(RETIRED_JOB_NAMES)).toBe(true);
+    process.env.OPS_RETIRED_JOBS = ' other-job , core-mtf-interest ';
+    try {
+      const r = await byId('jobs.job-runs-succeed').probe(deps('stale'));
+      expect(r.status).toBe('GREEN');
+      expect(r.numbers.retired).toBe(1);
+    } finally {
+      delete process.env.OPS_RETIRED_JOBS;
+    }
+  });
+
+  it("job-runs: the period comes from the job's own history span, not a fixed 30 d", async () => {
+    // a 15-min job seen only since Wed 11-18 00:00 (4 runs an hour, every weekday-hour twice), last success
+    // Tue 12-01 23:00; RUNNING since 10:00 today
+    const rows: Rows = [];
+    for (const d of datesFrom('2026-11-18', 14, [0, 1, 2, 3, 4, 5, 6])) {
+      for (let h = 0; h < 24; h++) {
+        const at = `${d}T${String(h).padStart(2, '0')}:00:30`;
+        rows.push({ ...jobSlot('core-skip-followup', at), ok: BigInt(4), learn: BigInt(4) });
+      }
+    }
+    rows.push(jobSlot('core-skip-followup', '2026-12-02T10:00:00', 'running'));
+    // own span ≈ 14.5 d / 1344 runs ≈ 15.5 min ⇒ grace 31 min: a RUNNING row an hour old does not cover 10 missed
+    // hours (a fixed 30 d / 1344 ≈ 32 min period would give 64 min and wrongly cover it)
+    const r = await byId('jobs.job-runs-succeed').probe(deps('fresh', [], NOW, { 'job-runs': rows }));
+    expect(r.status).toBe('RED');
   });
 
   it('self-review: numbers carry session/sessionDate; RED when the last closed session has no diagnose call', async () => {

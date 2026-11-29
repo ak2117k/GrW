@@ -10,17 +10,36 @@ import { liveSessionClock } from '../../trade-sentinel/overnight/overnight-calen
 import { JOB_RUN_RETENTION_DAYS } from '../../../common/job-registry/job-run.types';
 import { RERUN_JOBS } from '../repairs/rerun-job';
 
-const JOB_LOOKBACK_MS = 8 * DAY_MS;
 /** Schedules are learned over job_runs' whole retention (JOB_RUN_RETENTION_DAYS = 30)… */
 const JOB_LEARN_MS = JOB_RUN_RETENTION_DAYS * DAY_MS;
-/** …and misses are judged over the last 8 days. */
-const JOB_JUDGE_MS = 8 * DAY_MS;
-/** A job_runs row started this soon after an ops-manager `rerun-job:<alias>` DONE action was triggered by it. */
-const RERUN_ATTRIBUTION_MS = 2 * MIN_MS;
-/** (jobName, alias) for every name a Task 4 rerun alias may record under. */
-const RERUN_PAIRS: ReadonlyArray<{ job: string; alias: string }> = Object.entries(RERUN_JOBS).flatMap(([alias, names]) =>
-  names.map((job) => ({ job, alias })),
+/** …and misses are judged over the last 8 days (also the output-count lookback). */
+const JOB_LOOKBACK_MS = 8 * DAY_MS;
+const JOB_JUDGE_MS = JOB_LOOKBACK_MS;
+/**
+ * A run is an ops-manager rerun when it STARTED within this long BEFORE (or at) its `rerun-job:<alias>` DONE
+ * ops_actions row: the loop stamps `at` after the repair returns, and the repair waits up to REPAIR_WAIT_MS (60 s)
+ * for the job — so the run starts first, then the action row lands.
+ */
+export const RERUN_ATTRIBUTION_MS = 3 * MIN_MS;
+/** jobName → Task 4 rerun alias, for every name an alias may record under (RERUN_JOBS). */
+const ALIAS_OF_JOB: ReadonlyMap<string, string> = new Map(
+  Object.entries(RERUN_JOBS).flatMap(([alias, names]) => names.map((job) => [job, alias] as [string, string])),
 );
+const RERUN_JOB_NAMES = [...ALIAS_OF_JOB.keys()];
+
+/**
+ * Jobs removed from the code. A removed job's rows stay in job_runs for the 30-day retention and its learned
+ * schedule keeps it RED for about 3 weeks (until its last runs age out of the learning window) — on purpose: the
+ * registry is NOT consulted, so a job that silently stopped registering can never silence itself. When a job is
+ * deliberately retired, add its jobName here (or to env OPS_RETIRED_JOBS, comma list) and it is never judged.
+ */
+export const RETIRED_JOB_NAMES: readonly string[] = Object.freeze([]);
+
+/** RETIRED_JOB_NAMES ∪ OPS_RETIRED_JOBS (trimmed, read at call time). */
+export function retiredJobNames(raw: string | undefined = process.env.OPS_RETIRED_JOBS): Set<string> {
+  return new Set([...RETIRED_JOB_NAMES, ...String(raw ?? '').split(',').map((s) => s.trim()).filter(Boolean)]);
+}
+
 const IST_OFFSET_MS = 5.5 * HOUR_MS;
 /** A scheduled hour only counts as missed once it is over by this much (the run may still be landing). */
 const JOB_SLACK_MS = 30 * MIN_MS;
@@ -34,10 +53,17 @@ const SELF_REVIEW_DUE_MIN = 24 * 60 + 60;
 /** A session's diagnose call comes after its close (NSE 15:30 IST). */
 const SESSION_CLOSE_MIN = 15 * 60 + 30;
 
-type SlotRow = {
+/** One job's runs in one IST (date, weekday, hour). */
+export type SlotRow = {
   name: string;
-  /** IST hour bucket as a naive timestamp: its UTC fields are the IST wall clock. */
-  slot: unknown;
+  /** IST date 'YYYY-MM-DD' */
+  ymd: string;
+  /** IST weekday, 0 = Sunday */
+  dow: unknown;
+  /** IST hour 0–23 */
+  hour: unknown;
+  /** earliest start in this slot */
+  first: unknown;
   ok: unknown;
   failed: unknown;
   running: unknown;
@@ -46,6 +72,67 @@ type SlotRow = {
   lastOk: unknown;
   lastRunning: unknown;
 };
+
+/** A raw job_runs row of a job in the rerun set. */
+export interface RawRun {
+  name: string;
+  startedAt: unknown;
+  outcome: string;
+}
+
+/** An ops_actions DONE row of a `rerun-job:<alias>` repair. */
+export interface RerunAction {
+  repairId: string;
+  at: unknown;
+}
+
+/** Was `run` started by one of `actions`? Same alias (any of its jobNames) and startedAt ∈ (at − 3 min, at]. */
+export function isRerunTriggered(run: RawRun, actions: readonly RerunAction[]): boolean {
+  const alias = ALIAS_OF_JOB.get(run.name);
+  const started = asDate(run.startedAt)?.getTime();
+  if (!alias || started === undefined) return false;
+  return actions.some((a) => {
+    const at = asDate(a.at)?.getTime();
+    return a.repairId === `rerun-job:${alias}` && at !== undefined && started > at - RERUN_ATTRIBUTION_MS && started <= at;
+  });
+}
+
+const OK_OUTCOMES = new Set(['SUCCESS', 'SKIPPED_LEASE']);
+
+/** Raw rerun-set runs + their rerun actions → the same (name, IST date, weekday, hour) rows the SQL returns. */
+export function rerunSlotRows(runs: readonly RawRun[], actions: readonly RerunAction[]): SlotRow[] {
+  const out = new Map<string, SlotRow & { okN: number; failedN: number; runningN: number; learnN: number }>();
+  for (const run of runs) {
+    const at = asDate(run.startedAt);
+    if (!at) continue;
+    const istAt = new Date(at.getTime() + IST_OFFSET_MS);
+    const ymd = istAt.toISOString().slice(0, 10);
+    const hour = istAt.getUTCHours();
+    const key = `${run.name}|${ymd}|${hour}`;
+    const row =
+      out.get(key) ??
+      ({ name: run.name, ymd, dow: istAt.getUTCDay(), hour, first: at, ok: 0, failed: 0, running: 0, learn: 0, lastOk: null, lastRunning: null, okN: 0, failedN: 0, runningN: 0, learnN: 0 } as SlotRow & {
+        okN: number;
+        failedN: number;
+        runningN: number;
+        learnN: number;
+      });
+    const outcome = String(run.outcome);
+    const later = (prev: unknown) => !asDate(prev) || at > (asDate(prev) as Date);
+    if (at < (asDate(row.first) as Date)) row.first = at;
+    if (OK_OUTCOMES.has(outcome)) {
+      row.okN++;
+      if (later(row.lastOk)) row.lastOk = at;
+    } else if (outcome === 'FAILED') row.failedN++;
+    else if (outcome === 'RUNNING') {
+      row.runningN++;
+      if (later(row.lastRunning)) row.lastRunning = at;
+    }
+    if ((OK_OUTCOMES.has(outcome) || outcome === 'FAILED') && !isRerunTriggered(run, actions)) row.learnN++;
+    out.set(key, row);
+  }
+  return [...out.values()].map(({ okN, failedN, runningN, learnN, ...r }) => ({ ...r, ok: okN, failed: failedN, running: runningN, learn: learnN }));
+}
 
 interface JobVerdict {
   name: string;
@@ -57,22 +144,27 @@ interface JobVerdict {
 /**
  * One job, judged on the schedule {@link learnSchedule} learns from its own rows (30 days), over the last 8.
  * RUNNING rows are neither successes nor failures. A RUNNING row newer than the last success and younger than
- * min(2× the job's period, 26 h) suppresses RED — a long run still in flight. An orphan RUNNING row left by a
- * deploy therefore suppresses RED for at most that long; after it the job is judged on its successes alone.
+ * min(2× the job's period, 26 h) suppresses RED — a long run still in flight. The period is the job's own: its
+ * history span (first row → now) over its run count. An orphan RUNNING row left by a deploy therefore suppresses
+ * RED for at most that long; after it the job is judged on its successes alone.
  */
 export function judgeJob(name: string, rows: SlotRow[], now: Date): JobVerdict {
   const clock = liveSessionClock();
   let lastOk: Date | null = null;
   let lastRunning: Date | null = null;
+  let first: Date | null = null;
   let runs = 0;
   for (const r of rows) {
     const ok = asDate(r.lastOk);
     const run = asDate(r.lastRunning);
+    const f = asDate(r.first);
     if (ok && (!lastOk || ok > lastOk)) lastOk = ok;
     if (run && (!lastRunning || run > lastRunning)) lastRunning = run;
+    if (f && (!first || f < first)) first = f;
     runs += asNum(r.ok) + asNum(r.failed);
   }
-  const period = JOB_LEARN_MS / Math.max(1, runs);
+  const span = first ? Math.max(HOUR_MS, now.getTime() - first.getTime()) : JOB_LEARN_MS;
+  const period = span / Math.max(1, runs);
   const runningGrace = Math.min(2 * period, 26 * HOUR_MS);
   const covered = !!lastRunning && (!lastOk || lastRunning > lastOk) && now.getTime() - lastRunning.getTime() < runningGrace;
   if (!lastOk) return { name, missed: 0, lastOk, reason: covered ? null : 'NO_SUCCESS' };
@@ -81,7 +173,8 @@ export function judgeJob(name: string, rows: SlotRow[], now: Date): JobVerdict {
   // RED after 2 missed slots — or 1 for a job scheduled once a week (a weekly job's "2× period" is past the window).
   const threshold = Math.max(1, Math.min(JOB_MISSED_SLOTS_RED, schedule.size));
   const nowIst = now.getTime() + IST_OFFSET_MS;
-  // Misses are judged over the last 8 days only, but from the schedule learned over 30: a stopped job stays RED.
+  // Misses are judged over the last 8 days only, from the schedule learned over 30: a stopped job stays RED until
+  // its last runs age out of the learning window (about 3 weeks) — see RETIRED_JOB_NAMES for removed jobs.
   const judgeFrom = Math.max(lastOk.getTime(), now.getTime() - JOB_JUDGE_MS) + IST_OFFSET_MS;
   let t = Math.floor(judgeFrom / HOUR_MS) * HOUR_MS + HOUR_MS;
   let missed = 0;
@@ -107,13 +200,11 @@ export function learnSchedule(rows: SlotRow[]): Set<string> {
   const seen = new Map<string, Set<string>>();
   const allDates = new Set<string>();
   for (const r of rows) {
-    const slot = asDate(r.slot);
-    if (!slot || asNum(r.learn) === 0) continue;
-    const date = slot.toISOString().slice(0, 10);
-    allDates.add(date);
-    const key = `${slot.getUTCDay()}:${slot.getUTCHours()}`;
+    if (asNum(r.learn) === 0) continue;
+    allDates.add(r.ymd);
+    const key = `${asNum(r.dow)}:${asNum(r.hour)}`;
     const dates = seen.get(key) ?? new Set<string>();
-    dates.add(date);
+    dates.add(r.ymd);
     seen.set(key, dates);
   }
   const out = new Set<string>();
@@ -123,7 +214,7 @@ export function learnSchedule(rows: SlotRow[]): Set<string> {
   return out;
 }
 
-/** Every job recorded in job_runs in the 8-day lookback succeeds on its own schedule. */
+/** Every job recorded in job_runs succeeds on its own schedule. */
 const jobRunsSucceed: HealthContract = {
   id: 'jobs.job-runs-succeed',
   module: 'job-registry',
@@ -135,47 +226,57 @@ const jobRunsSucceed: HealthContract = {
   repairs: [],
   async probe({ prisma, now }: ProbeDeps) {
     const since = new Date(now.getTime() - JOB_LEARN_MS);
-    const pairs = Prisma.join(RERUN_PAIRS.map((p) => Prisma.sql`(${p.job}, ${p.alias})`));
-    const window = `${RERUN_ATTRIBUTION_MS / 1000} seconds`;
-    // `triggered`: started within 2 min after an ops-manager rerun of this job (ops_actions DONE) — such runs
-    // still count as successes but never teach the schedule.
+    const rerunNames = Prisma.join(RERUN_JOB_NAMES);
+    // job_runs."startedAt" is a naive UTC timestamp: every bound is converted explicitly (no session-TZ reliance).
+    // Jobs outside the rerun set: aggregated in SQL to (jobName, IST date, weekday, hour) — nothing can mark them.
     const rows = await prisma.$queryRaw<SlotRow[]>`
       /* ops:job-runs */
-      SELECT x.name,
-             date_trunc('hour', x."startedAt" + interval '5 hours 30 minutes') AS slot,
-             count(*) FILTER (WHERE x.outcome IN ('SUCCESS', 'SKIPPED_LEASE')) AS ok,
-             count(*) FILTER (WHERE x.outcome = 'FAILED') AS failed,
-             count(*) FILTER (WHERE x.outcome = 'RUNNING') AS running,
-             count(*) FILTER (WHERE x.outcome IN ('SUCCESS', 'SKIPPED_LEASE', 'FAILED') AND NOT x.triggered) AS learn,
-             max(x."startedAt") FILTER (WHERE x.outcome IN ('SUCCESS', 'SKIPPED_LEASE')) AS "lastOk",
-             max(x."startedAt") FILTER (WHERE x.outcome = 'RUNNING') AS "lastRunning"
-      FROM (
-        SELECT j."jobName" AS name, j."startedAt", j.outcome::text AS outcome,
-               EXISTS (
-                 SELECT 1 FROM "ops_actions" a
-                 JOIN (VALUES ${pairs}) AS rr(job, alias) ON a.repair_id = 'rerun-job:' || rr.alias
-                 WHERE rr.job = j."jobName" AND a.outcome = 'DONE' AND a.at >= ${since}
-                   AND j."startedAt" >= a.at AND j."startedAt" < a.at + ${window}::interval
-               ) AS triggered
-        FROM "job_runs" j
-        WHERE j."startedAt" >= ${since}
-      ) x
-      GROUP BY 1, 2`;
+      SELECT "jobName" AS name,
+             to_char("startedAt" + interval '5 hours 30 minutes', 'YYYY-MM-DD') AS ymd,
+             extract(dow FROM "startedAt" + interval '5 hours 30 minutes')::int AS dow,
+             extract(hour FROM "startedAt" + interval '5 hours 30 minutes')::int AS hour,
+             min("startedAt") AS first,
+             count(*) FILTER (WHERE outcome::text IN ('SUCCESS', 'SKIPPED_LEASE')) AS ok,
+             count(*) FILTER (WHERE outcome::text = 'FAILED') AS failed,
+             count(*) FILTER (WHERE outcome::text = 'RUNNING') AS running,
+             count(*) FILTER (WHERE outcome::text IN ('SUCCESS', 'SKIPPED_LEASE', 'FAILED')) AS learn,
+             max("startedAt") FILTER (WHERE outcome::text IN ('SUCCESS', 'SKIPPED_LEASE')) AS "lastOk",
+             max("startedAt") FILTER (WHERE outcome::text = 'RUNNING') AS "lastRunning"
+      FROM "job_runs"
+      WHERE "startedAt" >= (${since}::timestamptz AT TIME ZONE 'UTC') AND "jobName" NOT IN (${rerunNames})
+      GROUP BY 1, 2, 3, 4`;
+    // The rerun set (a few nightly jobs): raw rows + the ops-manager's rerun actions, matched in rerunSlotRows.
+    const rerunRuns = await prisma.$queryRaw<RawRun[]>`
+      /* ops:job-runs-rerun */
+      SELECT "jobName" AS name, "startedAt", outcome::text AS outcome FROM "job_runs"
+      WHERE "startedAt" >= (${since}::timestamptz AT TIME ZONE 'UTC') AND "jobName" IN (${rerunNames})`;
+    const actions = await prisma.$queryRaw<RerunAction[]>`
+      /* ops:rerun-actions */
+      SELECT repair_id AS "repairId", at FROM "ops_actions"
+      WHERE repair_id LIKE 'rerun-job:%' AND outcome = 'DONE' AND at >= ${since}`;
+    const retired = retiredJobNames();
     const byJob = new Map<string, SlotRow[]>();
-    for (const r of rows) {
+    const retiredSeen = new Set<string>();
+    for (const r of [...rows, ...rerunSlotRows(rerunRuns, actions)]) {
+      if (retired.has(r.name)) {
+        retiredSeen.add(r.name);
+        continue;
+      }
       const list = byJob.get(r.name);
       if (list) list.push(r);
       else byJob.set(r.name, [r]);
     }
-    const verdicts = [...byJob].map(([name, rs]) => judgeJob(name, rs, now));
+    const judged = [...byJob];
+    const verdicts = judged.map(([name, rs]) => judgeJob(name, rs, now));
     const late = verdicts.filter((v) => v.reason !== null);
     const numbers = {
-      jobsSeen30d: byJob.size,
+      jobsSeen30d: judged.length,
+      retired: retiredSeen.size,
       late: late.length,
       lateJobs: late.map((l) => l.name).join(',') || null,
     };
     return late.length === 0
-      ? green(numbers, `${byJob.size} jobs, none missed ${JOB_MISSED_SLOTS_RED} scheduled runs`)
+      ? green(numbers, `${judged.length} jobs, none missed ${JOB_MISSED_SLOTS_RED} scheduled runs`)
       : red(
           numbers,
           `${late.length} job(s) without a SUCCESS on schedule: ${late
@@ -206,7 +307,7 @@ function outputCount(alias: string, repairs: RepairId[], files: string[]): Healt
       const rows = await prisma.$queryRaw<Array<{ startedAt: unknown; outputCount: unknown }>>`
         /* ops:output-count */
         SELECT "startedAt", "outputCount" FROM "job_runs"
-        WHERE "jobName" IN (${Prisma.join(names)}) AND "startedAt" >= ${since} AND outcome::text = 'SUCCESS'
+        WHERE "jobName" IN (${Prisma.join(names)}) AND "startedAt" >= (${since}::timestamptz AT TIME ZONE 'UTC') AND outcome::text = 'SUCCESS'
         ORDER BY "startedAt" DESC LIMIT 8`;
       const job = names.join('|');
       if (rows.length === 0) return red({ job, successes8d: 0 }, `${alias}: no SUCCESS run recorded in job_runs in 8 days`);
@@ -243,7 +344,7 @@ const billingSweep: HealthContract = {
     const rows = await prisma.$queryRaw<Array<{ outcome: string; startedAt: unknown; error: string | null }>>`
       /* ops:billing-sweep */
       SELECT outcome::text AS outcome, "startedAt", left(error, 200) AS error FROM "job_runs"
-      WHERE "jobName" IN (${Prisma.join(names)}) AND "startedAt" >= ${since} AND outcome::text <> 'RUNNING'
+      WHERE "jobName" IN (${Prisma.join(names)}) AND "startedAt" >= (${since}::timestamptz AT TIME ZONE 'UTC') AND outcome::text <> 'RUNNING'
       ORDER BY "startedAt" DESC LIMIT 1`;
     const r = rows[0];
     const at = asDate(r?.startedAt);
@@ -275,7 +376,7 @@ const selfReviewDiagnosis: HealthContract = {
     const calls = await prisma.$queryRaw<Array<{ stopReason: string | null; outputTokens: unknown; createdAt: unknown }>>`
       /* ops:self-review-diagnose */
       SELECT "stopReason", "outputTokens", "createdAt" FROM "ai_calls"
-      WHERE job = 'self-review.diagnose' AND "createdAt" >= ${closedAt}
+      WHERE job = 'self-review.diagnose' AND "createdAt" >= (${closedAt}::timestamptz AT TIME ZONE 'UTC')
       ORDER BY "createdAt" DESC LIMIT 1`;
     const run = runs[0];
     const call = calls[0];

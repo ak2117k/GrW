@@ -33,12 +33,12 @@ function aiFailureRate(group: 'trading' | 'other'): HealthContract {
           ? await prisma.$queryRaw<AiJobRow[]>`
               /* ops:ai-failure-trading */
               SELECT job, count(*) AS calls, count("errorClass") AS errors, max("errorClass") AS "maxErrorClass"
-              FROM "ai_calls" WHERE "createdAt" >= ${since} AND agent = 'trading'
+              FROM "ai_calls" WHERE "createdAt" >= (${since}::timestamptz AT TIME ZONE 'UTC') AND agent = 'trading'
               GROUP BY job`
           : await prisma.$queryRaw<AiJobRow[]>`
               /* ops:ai-failure-other */
               SELECT job, count(*) AS calls, count("errorClass") AS errors, max("errorClass") AS "maxErrorClass"
-              FROM "ai_calls" WHERE "createdAt" >= ${since} AND agent IS DISTINCT FROM 'trading'
+              FROM "ai_calls" WHERE "createdAt" >= (${since}::timestamptz AT TIME ZONE 'UTC') AND agent IS DISTINCT FROM 'trading'
               GROUP BY job`;
       const judged = rows.filter((r) => asNum(r.calls) >= AI_FAILURE_MIN_CALLS);
       const bad = judged

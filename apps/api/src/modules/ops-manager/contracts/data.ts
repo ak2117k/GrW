@@ -126,7 +126,7 @@ function mcxFreshness(name: string): HealthContract {
           AND c.token IN (
             SELECT i.token FROM "instruments" i
             WHERE i.exchange = 'MCX' AND i.name = ${name} AND i."isActive" AND i.symbol LIKE '%FUT'
-              AND i.expiry >= ${today})
+              AND i.expiry >= (${today}::timestamptz AT TIME ZONE 'UTC'))
         GROUP BY c.token ORDER BY last DESC LIMIT 1`;
       return staleness(now, asDate(rows[0]?.last), 'MCX', rows[0]?.token ?? null, 'MCX', CANDLE_OPEN_GRACE_MIN);
     },
@@ -231,7 +231,7 @@ const legacyDaily: HealthContract = {
     const rows = await prisma.$queryRaw<Array<{ last: unknown }>>`
       /* ops:legacy-candles-1d */
       SELECT max(c."timestamp") AS last FROM "candles" c JOIN "instruments" i ON i.id = c."instrumentId"
-      WHERE i.exchange = ${ref.exchange} AND i.token = ${ref.token} AND c.timeframe = '1d' AND c."timestamp" >= ${since}`;
+      WHERE i.exchange = ${ref.exchange} AND i.token = ${ref.token} AND c.timeframe = '1d' AND c."timestamp" >= (${since}::timestamptz AT TIME ZONE 'UTC')`;
     const last = asDate(rows[0]?.last);
     const numbers = { expectedDay: day, lastBarAt: iso(last) };
     return last && last.getTime() >= dayStart.getTime()
@@ -263,7 +263,7 @@ function chainFreshness(name: string, venue: Venue): HealthContract {
         /* ops:option-chain */
         SELECT max(o."timestamp") AS last, count(*) AS rows
         FROM "oi_snapshots" o JOIN "instruments" i ON i.id = o."instrumentId"
-        WHERE o."timestamp" >= ${since} AND i.name = ${name} AND i."optionType" IN ('CE', 'PE')`;
+        WHERE o."timestamp" >= (${since}::timestamptz AT TIME ZONE 'UTC') AND i.name = ${name} AND i."optionType" IN ('CE', 'PE')`;
       const last = asDate(rows[0]?.last);
       const age = ageMin(last, now);
       const numbers = { lastSnapshotAt: iso(last), ageMin: age, rows30m: asNum(rows[0]?.rows), maxMin: CHAIN_STALE_MAX_MIN };
@@ -357,7 +357,7 @@ const newsIngest: HealthContract = {
     const since = new Date(now.getTime() - DAY_MS);
     const rows = await prisma.$queryRaw<Array<{ last: unknown }>>`
       /* ops:news-ingest */
-      SELECT max("fetchedAt") AS last FROM "news_articles" WHERE "fetchedAt" >= ${since}`;
+      SELECT max("fetchedAt") AS last FROM "news_articles" WHERE "fetchedAt" >= (${since}::timestamptz AT TIME ZONE 'UTC')`;
     const last = asDate(rows[0]?.last);
     const age = ageMin(last, now);
     const numbers = { lastFetchedAt: iso(last), ageMin: age, maxMin: NEWS_FETCH_MAX_MIN };
@@ -386,9 +386,9 @@ const newsSentiment: HealthContract = {
     const rows = await prisma.$queryRaw<Array<{ articles: unknown; calls: unknown; ok: unknown }>>`
       /* ops:news-sentiment */
       SELECT
-        (SELECT count(*) FROM "news_articles" WHERE "fetchedAt" >= ${since}) AS articles,
-        (SELECT count(*) FROM "ai_calls" WHERE job = 'news.sentiment' AND "createdAt" >= ${since}) AS calls,
-        (SELECT count(*) FROM "ai_calls" WHERE job = 'news.sentiment' AND "createdAt" >= ${since} AND "errorClass" IS NULL) AS ok`;
+        (SELECT count(*) FROM "news_articles" WHERE "fetchedAt" >= (${since}::timestamptz AT TIME ZONE 'UTC')) AS articles,
+        (SELECT count(*) FROM "ai_calls" WHERE job = 'news.sentiment' AND "createdAt" >= (${since}::timestamptz AT TIME ZONE 'UTC')) AS calls,
+        (SELECT count(*) FROM "ai_calls" WHERE job = 'news.sentiment' AND "createdAt" >= (${since}::timestamptz AT TIME ZONE 'UTC') AND "errorClass" IS NULL) AS ok`;
     const articles = asNum(rows[0]?.articles);
     const calls = asNum(rows[0]?.calls);
     const ok = asNum(rows[0]?.ok);

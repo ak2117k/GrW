@@ -7,7 +7,8 @@
 // Missing token/chat id -> the note is skipped (workflows stay inert until secrets exist).
 // A failed send never fails the workflow: it is a warning.
 //
-// CLI: node notify.mjs <kind> [--item item.json] [--review OPS_FIX_REVIEW.json] [--pr <url>] [--reason <text>]
+// CLI: node notify.mjs <kind> [--item item.json] [--review OPS_FIX_REVIEW.json] [--pr <url>] [--reason <text>] [--verdict <v>]
+//   node notify.mjs marker < body.md                       item id from a PR body's ops-fix-item marker
 //   kind: PR_READY | PR_DRAFT | NO_PR | MERGED | ERROR
 //   node notify.mjs title --item item.json                 PR title to stdout
 //   node notify.mjs body --item .. --review .. --summary .. --proof .. [--draft] [--trading]   PR body to stdout
@@ -37,7 +38,9 @@ function clip(s, n) {
 }
 
 /** Plain-text message (no parse mode, so no escaping), never longer than TELEGRAM_MAX. */
-export function buildMessage({ kind, item = null, review = null, prUrl = '', reason = '' }) {
+export function buildMessage({ kind, item = null, review = null, prUrl = '', reason = '', verdict: finalVerdict = '' }) {
+  /** The worker's final verdict (e.g. a forbidden-path REJECT) wins over the reviewer's. */
+  const verdict = finalVerdict || review?.verdict || '';
   const lines = [HEADLINES[kind] ?? `Ops fix: ${kind}`];
   if (item) lines.push(`Check: ${clip(item.contractId ?? item.id, 120)} (${item.severity ?? '?'})`);
   const problem = review?.problem || item?.diagnosis?.cause || item?.purpose;
@@ -53,8 +56,8 @@ export function buildMessage({ kind, item = null, review = null, prUrl = '', rea
   }
   if (review?.verdict) lines.push('', `Review: ${review.verdict}${review.reason ? ` - ${clip(review.reason, 600)}` : ''}`);
   if (reason) lines.push('', `Why: ${clip(reason, 600)}`);
-  if (kind === 'NO_PR' && review?.verdict === 'REJECT') lines.push('This needs your action; the worker will not retry it.');
-  if (kind === 'NO_PR' && review?.verdict === 'CAUSE_UNPROVEN') lines.push('Sent back to diagnosis for more evidence.');
+  if (kind === 'NO_PR' && verdict === 'REJECT') lines.push('Marked for your action in the app (REVIEW_REJECTED); the worker will not retry it.');
+  if (kind === 'NO_PR' && verdict === 'CAUSE_UNPROVEN') lines.push('Sent back to diagnosis for more evidence (CAUSE_UNPROVEN).');
   if (prUrl) lines.push('', `PR: ${prUrl}`);
   if (kind === 'PR_READY' || kind === 'PR_DRAFT') lines.push('Approve it in the GitHub app; it merges only when every venue is closed.');
   let text = lines.join('\n');
@@ -67,6 +70,12 @@ export function buildMessage({ kind, item = null, review = null, prUrl = '', rea
 
 /** Marker the merge workflow reads to map a PR back to its queue item. */
 export const ITEM_MARKER = (id) => `<!-- ops-fix-item: ${String(id).replace(/-->/g, '')} -->`;
+
+/** Reads the item id back from a PR body; tolerant of spacing. Null when there is no marker. */
+export function parseItemMarker(body) {
+  const m = /<!--\s*ops-fix-item:\s*(\S(?:.*?\S)?)\s*-->/.exec(String(body ?? ''));
+  return m ? m[1] : null;
+}
 
 export function prTitle(item) {
   return clip(`fix(ops): ${item?.contractId ?? item?.id} - ${item?.diagnosis?.cause ?? item?.purpose ?? 'health contract red'}`, 120);
@@ -146,6 +155,13 @@ function readText(path) {
 
 async function main(argv) {
   const [kind, ...args] = argv;
+  if (kind === 'marker') {
+    // PR body on stdin -> item id on stdout (empty when absent)
+    const chunks = [];
+    for await (const c of process.stdin) chunks.push(c);
+    process.stdout.write(parseItemMarker(Buffer.concat(chunks).toString('utf8')) ?? '');
+    return;
+  }
   if (kind === 'title') {
     process.stdout.write(prTitle(readJson(argValue(args, '--item'))));
     return;
@@ -171,6 +187,7 @@ async function main(argv) {
     review: readJson(argValue(args, '--review')),
     prUrl: argValue(args, '--pr') ?? '',
     reason: argValue(args, '--reason') ?? '',
+    verdict: argValue(args, '--verdict') ?? '',
   });
   const r = await sendTelegram({ token, chatId: process.env.TELEGRAM_ALERT_CHAT_ID, text });
   console.log(r.sent ? 'telegram: sent' : `::warning::${r.reason}`);

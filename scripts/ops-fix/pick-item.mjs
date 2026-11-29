@@ -1,12 +1,18 @@
 #!/usr/bin/env node
 // Ops-fix worker routing (spec docs/superpowers/specs/2026-11-29-ops-manager-design.md §6):
-// which queue item to work on, the branch it gets, and what a review verdict means for the PR.
+// which queue item to work on, the branch it gets, which paths a fix may touch, and what a
+// review verdict + the workflow's own proof mean for the PR.
 //
-// CLI (used by .github/workflows/ops-fix.yml; every command writes its results to GITHUB_OUTPUT):
-//   node pick-item.mjs pick <queue.json> <skips.json> <item-out.json>   -> found, id, branch, severity, fingerprint
-//   node pick-item.mjs decide <OPS_FIX_REVIEW.json> <round> <changed-files.txt>  -> action, verdict, trading
-//   node pick-item.mjs skip <skips.json> <fingerprint> <id> <verdict>   record a no-PR outcome
-//   node pick-item.mjs trading <changed-files.txt>                       -> trading=true|false
+// The workflows run a copy of this file taken from the pristine base commit (never the patched tree).
+//
+// CLI (results go to GITHUB_OUTPUT and stdout):
+//   pick <queue.json> <skips.json> <item-out.json>        -> found, id, branch, severity, fingerprint
+//   classify <porcelain-z-file> <allowed.txt> <refused.txt>  split `git status --porcelain -z` paths
+//   check-paths <changed.txt>                               -> refused=<n>, refused_list=...
+//   decide <review.json> <round> <changed.txt> <proof> <edited> <refused.txt>
+//                                                           -> action, verdict, reason, report, trading
+//   skip <skips.json> <fingerprint> <id> <verdict>          park an item (worker fault / failed POST)
+//   trading <changed.txt>                                   -> trading=true|false
 
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -14,38 +20,59 @@ import { pathToFileURL } from 'node:url';
 
 export const SEVERITY_ORDER = Object.freeze(['TRADING', 'DATA', 'HYGIENE']);
 export const VERDICTS = Object.freeze(['APPROVE', 'BETTER_FIX', 'NEEDS_TEST', 'REJECT', 'CAUSE_UNPROVEN']);
+/** Queue prStates that mean "the worker already gave its answer for this diagnosis". */
+export const ANSWERED_STATES = Object.freeze(['REVIEW_REJECTED', 'CAUSE_UNPROVEN']);
 export const MAX_ROUNDS = 2;
-/** A no-PR outcome (REJECT / CAUSE_UNPROVEN / error) parks the same item+diagnosis this long. */
+/** Parks an item+diagnosis after a worker fault or a failed status POST. */
 export const SKIP_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-/** A worker fault (action failed, unusable review) parks the item only this long, then it is retried. */
-export const ERROR_SKIP_TTL_MS = 6 * 60 * 60 * 1000;
-const WORKER_FAULTS = new Set(['ERROR', 'INVALID_REVIEW', 'REVIEWER_EDITED']);
 
-const TRADING_MODULES =
-  /(^|\/)modules\/(exit-authority|trade-sentinel|sentinel-executor|signal-trader|desk-manager|trade-engine|auto-execution|trade-core)\//;
-/** The worker may never change its own rails: workflows, skills, repo instructions. */
-const FORBIDDEN_PATHS = /^(\.github\/|\.claude\/|CLAUDE\.md$)/;
+const TRADING_MODULES = [
+  'exit-authority', 'trade-sentinel', 'sentinel-executor', 'signal-trader', 'desk-manager', 'trade-engine',
+  'auto-execution', 'trade-core', 'auto-trade', 'exit-discipline', 'exit-noise', 'trade-tracker',
+  'entry-engine', 'paper-sentinel',
+];
+const TRADING_RE = new RegExp(`(^|/)modules/(${TRADING_MODULES.join('|')})(/|$)`);
 
-/** Same item + same diagnosis -> same fingerprint; a re-diagnosis gives a new one (and a new attempt). */
+const norm = (p) => String(p ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+
+/** Why a path may not be in an ops-fix diff, or null when it may. */
+export function refusedReason(path) {
+  const p = norm(path);
+  const base = p.split('/').pop() ?? '';
+  if (!p) return null;
+  if (/^(\.github|\.claude|scripts\/ops-fix)(\/|$)/.test(p)) return 'worker rails (.github/.claude/scripts/ops-fix)';
+  if (/(^|\/)CLAUDE\.md$/.test(p)) return 'repo instructions (CLAUDE.md)';
+  if (/^gha-creds/i.test(base)) return 'cloud credentials file';
+  if (/\.(pem|p12|pfx|key|keystore|jks)$/i.test(base)) return 'key material';
+  if (/(credential|secret|service[-_]?account|private[-_]?key)/i.test(base)) return 'credential-like file name';
+  if (/\.json$/i.test(base) && !p.startsWith('apps/')) return 'JSON outside apps/ (key-like)';
+  if (/(^|\/)\.env(\.|$)/.test(p)) return 'env file';
+  return null;
+}
+
+export function refusedPaths(paths) {
+  return paths.map(norm).filter(Boolean).map((p) => ({ path: p, reason: refusedReason(p) })).filter((r) => r.reason);
+}
+
+/** True when the diff touches a trading module or any path segment containing `risk`. */
+export function touchesTradingCode(paths) {
+  return paths.map(norm).some((p) => TRADING_RE.test(p) || p.split('/').some((seg) => /risk/i.test(seg)));
+}
+
+/** Same item + same diagnosis -> same fingerprint; a re-diagnosis gives a new one. */
 export function itemFingerprint(item) {
   const basis = JSON.stringify({ id: item?.id ?? null, diagnosis: item?.diagnosis ?? null });
   return createHash('sha256').update(basis).digest('hex').slice(0, 16);
 }
 
-/** Live skip entries (younger than SKIP_TTL_MS). */
 export function liveSkips(skips, now = Date.now()) {
   const entries = Array.isArray(skips?.entries) ? skips.entries : [];
-  return entries.filter(
-    (e) =>
-      e &&
-      typeof e.fingerprint === 'string' &&
-      now - Date.parse(e.at) < (WORKER_FAULTS.has(e.verdict) ? ERROR_SKIP_TTL_MS : SKIP_TTL_MS),
-  );
+  return entries.filter((e) => e && typeof e.fingerprint === 'string' && now - Date.parse(e.at) < SKIP_TTL_MS);
 }
 
 /**
- * First item without a prUrl (and not parked by a recent no-PR outcome), in severity order
- * TRADING > DATA > HYGIENE; queue order is kept inside one severity. Unknown severity sorts last.
+ * First item with no prUrl, not already answered (REVIEW_REJECTED / CAUSE_UNPROVEN) and not parked,
+ * in severity order TRADING > DATA > HYGIENE; queue order is kept inside one severity.
  */
 export function pickItem(items, { skips, now = Date.now() } = {}) {
   const parked = new Set(liveSkips(skips, now).map((e) => e.fingerprint));
@@ -55,33 +82,30 @@ export function pickItem(items, { skips, now = Date.now() } = {}) {
   };
   const candidates = (Array.isArray(items) ? items : [])
     .map((item, index) => ({ item, index }))
-    .filter(({ item }) => item && item.id && !item.prUrl && !parked.has(itemFingerprint(item)));
+    .filter(
+      ({ item }) =>
+        item && item.id && !item.prUrl && !ANSWERED_STATES.includes(item.prState) && !parked.has(itemFingerprint(item)),
+    );
   candidates.sort((a, b) => rank(a.item.severity) - rank(b.item.severity) || a.index - b.index);
   return candidates[0]?.item ?? null;
 }
 
-/** `ops-fix/<item-id>`; characters git refs refuse (e.g. the ':' in `ticket:<key>`) become '-'. */
+function slug(s) {
+  return String(s).replace(/[^A-Za-z0-9._-]+/g, '-').replace(/\.{2,}/g, '.').replace(/^[-.]+|[-.]+$/g, '');
+}
+
+/**
+ * Collision-free branch: `ticket:<key>` -> `ops-fix/t-<key>`, other ids -> `ops-fix/i-<id>`.
+ * When sanitising changed anything, a short hash of the raw id is appended so two ids never share a branch.
+ */
 export function branchFor(id) {
-  const slug = String(id)
-    .replace(/[^A-Za-z0-9._-]+/g, '-')
-    .replace(/\.{2,}/g, '.')
-    .replace(/^[-.]+|[-.]+$/g, '')
-    .slice(0, 100);
-  if (!slug) throw new Error(`item id ${JSON.stringify(id)} gives an empty branch name`);
-  return `ops-fix/${slug}`;
-}
-
-/** True when the diff touches a trading module or any risk file -> PR label `trading-code`. */
-export function touchesTradingCode(paths) {
-  return paths.some((p) => {
-    const n = String(p).replace(/\\/g, '/');
-    const base = n.split('/').pop() ?? '';
-    return TRADING_MODULES.test(n) || /risk/i.test(base);
-  });
-}
-
-export function forbiddenPaths(paths) {
-  return paths.map((p) => String(p).replace(/\\/g, '/')).filter((p) => FORBIDDEN_PATHS.test(p));
+  const raw = String(id ?? '');
+  const isTicket = raw.startsWith('ticket:');
+  const rest = isTicket ? raw.slice('ticket:'.length) : raw;
+  const s = slug(rest).slice(0, 80);
+  if (!s) throw new Error(`item id ${JSON.stringify(id)} gives an empty branch name`);
+  const hash = createHash('sha256').update(raw).digest('hex').slice(0, 8);
+  return `ops-fix/${isTicket ? 't' : 'i'}-${s}${s === rest ? '' : `-${hash}`}`;
 }
 
 /** Validates the fix-review output schema (.claude/skills/ops-fix-review/SKILL.md). Returns error strings. */
@@ -102,37 +126,47 @@ export function reviewErrors(review) {
 }
 
 /**
- * What the worker does after review round `round` (1-based):
- *   PR_READY  - APPROVE: PR opened ready for the owner
- *   REDO      - BETTER_FIX / NEEDS_TEST inside the round limit: fixer redoes with the review attached
- *   PR_DRAFT  - BETTER_FIX / NEEDS_TEST after MAX_ROUNDS: draft PR with both options laid out
- *   NO_PR     - REJECT (-> owner action) / CAUSE_UNPROVEN (-> back to diagnosis) / unusable output
+ * What the worker does after review round `round` (1-based). `proof` is the workflow's own measurement
+ * (proof.mjs): OK | NO_RUNNABLE_SPEC | FAILS_ON_FIX | PASSES_ON_OLD_CODE | OLD_CODE_SUITE_ERROR | ...
+ *   PR_READY - APPROVE with a proven cause and PROOF=OK
+ *   REDO     - BETTER_FIX / NEEDS_TEST / APPROVE without PROOF=OK, inside the round limit
+ *   PR_DRAFT - the same after MAX_ROUNDS, or APPROVE with no runnable spec (owner must test)
+ *   NO_PR    - report REVIEW_REJECTED or CAUSE_UNPROVEN to the app; report null = worker fault (park)
  */
-export function decide(review, round, { changedFiles = [] } = {}) {
+export function decide(review, round, { changedFiles = [], proof = '', edited = false, refused = [] } = {}) {
+  const fault = (verdict, reason) => ({ action: 'NO_PR', verdict, reason, report: null });
+  const rejected = (reason) => ({ action: 'NO_PR', verdict: 'REJECT', reason, report: 'REVIEW_REJECTED' });
+  const unproven = (reason) => ({ action: 'NO_PR', verdict: 'CAUSE_UNPROVEN', reason, report: 'CAUSE_UNPROVEN' });
+  const redoOrDraft = (verdict, reason) =>
+    round < MAX_ROUNDS ? { action: 'REDO', verdict, reason, report: null } : { action: 'PR_DRAFT', verdict, reason, report: null };
+
+  if (edited) return fault('REVIEWER_EDITED', 'the reviewer changed files; review discarded');
+  const bad = [
+    ...refused.map((p) => ({ path: norm(p), reason: refusedReason(p) ?? 'refused by the worker' })),
+    ...refusedPaths(changedFiles),
+  ];
+  if (bad.length) {
+    return rejected(`forbidden path(s) in the fix: ${[...new Set(bad.map((b) => `${b.path} (${b.reason})`))].join(', ')}`);
+  }
   const errs = reviewErrors(review);
-  if (errs.length) return { action: 'NO_PR', verdict: 'INVALID_REVIEW', reason: `review output unusable: ${errs.join('; ')}` };
-  const forbidden = forbiddenPaths(changedFiles);
-  if (forbidden.length) {
-    return { action: 'NO_PR', verdict: 'REJECT', reason: `fix touches the worker's own rails: ${forbidden.join(', ')}` };
+  if (errs.length) return fault('INVALID_REVIEW', `review output unusable: ${errs.join('; ')}`);
+  if (changedFiles.length === 0) return unproven(`no code change was made. ${review.reason}`);
+  if (review.verdict === 'APPROVE' && review.causeProven !== true) return unproven(`approved but cause not proven. ${review.reason}`);
+  if (review.verdict === 'REJECT') return rejected(review.reason);
+  if (review.verdict === 'CAUSE_UNPROVEN') return unproven(review.reason);
+  if (review.verdict === 'APPROVE') {
+    if (proof === 'OK') return { action: 'PR_READY', verdict: 'APPROVE', reason: review.reason, report: null };
+    if (proof === 'NO_RUNNABLE_SPEC') {
+      return {
+        action: 'PR_DRAFT',
+        verdict: 'APPROVE',
+        reason: `no runnable apps/api spec - the owner must test this by hand; it can never auto-merge. ${review.reason}`,
+        report: null,
+      };
+    }
+    return redoOrDraft('NEEDS_TEST', `workflow proof is ${proof || 'missing'} (needs: fails on old code, passes on the fix). ${review.reason}`);
   }
-  if (changedFiles.length === 0) {
-    return { action: 'NO_PR', verdict: 'CAUSE_UNPROVEN', reason: `no code change was made. ${review.reason}` };
-  }
-  // An APPROVE with an unproven cause contradicts step 1 of the skill: treat it as unproven.
-  if (review.verdict === 'APPROVE' && review.causeProven !== true) {
-    return { action: 'NO_PR', verdict: 'CAUSE_UNPROVEN', reason: `approved but cause not proven. ${review.reason}` };
-  }
-  switch (review.verdict) {
-    case 'APPROVE':
-      return { action: 'PR_READY', verdict: 'APPROVE', reason: review.reason };
-    case 'BETTER_FIX':
-    case 'NEEDS_TEST':
-      return round < MAX_ROUNDS
-        ? { action: 'REDO', verdict: review.verdict, reason: review.reason }
-        : { action: 'PR_DRAFT', verdict: review.verdict, reason: review.reason };
-    default:
-      return { action: 'NO_PR', verdict: review.verdict, reason: review.reason };
-  }
+  return redoOrDraft(review.verdict, review.reason);
 }
 
 function setOutput(name, value) {
@@ -142,7 +176,7 @@ function setOutput(name, value) {
 }
 
 function readJson(path, fallback) {
-  if (!existsSync(path)) return fallback;
+  if (!path || !existsSync(path)) return fallback;
   try {
     return JSON.parse(readFileSync(path, 'utf8'));
   } catch {
@@ -150,12 +184,26 @@ function readJson(path, fallback) {
   }
 }
 
-function readLines(path) {
-  if (!existsSync(path)) return [];
-  return readFileSync(path, 'utf8')
+export function readLines(path) {
+  if (!path || !existsSync(path)) return [];
+  return readFileSync(path, 'utf8').split(/\r?\n/).map(norm).filter(Boolean);
+}
+
+/** Paths from `git status --porcelain=v1 -z --untracked-files=all` (no renames: nothing is staged yet). */
+export function porcelainPaths(z) {
+  return String(z)
+    .split('\0')
+    .filter((e) => e.length > 3)
+    .map((e) => norm(e.slice(3)));
+}
+
+/** Paths from `git apply --numstat` output ("added<TAB>deleted<TAB>path"). */
+export function numstatPaths(text) {
+  return String(text)
     .split(/\r?\n/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+    .map((l) => l.split('\t'))
+    .filter((c) => c.length >= 3)
+    .map((c) => norm(c.slice(2).join('\t')));
 }
 
 function main(argv) {
@@ -174,13 +222,43 @@ function main(argv) {
     setOutput('fingerprint', itemFingerprint(item));
     return;
   }
+  if (cmd === 'classify') {
+    const [zPath, allowedPath, refusedPath] = a;
+    const paths = porcelainPaths(readFileSync(zPath, 'utf8'));
+    const refused = paths.filter((p) => refusedReason(p));
+    const allowed = paths.filter((p) => !refusedReason(p));
+    writeFileSync(allowedPath, allowed.join('\n') + (allowed.length ? '\n' : ''));
+    writeFileSync(refusedPath, refused.join('\n') + (refused.length ? '\n' : ''));
+    setOutput('changed', allowed.length);
+    setOutput('refused', refused.length);
+    return;
+  }
+  if (cmd === 'numstat') {
+    // numstat <numstat.txt> <changed-out.txt>
+    const paths = numstatPaths(readFileSync(a[0], 'utf8'));
+    writeFileSync(a[1], paths.join('\n') + (paths.length ? '\n' : ''));
+    setOutput('changed', paths.length);
+    return;
+  }
+  if (cmd === 'check-paths') {
+    const bad = refusedPaths(readLines(a[0]));
+    setOutput('refused', bad.length);
+    setOutput('refused_list', bad.map((b) => `${b.path} (${b.reason})`).join(', '));
+    return;
+  }
   if (cmd === 'decide') {
-    const [reviewPath, round, filesPath] = a;
+    const [reviewPath, round, filesPath, proof, edited, refusedPath] = a;
     const changedFiles = readLines(filesPath);
-    const d = decide(readJson(reviewPath, null), Number(round), { changedFiles });
+    const d = decide(readJson(reviewPath, null), Number(round), {
+      changedFiles,
+      proof: proof ?? '',
+      edited: edited === 'true',
+      refused: readLines(refusedPath),
+    });
     setOutput('action', d.action);
     setOutput('verdict', d.verdict);
-    setOutput('reason', d.reason.slice(0, 500));
+    setOutput('reason', d.reason.slice(0, 600));
+    setOutput('report', d.report ?? '');
     setOutput('trading', String(touchesTradingCode(changedFiles)));
     return;
   }
@@ -195,7 +273,7 @@ function main(argv) {
     setOutput('trading', String(touchesTradingCode(readLines(a[0]))));
     return;
   }
-  throw new Error('usage: pick-item.mjs pick|decide|skip|trading ...');
+  throw new Error('usage: pick-item.mjs pick|classify|numstat|check-paths|decide|skip|trading ...');
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {

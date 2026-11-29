@@ -3,21 +3,27 @@
 //
 // Talks to the two token-guarded API routes (Task 7):
 //   GET  <base>/api/ops-manager/code-fix-queue           -> { mergeWindowOpen, items: [...] }
-//   POST <base>/api/ops-manager/code-fix-queue/:id/status   { prState, prUrl }
+//   POST <base>/api/ops-manager/code-fix-queue/:id/status   { prState, prUrl, reason? }
+//     prState: OPENED|APPROVED|MERGED|CLOSED|DRAFT (with prUrl) or REVIEW_REJECTED|CAUSE_UNPROVEN
+//     (prUrl null, reason = the reviewer's reason). The last two need Task 7 to accept them.
 //
 // The bearer token (OPS_FIX_TOKEN) is read from the environment only, sent in the
 // Authorization header only, and scrubbed from every message this script prints.
 //
 // CLI (used by .github/workflows/ops-fix*.yml):
 //   node queue-client.mjs get <out.json>                 write the queue to a file
-//   node queue-client.mjs status <id> <prState> <prUrl>  report a PR state (exit 1 on failure)
+//   node queue-client.mjs status <id> <state> <prUrl|-> [reason]   report a state (exit 1 on failure)
 //   node queue-client.mjs merge-gate <queue.json>        print open=true|false (+ GITHUB_OUTPUT)
+//   node queue-client.mjs gate-live                      re-fetch the queue now, then the same gate
 
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 export const QUEUE_PATH = '/api/ops-manager/code-fix-queue';
 export const PR_STATES = Object.freeze(['OPENED', 'APPROVED', 'MERGED', 'CLOSED', 'DRAFT']);
+/** Review outcomes with no PR (prUrl null): the app moves the item to OWNER_ACTION / back to diagnosis. */
+export const VERDICT_STATES = Object.freeze(['REVIEW_REJECTED', 'CAUSE_UNPROVEN']);
+export const STATUS_STATES = Object.freeze([...PR_STATES, ...VERDICT_STATES]);
 const TIMEOUT_MS = 30_000;
 
 /** Replaces every non-empty secret in `text` with `***`. */
@@ -66,18 +72,18 @@ export async function fetchQueue({ base, token, fetchImpl }) {
   return q;
 }
 
-/** POST one PR state. Only the two fields the endpoint accepts are sent. */
-export async function postStatus({ base, token, id, prState, prUrl, fetchImpl }) {
-  if (!PR_STATES.includes(prState)) throw new Error(`prState must be one of ${PR_STATES.join('|')}`);
+/**
+ * POST one state. PR states need a prUrl; REVIEW_REJECTED / CAUSE_UNPROVEN carry prUrl null and the
+ * reviewer's reason (clipped to 2000 chars).
+ */
+export async function postStatus({ base, token, id, prState, prUrl, reason, fetchImpl }) {
+  if (!STATUS_STATES.includes(prState)) throw new Error(`prState must be one of ${STATUS_STATES.join('|')}`);
   if (!id) throw new Error('item id is required');
-  return call({
-    base,
-    token,
-    path: `${QUEUE_PATH}/${encodeURIComponent(id)}/status`,
-    method: 'POST',
-    body: { prState, prUrl: prUrl || null },
-    fetchImpl,
-  });
+  const url = prUrl && prUrl !== '-' ? prUrl : null;
+  if (PR_STATES.includes(prState) && !url) throw new Error(`${prState} needs a prUrl`);
+  const body = { prState, prUrl: url };
+  if (VERDICT_STATES.includes(prState)) body.reason = String(reason ?? '').slice(0, 2000);
+  return call({ base, token, path: `${QUEUE_PATH}/${encodeURIComponent(id)}/status`, method: 'POST', body, fetchImpl });
 }
 
 /**
@@ -106,9 +112,21 @@ async function main(argv) {
     return;
   }
   if (cmd === 'status') {
-    const [id, prState, prUrl] = args;
-    await postStatus({ base, token, id, prState, prUrl });
+    const [id, prState, prUrl, reason] = args;
+    await postStatus({ base, token, id, prState, prUrl, reason });
     console.log(`status ${id} -> ${prState}`);
+    return;
+  }
+  if (cmd === 'gate-live') {
+    // Re-fetch and re-check right before an irreversible step; any failure -> closed.
+    let gate;
+    try {
+      gate = mergeGate(await fetchQueue({ base, token }));
+    } catch (err) {
+      gate = { open: false, reason: `queue unreachable: ${redact(err?.message ?? err, [token])}` };
+    }
+    console.log(`open=${gate.open} (${gate.reason})`);
+    setOutput('open', String(gate.open));
     return;
   }
   if (cmd === 'merge-gate') {

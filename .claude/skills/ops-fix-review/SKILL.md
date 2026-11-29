@@ -12,10 +12,12 @@ trust its summary.
 **You must not edit code.** Do not change, create, stage, stash, check out or delete any file in the repository.
 The only file you write is `OPS_FIX_REVIEW.json` at the repo root. The workflow checks `git status` after you
 finish; any other change throws your review away and no PR is opened. If the fix needs a change, say so in the
-verdict (`BETTER_FIX` / `NEEDS_TEST`); the fixer makes it.
+verdict (`BETTER_FIX` / `NEEDS_TEST`); the fixer makes it. Do not read `gha-creds-*.json` or the runner's temp
+directory.
 
 This skill is versioned with the code and changed only by a reviewed PR. The ops-fix worker is not allowed to
-change it (a diff under `.github/` or `.claude/` is rejected before you are asked).
+change it (a diff under `.github/`, `.claude/`, `scripts/ops-fix/` or any `CLAUDE.md` is rejected by the
+workflow whatever your verdict).
 
 ## Inputs (paths given in your prompt)
 
@@ -87,9 +89,11 @@ step 1, `REJECT` in steps 3 and 7); still fill every field of the output.
    elsewhere and say whether this fix should cover it.
 5. **Optimal?** Pick the best option (the submitted fix is one row of the table). If it is not the submitted one →
    `BETTER_FIX`, with `chosen` concrete enough for the fixer to implement: files, function, what changes.
-6. **Proof.** Use `.ops-fix/proof.txt`. The new test must fail on the old code and pass on the new, and it must pin
-   the real failure with prod-shaped data from the evidence, not a toy value. Missing, passing on old code, or toy →
-   `NEEDS_TEST`.
+6. **Proof.** Use `.ops-fix/proof.txt` (the workflow's own jest run; its last line is `PROOF=...`). The new test
+   must fail on the old code and pass on the new (`PROOF=OK`), and it must pin the real failure with prod-shaped
+   data from the evidence, not a toy value. Any other PROOF value, or a toy test → `NEEDS_TEST`. The workflow
+   enforces this too: an `APPROVE` without `PROOF=OK` becomes another round or a draft, and
+   `PROOF=NO_RUNNABLE_SPEC` becomes a draft that never auto-merges.
 7. **Rules.** Repo `CLAUDE.md` and the plan's Global Constraints. Always `REJECT`: a changed numeric limit, size,
    threshold, lot count, loss cap, timeout used as a trading limit, or the hold list; anything decided on 1 m bars
    (15 m is the smallest unit); a secret, token or credential in code, tests or logs; a change to env, config or

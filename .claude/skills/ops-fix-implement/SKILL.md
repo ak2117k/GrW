@@ -10,7 +10,8 @@ You are the fixer in the ops-fix worker (`.github/workflows/ops-fix.yml`, spec
 your diff with `.claude/skills/ops-fix-review/SKILL.md`; read that skill first so you know what it rejects.
 
 The workflow commits your changes and opens the PR. **Do not commit, push, create branches, or call GitHub.**
-Do not touch `.github/`, `.claude/` or `CLAUDE.md` (such a diff is rejected without review).
+Never touch `.github/`, `.claude/`, `scripts/ops-fix/`, any `CLAUDE.md`, env files, key/credential files, or a
+`.json` file outside `apps/`: such a path is kept out of the patch and the whole fix is rejected.
 
 ## Inputs
 
@@ -28,9 +29,14 @@ Do not touch `.github/`, `.claude/` or `CLAUDE.md` (such a diff is rejected with
 2. **Reproduce from the evidence.** Find the code path in `files` (and its callers). Check `git log` / `git blame`
    on those lines for an earlier fix or revert. If the evidence does not let you reproduce the failure, **make no
    code change**: write the summary with `Cause: NOT REPRODUCED` and what evidence is missing, and stop.
-3. **Failing test first.** Add or extend the spec next to the code (`*.spec.ts`, jest). Use prod-shaped values
-   from the evidence (real symbols, timestamps in IST/UTC as stored, real row shapes), not toy data. Run it and see
-   it fail for the reason in the evidence.
+3. **Failing test first.** Add or extend the spec next to the code (`apps/api/**/<name>.spec.ts`, jest). Use
+   prod-shaped values from the evidence (real symbols, timestamps in IST/UTC as stored, real row shapes), not toy
+   data. Run it and see it fail for the reason in the evidence.
+   The workflow measures this itself: it runs the touched specs on your fix (all must pass), then puts every
+   changed non-test file back to the base commit and runs them again. It needs **at least one failing test and no
+   suite that fails to run** on the old code. So the test must call code that already exists on the base (a
+   test that imports a brand-new function fails to compile there and does not count). No apps/api spec at all
+   means a draft PR that never auto-merges.
 4. **Smallest root fix.** Remove the cause, at the source. Prefer an existing helper (grep first; this codebase
    often has one). Do not hide the symptom: no widened checks, no catch-and-ignore, no marking SUCCESS, no retry
    around a wrong call, no default that masks a missing value. If the same bug shape exists in a sibling (grep),
@@ -57,7 +63,8 @@ Do not touch `.github/`, `.claude/` or `CLAUDE.md` (such a diff is rejected with
   fix needs one, make no change and say so in the summary: it is an owner decision.
 - Never decide anything on 1 m bars; 15 m is the smallest analysis unit (reading a last-bar time from candles_1m is
   fine).
-- Never add or print secrets, tokens, credentials or env values. Do not read `gha-creds-*.json` or env vars.
+- Never add or print secrets, tokens, credentials or env values. Do not read `gha-creds-*.json`, env vars or
+  anything under the runner's temp directory. Network access is blocked except the model endpoint.
 - No changes to env files, config defaults, schema/migrations or feature flags to make a check green.
 - Never touch order placement, exits, holds, sizing, positions, the kill switch or risk limits beyond what the
   evidence proves broken; such files get the `trading-code` label and the strictest review.

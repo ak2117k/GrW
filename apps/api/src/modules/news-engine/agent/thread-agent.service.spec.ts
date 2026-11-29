@@ -123,6 +123,7 @@ function build(o: {
   const repo = {
     openThreads: jest.fn().mockResolvedValue(threads),
     latestView: jest.fn().mockImplementation(async (id: string) => o.latest?.[id] ?? null),
+    latestViews: jest.fn().mockImplementation(async (ids: string[]) => new Map(ids.filter((id) => o.latest?.[id]).map((id) => [id, o.latest![id]!]))),
     membersOf: jest.fn().mockImplementation(async (id: string) => o.members?.[id] ?? [member(id, `a-${id}`, new Date('2026-11-29T09:35:00Z'))]),
     listSources: jest.fn().mockResolvedValue([]),
     kindStatus: jest.fn().mockResolvedValue({ kind: 'rates', state: 'context', since: new Date(0), graded: 0, brier: null, buckets: [], paperPnl: 0, ownerOkAt: null, note: null, stored: false }),
@@ -162,6 +163,24 @@ describe('review round 2', () => {
       // (the mock repo never stores views, so tick 2 runs them again; what matters is each one ran)
       expect([...new Set(ran.filter(([, trig]: string[]) => trig === 'new').map(([id]: string[]) => id))].sort()).toEqual(['new0', 'new1', 'new2', 'new3', 'new4']);
       expect(ran.every(([id]: string[]) => id.startsWith('new'))).toBe(true);
+    });
+
+    it('a 500-thread pass reads latest views in ≤ 2 batched queries (never one per thread)', async () => {
+      const threads = Array.from({ length: 500 }, (_, i) => thread({ id: `t${i}`, lastSeen: at(NOW, -i * MIN) }));
+      const latest = Object.fromEntries(threads.map((t) => [t.id, freshView(t.id)]));
+      const { svc, repo } = build({ threads, latest });
+      await svc.tick(NOW);
+      expect(repo.latestViews.mock.calls.length).toBeGreaterThan(0);
+      expect(repo.latestViews.mock.calls.length).toBeLessThanOrEqual(2);
+      expect(repo.latestView).not.toHaveBeenCalled();
+    });
+
+    it('a failed latest-views batch skips only those threads this pass', async () => {
+      const { svc, repo, create } = build();
+      repo.latestViews.mockRejectedValueOnce(new Error('db blip'));
+      expect((await svc.tick(NOW)).written).toBe(0);
+      expect(create).not.toHaveBeenCalled();
+      expect((await svc.tick(at(NOW, 5 * MIN))).written).toBe(1);
     });
 
     it('order: no-view threads first (newest lastSeen first), then the rest by lastSeen desc; importance only breaks ties', async () => {

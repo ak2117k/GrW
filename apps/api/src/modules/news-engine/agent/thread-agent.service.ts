@@ -119,7 +119,8 @@ type Effort = 'low' | 'medium' | 'high';
 const EFFORTS: readonly Effort[] = ['low', 'medium', 'high'];
 const IST_MS = 5.5 * 3_600_000;
 const EVENTS_BACK_MS = 7 * 86_400_000;
-const LATEST_CHUNK = 25;
+/** Thread ids per batched latest-views read (a 500-thread pass = 2 queries). */
+const LATEST_BATCH = 250;
 
 // ─── Sibling ports (Tasks 3 and 4; wired by Task 10) ──────────────────────────────────────────────────────────
 
@@ -436,14 +437,16 @@ export class ThreadAgentService {
         alive.push({ thread, link, windowEnd });
       }
 
-      // Latest view of every live thread (cheap, indexed), so no-view threads can go first (C-NEW-1).
+      // Latest view of every live thread in batched reads (DISTINCT ON thread_id, ≤ 250 ids each), so no-view threads
+      // can go first (C-NEW-1). A failed batch skips only its threads this pass.
       const withLatest: Array<(typeof alive)[number] & { latest: NewsThreadViewRow | null }> = [];
-      for (let i = 0; i < alive.length; i += LATEST_CHUNK) {
-        const chunk = alive.slice(i, i + LATEST_CHUNK);
-        const latest = await Promise.all(chunk.map((a) => this.repo.latestView(a.thread.id).then((v) => ({ ok: true as const, v }), () => ({ ok: false as const, v: null }))));
-        chunk.forEach((a, j) => {
-          if (latest[j].ok) withLatest.push({ ...a, latest: latest[j].v });
+      for (let i = 0; i < alive.length; i += LATEST_BATCH) {
+        const chunk = alive.slice(i, i + LATEST_BATCH);
+        const latest = await this.repo.latestViews(chunk.map((a) => a.thread.id)).catch((e) => {
+          this.logger.warn(`[news-engine] latest views of ${chunk.length} threads unavailable this pass: ${msg(e)}`);
+          return null;
         });
+        if (latest) for (const a of chunk) withLatest.push({ ...a, latest: latest.get(a.thread.id) ?? null });
       }
 
       const due: Candidate[] = [];

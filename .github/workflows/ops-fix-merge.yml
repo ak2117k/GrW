@@ -1,0 +1,215 @@
+# Ops-fix merge window (spec docs/superpowers/specs/2026-11-29-ops-manager-design.md §6 "When it goes live").
+#
+# Every 20 min:
+#   1. GET the app's code-fix queue and sync PR states back (MERGED / CLOSED / APPROVED) - always.
+#   2. If the app says the merge window is closed (`mergeWindowOpen` is not true: a venue is open,
+#      or 08:30-24:00 IST on a trading day) -> stop. The window is computed by the app, not here.
+#   3. Otherwise take ONE open, non-draft `ops-fix/*` PR whose latest review by the repo owner is
+#      APPROVED on the current head, with no failing or pending checks and no `ops-fix-blocked`
+#      label: rebase on main, re-run the touched specs, squash-merge, POST MERGED, tell the owner.
+#      A rebase conflict or a red spec labels the PR `ops-fix-blocked` (remove the label to retry).
+# The merge to main IS the deploy (the VPS deploy timer). A merge made with GITHUB_TOKEN does not
+# fire push workflows, so this workflow dispatches api-image.yml on main itself.
+#
+# Uses GITHUB_TOKEN only (no personal token). INERT until OPS_FIX_TOKEN is set and the repo variable
+# OPS_FIX_CLOUDFLARE_MAIN_ONLY is 'true'. Runbook: docs/runbooks/ops-fix-github.md.
+
+name: ops-fix-merge
+
+on:
+  schedule:
+    - cron: '*/20 * * * *'
+  workflow_dispatch: {}
+
+concurrency:
+  group: ops-fix-merge
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+env:
+  OPS_API_BASE_URL: ${{ vars.OPS_API_BASE_URL || 'https://157-10-98-70.sslip.io' }}
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Guard - inert until the owner sets it up
+        id: guard
+        env:
+          OPS_FIX_TOKEN: ${{ secrets.OPS_FIX_TOKEN }}
+          BRANCHES_SAFE: ${{ vars.OPS_FIX_CLOUDFLARE_MAIN_ONLY }}
+        run: |
+          off() { echo "::notice::ops-fix-merge is off: $1 (docs/runbooks/ops-fix-github.md)"; echo "enabled=false" >> "$GITHUB_OUTPUT"; exit 0; }
+          [ -n "$OPS_FIX_TOKEN" ] || off "secret OPS_FIX_TOKEN is not set"
+          [ "$BRANCHES_SAFE" = "true" ] || off "variable OPS_FIX_CLOUDFLARE_MAIN_ONLY is not 'true'"
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: steps.guard.outputs.enabled == 'true'
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        if: steps.guard.outputs.enabled == 'true'
+        with:
+          node-version: 20
+
+      - name: Fetch the code-fix queue
+        if: steps.guard.outputs.enabled == 'true'
+        env:
+          OPS_FIX_TOKEN: ${{ secrets.OPS_FIX_TOKEN }}
+        run: node scripts/ops-fix/queue-client.mjs get "$RUNNER_TEMP/queue.json"
+
+      - name: Sync PR states to the app
+        if: steps.guard.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPS_FIX_TOKEN: ${{ secrets.OPS_FIX_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          jq -c '.items[] | select((.prUrl // "") != "") | {id, prUrl, prState}' "$RUNNER_TEMP/queue.json" | while read -r it; do
+            id="$(jq -r .id <<<"$it")"; url="$(jq -r .prUrl <<<"$it")"; st="$(jq -r '.prState // ""' <<<"$it")"
+            case "$st" in MERGED|CLOSED) continue ;; esac
+            pr="$(gh pr view "$url" --json state,isDraft,latestReviews 2>/dev/null)" || { echo "::warning::cannot read $url"; continue; }
+            new="$(jq -r --arg o "$OWNER" '
+              if .state == "MERGED" then "MERGED"
+              elif .state == "CLOSED" then "CLOSED"
+              elif ([.latestReviews[]? | select(.author.login == $o and .state == "APPROVED")] | length) > 0 then "APPROVED"
+              elif .isDraft then "DRAFT"
+              else "OPENED" end' <<<"$pr")"
+            if [ "$new" != "$st" ]; then
+              node scripts/ops-fix/queue-client.mjs status "$id" "$new" "$url" || echo "::warning::status POST failed for $id"
+            fi
+          done
+
+      - name: Merge gate (app-computed window)
+        id: gate
+        if: steps.guard.outputs.enabled == 'true'
+        run: node scripts/ops-fix/queue-client.mjs merge-gate "$RUNNER_TEMP/queue.json"
+
+      - name: Find one approved, green ops-fix PR
+        id: find
+        if: steps.gate.outputs.open == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          gh pr list --repo "$GITHUB_REPOSITORY" --state open --base main --limit 50 \
+            --json number,headRefName,headRefOid,isDraft,url,body,labels > "$RUNNER_TEMP/prs.json"
+          jq -c 'sort_by(.number)[] | select((.headRefName | startswith("ops-fix/")) and (.isDraft | not)
+                 and ([.labels[].name] | index("ops-fix-blocked") | not))' "$RUNNER_TEMP/prs.json" | while read -r pr; do
+            n="$(jq -r .number <<<"$pr")"; head="$(jq -r .headRefOid <<<"$pr")"
+            # Latest decisive review by the repo owner must be APPROVED, on the commit that is the head now.
+            last="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$n/reviews" --paginate | jq -s -r --arg o "$OWNER" '
+              add | map(select(.user.login == $o and (.state | IN("APPROVED","CHANGES_REQUESTED","DISMISSED")))) | last
+              | if . == null then "NONE -" else "\(.state) \(.commit_id)" end')"
+            [ "$last" = "APPROVED $head" ] || { echo "#$n: owner review = $last (head $head) - skip"; continue; }
+            # No failing and no pending check (an empty rollup is fine: the repo runs no PR CI).
+            bad="$(gh pr view "$n" --json statusCheckRollup | jq '[.statusCheckRollup[]?
+              | select(((.status // "COMPLETED") != "COMPLETED") or (((.conclusion // .state) // "") | IN("SUCCESS","SKIPPED","NEUTRAL") | not))] | length')"
+            [ "$bad" = "0" ] || { echo "#$n: $bad check(s) not green - skip"; continue; }
+            item="$(jq -r '.body' <<<"$pr" | grep -oE '<!-- ops-fix-item: [^ ]+ -->' | head -n1 | sed -E 's/<!-- ops-fix-item: (.+) -->/\1/')"
+            [ -n "$item" ] || { echo "#$n: no ops-fix-item marker - skip"; continue; }
+            {
+              echo "number=$n"; echo "head=$head"; echo "item=$item"
+              echo "branch=$(jq -r .headRefName <<<"$pr")"; echo "url=$(jq -r .url <<<"$pr")"
+            } >> "$GITHUB_OUTPUT"
+            echo "candidate: #$n ($item)"
+            break
+          done
+
+      - name: Install (same steps as apps/api/Dockerfile)
+        if: steps.find.outputs.number != ''
+        run: |
+          corepack enable
+          corepack prepare pnpm@10.33.0 --activate
+          pnpm install --frozen-lockfile --filter "@td/api..."
+          pnpm --filter @td/shared build
+          npx --no-install prisma generate --schema prisma/schema.prisma
+
+      - name: Rebase on main and re-run the touched specs
+        id: check
+        if: steps.find.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          N: ${{ steps.find.outputs.number }}
+          BRANCH: ${{ steps.find.outputs.branch }}
+          HEAD_SHA: ${{ steps.find.outputs.head }}
+        run: |
+          block() {
+            echo "::warning::#$N blocked: $1"
+            gh label create ops-fix-blocked --color FBCA04 --description "ops-fix-merge could not merge; remove to retry" --force
+            gh pr edit "$N" --add-label ops-fix-blocked
+            gh pr comment "$N" --body "ops-fix-merge did not merge this PR: $1. Fix it (or close it), then remove the \`ops-fix-blocked\` label to retry."
+            echo "ok=false" >> "$GITHUB_OUTPUT"; echo "why=$1" >> "$GITHUB_OUTPUT"; exit 0
+          }
+          case "$BRANCH" in ops-fix/*) ;; *) block "branch $BRANCH is not ops-fix/*" ;; esac
+          git fetch -q origin main "$BRANCH"
+          [ "$(git rev-parse "origin/$BRANCH")" = "$HEAD_SHA" ] || block "branch moved after approval"
+          git switch -q -c ops-fix-merge-work "origin/$BRANCH"
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            rebase -q origin/main || { git rebase --abort; block "rebase on main has conflicts"; }
+          git diff --name-only origin/main...HEAD > "$RUNNER_TEMP/changed.txt"
+          if grep -qE '^(\.github/|\.claude/|CLAUDE\.md$)' "$RUNNER_TEMP/changed.txt"; then block "touches .github/, .claude/ or CLAUDE.md"; fi
+          bash scripts/ops-fix/proof.sh - "$RUNNER_TEMP/changed.txt" "$RUNNER_TEMP/specs.txt"
+          cat "$RUNNER_TEMP/specs.txt"
+          grep -qE '^(SPECS=PASS|PROOF=NO_RUNNABLE_SPEC)' "$RUNNER_TEMP/specs.txt" || block "touched specs fail after rebasing on main"
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
+      - name: Push the rebased branch and squash-merge
+        id: merge
+        if: steps.check.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          N: ${{ steps.find.outputs.number }}
+          BRANCH: ${{ steps.find.outputs.branch }}
+          HEAD_SHA: ${{ steps.find.outputs.head }}
+        run: |
+          new="$(git rev-parse HEAD)"
+          if [ "$new" != "$HEAD_SHA" ]; then
+            git push --force-with-lease="refs/heads/$BRANCH:$HEAD_SHA" origin "HEAD:refs/heads/$BRANCH"
+          fi
+          for i in 1 2 3 4 5 6; do
+            if gh pr merge "$N" --squash --match-head-commit "$new" --delete-branch; then echo "merged=true" >> "$GITHUB_OUTPUT"; break; fi
+            echo "merge attempt $i failed; waiting for GitHub to recompute mergeability"; sleep 15
+          done
+          if ! grep -q '^merged=true' "$GITHUB_OUTPUT"; then
+            # Do not retry (and re-page) every 20 min: park it until the owner removes the label.
+            gh label create ops-fix-blocked --color FBCA04 --description "ops-fix-merge could not merge; remove to retry" --force
+            gh pr edit "$N" --add-label ops-fix-blocked
+            gh pr comment "$N" --body "ops-fix-merge could not merge this PR after rebasing (branch protection or mergeability). Remove the \`ops-fix-blocked\` label to retry."
+          fi
+
+      - name: Build the API image for the new main (GITHUB_TOKEN merges fire no push workflows)
+        if: steps.merge.outputs.merged == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run api-image.yml --repo "$GITHUB_REPOSITORY" --ref main
+
+      - name: Report MERGED to the app
+        if: steps.merge.outputs.merged == 'true'
+        env:
+          OPS_FIX_TOKEN: ${{ secrets.OPS_FIX_TOKEN }}
+          ITEM_ID: ${{ steps.find.outputs.item }}
+          PR_URL: ${{ steps.find.outputs.url }}
+        run: node scripts/ops-fix/queue-client.mjs status "$ITEM_ID" MERGED "$PR_URL"
+
+      - name: Tell the owner
+        if: steps.merge.outputs.merged == 'true' || steps.check.outputs.ok == 'false' || (steps.check.outputs.ok == 'true' && steps.merge.outputs.merged != 'true')
+        env:
+          TELEGRAM_ALERT_BOT_TOKEN: ${{ secrets.TELEGRAM_ALERT_BOT_TOKEN }}
+          TELEGRAM_ALERT_CHAT_ID: ${{ secrets.TELEGRAM_ALERT_CHAT_ID }}
+          PR_URL: ${{ steps.find.outputs.url }}
+          MERGED: ${{ steps.merge.outputs.merged }}
+          WHY: ${{ steps.check.outputs.why }}
+        run: |
+          if [ "$MERGED" = "true" ]; then
+            node scripts/ops-fix/notify.mjs MERGED --pr "$PR_URL" --reason "squash-merged in the all-venues-closed window; the VPS deploys it"
+          else
+            node scripts/ops-fix/notify.mjs ERROR --pr "$PR_URL" --reason "approved ops-fix PR not merged: ${WHY:-merge call failed}"
+          fi

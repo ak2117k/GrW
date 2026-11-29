@@ -2,7 +2,7 @@ import { DeskMarketAdapter } from '../../desk-manager/adapters/desk-market.adapt
 import { NewsImpactRepository } from '../../news-impact/news-impact.repository';
 import { SETUP_WATCH_MARKET } from '../../ai-setups/services/setup-watch.service';
 import { SIGNAL_INFO_BARS } from '../../signal-intake/services/signal-outcome.service';
-import { MarketCheckService, moveInAtr, oiChangeOf, trendTag } from './market-check.service';
+import { MarketCheckService, lastSessionEnded, marketCheckClock, moveInAtr, oiChangeOf, trendTag } from './market-check.service';
 
 const NOW = new Date('2026-11-27T06:30:00.000Z'); // Fri 12:00 IST
 const SINCE = new Date('2026-11-27T04:00:00.000Z'); // Fri 09:30 IST
@@ -17,6 +17,8 @@ type Fakes = {
   info?: { daily: jest.Mock } | null;
   oi?: { now_sum: number | null; then_sum: number | null } | null;
   vix?: number | null;
+  /** Last mbm bar close of the anchor session (the 15m-bar fallback when no desk bar). */
+  anchorClose?: number | null;
   sqlThrows?: boolean;
 };
 
@@ -40,6 +42,7 @@ function make(f: Fakes) {
     const sql = strings.join('?');
     if (sql.includes('INDIAVIX')) return f.vix == null ? [] : [{ close: f.vix }];
     if (sql.includes('oi_snapshots')) return f.oi ? [f.oi] : [];
+    if (sql.includes('mbm_bars_1m')) return f.anchorClose == null ? [] : [{ close: f.anchorClose }];
     return [];
   });
   const svc = new MarketCheckService(moduleRef as any, { $queryRaw: queryRaw } as any);
@@ -106,16 +109,29 @@ describe('MarketCheckService.check', () => {
     expect(b.vix).toBe(13);
   });
 
-  it('story older than the 15m cache: price at the story = the previous session close from the daily bars', async () => {
-    const days = [...FLAT_DAYS.slice(0, 5), { high: 101, low: 99, close: 99 }];
-    const { svc } = make({
-      desk: { priceAt: jest.fn(async (_u: string, at: Date) => (at.getTime() === SINCE.getTime() ? null : 102)), trend15m: jest.fn(async () => 'FLAT (x)') },
-      impact: { dailyBars: jest.fn(async () => days) },
-    });
+  it('no bar at the story: anchor = the last 15m bar close of the last finished session (desk bars), never a daily close', async () => {
+    const days = [...FLAT_DAYS.slice(0, 5), { high: 101, low: 99, close: 97 }];
+    const THU_CLOSE = new Date('2026-11-26T10:00:00.000Z'); // Thu 15:30 IST
+    const priceAt = jest.fn(async (_u: string, at: Date) => (at.getTime() === THU_CLOSE.getTime() ? 99 : at.getTime() === NOW.getTime() ? 102 : null));
+    const { svc } = make({ desk: { priceAt, trend15m: jest.fn(async () => 'FLAT (x)') }, impact: { dailyBars: jest.fn(async () => days) }, anchorClose: 50 });
     const r = await svc.check('NIFTY', SINCE, NOW);
-    // ATR of those rows: TRs 2,2,2,2,2 → 2; move (102 − 99) / 2.
-    expect(r.moveAtr).toBe(1.5);
-    expect(r.trend15m).toBe('FLAT');
+    expect(r.moveAtr).toBe(1.5); // (102 − 99) / 2 — not the daily close 97, not the mbm 50
+    expect(r.missing).not.toContain('anchor');
+  });
+
+  it('no desk bar for the anchor session: the mbm bars of that session; neither → `anchor` missing (no daily-close fallback)', async () => {
+    const days = [...FLAT_DAYS.slice(0, 5), { high: 101, low: 99, close: 97 }];
+    const priceAt = jest.fn(async (_u: string, at: Date) => (at.getTime() === NOW.getTime() ? 102 : null));
+    const m = make({ desk: { priceAt, trend15m: jest.fn(async () => 'FLAT (x)') }, impact: { dailyBars: jest.fn(async () => days) }, anchorClose: 98 });
+    expect((await m.svc.check('NIFTY', SINCE, NOW)).moveAtr).toBe(2);
+    const mbmCall = m.queryRaw.mock.calls.find((c) => {
+      const s = (c[0] as unknown as string[]).join('?');
+      return s.includes('mbm_bars_1m') && !s.includes('INDIAVIX');
+    })!;
+    expect(mbmCall.slice(1)).toEqual(expect.arrayContaining(['NIFTY', 'EQ_NIFTY', new Date('2026-11-25T18:30:00.000Z'), new Date('2026-11-26T10:00:00.000Z')]));
+    const none = await make({ desk: { priceAt, trend15m: jest.fn(async () => 'FLAT (x)') }, impact: { dailyBars: jest.fn(async () => days) } }).svc.check('NIFTY', SINCE, NOW);
+    expect(none.moveAtr).toBe(0);
+    expect(none.missing).toEqual(expect.arrayContaining(['anchor', 'price']));
   });
 
   it('no daily bars in the stores (MCX / FINNIFTY): ATR from the broker daily loader, once per story day', async () => {
@@ -179,10 +195,14 @@ describe('review round 1', () => {
   it('I1: NSE story at 19:00 IST with no bar → anchor = that day\'s 15:30 close (rows up to the next IST midnight)', async () => {
     const days = [...FLAT_DAYS.slice(0, 5), { high: 101, low: 99, close: 99 }];
     const dailyBars = jest.fn(async () => days);
-    const { svc } = make({ desk: desk(), impact: { dailyBars } });
+    const d = desk();
+    const THU_CLOSE = new Date('2026-11-26T10:00:00.000Z'); // Thu 15:30 IST
+    d.priceAt.mockImplementation((async (_u: string, at: Date) => (at.getTime() === THU_CLOSE.getTime() ? 99 : null)) as any);
+    const { svc } = make({ desk: d, impact: { dailyBars } });
     const since = new Date('2026-11-26T13:30:00.000Z'); // Thu 19:00 IST
     const r = await svc.check('NIFTY', since, NOW);
     expect(dailyBars).toHaveBeenCalledWith('NIFTY', new Date('2026-11-26T18:30:00.000Z'), 20); // Fri 00:00 IST: Thu's session included
+    expect(d.priceAt).toHaveBeenCalledWith('NIFTY', THU_CLOSE);
     expect(r.moveAtr).toBe(2); // (103 − 99) / 2
   });
 
@@ -202,7 +222,8 @@ describe('review round 1', () => {
 
   it('I3: cold underlyings beyond maxColdFetchesPerTick skip the desk reads (price missing); warm ones and beginTick() reset', async () => {
     const d = desk();
-    const { svc } = make({ desk: d, impact: { dailyBars: jest.fn(async () => FLAT_DAYS) } });
+    const { svc } = make({ desk: d, impact: { dailyBars: jest.fn(async () => FLAT_DAYS) }, anchorClose: 100 });
+    svc.wallClock = () => NOW.getTime();
     expect(svc.maxColdFetchesPerTick).toBe(3);
     svc.maxColdFetchesPerTick = 1;
     svc.beginTick();
@@ -256,5 +277,62 @@ describe('review round 1', () => {
       info,
     });
     expect((await svc.check('NIFTY', SINCE, NOW)).moveAtr).toBe(1.5);
+  });
+});
+
+describe('review round 2', () => {
+  const IST = (hhmm: string) => new Date(`2026-11-27T${hhmm}:00.000+05:30`).getTime();
+  const desk = () => ({ priceAt: jest.fn(async () => 100), trend15m: jest.fn(async () => 'UP (x)') });
+
+  it('(1) warm = last read in the SAME closed-15m slot: read 10:12, check 10:16 → cold (counts against the budget)', async () => {
+    const d = desk();
+    const { svc } = make({ desk: d, impact: { dailyBars: jest.fn(async () => FLAT_DAYS) } });
+    svc.maxColdFetchesPerTick = 1;
+    svc.beginTick();
+    let t = IST('10:12');
+    svc.wallClock = () => t;
+    await svc.check('NIFTY', SINCE, NOW); // cold, spends the budget
+    t = IST('10:14');
+    await svc.check('NIFTY', SINCE, NOW); // same 10:00–10:15 slot → warm
+    const calls = d.priceAt.mock.calls.length;
+    t = IST('10:16');
+    const r = await svc.check('NIFTY', SINCE, NOW); // new slot → cold, no budget left
+    expect(d.priceAt.mock.calls.length).toBe(calls);
+    expect(r.missing).toContain('price');
+  });
+
+  it('(2) a failed / empty broker daily ATR lookup is negative-cached for 10 min (warm names too)', async () => {
+    const info = { daily: jest.fn(async () => []) };
+    const watch = { underlyingRef: jest.fn(async () => ({ exchange: 'MCX', token: '1', symbol: 'CRUDEOIL' })) };
+    const { svc } = make({ desk: desk(), impact: { dailyBars: jest.fn(async () => []) }, watch, info });
+    let t = IST('10:01');
+    svc.wallClock = () => t;
+    await svc.check('CRUDEOIL', SINCE, NOW);
+    await svc.check('CRUDEOIL', SINCE, NOW);
+    t = IST('10:10');
+    svc.beginTick();
+    await svc.check('CRUDEOIL', SINCE, NOW);
+    expect(info.daily).toHaveBeenCalledTimes(1);
+    t = IST('10:12');
+    svc.beginTick();
+    await svc.check('CRUDEOIL', SINCE, NOW);
+    expect(info.daily).toHaveBeenCalledTimes(2);
+  });
+
+  it('(4) the clock carries HUB_MCX_LATE_CLOSE like the other modules', async () => {
+    const at = new Date('2026-11-26T18:10:00.000Z'); // Thu 23:40 IST
+    const plain = make({}).svc;
+    const prev = process.env.HUB_MCX_LATE_CLOSE;
+    process.env.HUB_MCX_LATE_CLOSE = '2026-11-02:2027-03-08';
+    try {
+      const late = make({}).svc;
+      expect(lastSessionEnded(late.clock, 'MCX', at)?.ymd).toBe('2026-11-25'); // closes 23:55 → not ended yet
+    } finally {
+      if (prev === undefined) delete process.env.HUB_MCX_LATE_CLOSE;
+      else process.env.HUB_MCX_LATE_CLOSE = prev;
+    }
+    expect(marketCheckClock('').tradingWindow('MCX', at)?.closeMin).toBe(23 * 60 + 30);
+    expect(lastSessionEnded(marketCheckClock(''), 'MCX', at)?.ymd).toBe('2026-11-26');
+    void plain;
   });
 });

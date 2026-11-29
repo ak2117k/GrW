@@ -7,7 +7,7 @@ import { atrOf } from '../../news-impact/domain/reaction';
 import { SETUP_WATCH_MARKET, type WatchRef } from '../../ai-setups/services/setup-watch.service';
 import { SIGNAL_INFO_BARS } from '../../signal-intake/services/signal-outcome.service';
 import { istDate, istDayStart } from '../../trade-sentinel/services/oi-read.service';
-import { SessionClock } from '../../market-hub/session-clock';
+import { SessionClock, parseLateClose } from '../../market-hub/session-clock';
 import { MARKET_HOLIDAYS } from '../../market-data/services/market-holidays.service';
 import { MCX_BENCHMARKS_V2, MCX_UNDERLYINGS } from '../../news-events/keys';
 import type { MarketCheck } from '../domain/news-engine.types';
@@ -27,16 +27,19 @@ export const OI_FRESH_MS = 30 * MIN;
 export const OI_LOOKBACK_MS = 4 * DAY;
 /** The latest INDIAVIX close may be this old (weekend / holiday). */
 export const VIX_LOOKBACK_MS = 5 * DAY;
-/** Default cold underlyings (not read by this service within MARKET_CHECK_WARM_MS) a tick may fetch. */
+/** Default cold underlyings (not read by this service in the current 15m slot) a tick may fetch. */
 export const MARKET_CHECK_MAX_COLD_PER_TICK = 3;
-/** An underlying read within this is served from the desk's 15m bar cache (refreshed once per closed bar). */
-export const MARKET_CHECK_WARM_MS = 15 * MIN;
+/** The desk's 15m bar cache is refreshed once per closed bar: a read in the same 15m slot is served from it. */
+export const MARKET_CHECK_SLOT_MS = 15 * MIN;
+/** A failed / empty broker daily ATR lookup is not asked again for this long. */
+export const MARKET_CHECK_ATR_RETRY_MS = 10 * MIN;
 /** Broker daily bars fetched for the ATR fallback (sessions + holidays before the anchor session). */
 const INFO_DAILY_LOOKBACK_MS = 40 * DAY;
 /** How far back the last finished session is searched (holiday runs). */
 const SESSION_SEARCH_DAYS = 14;
 
-export type MarketCheckMissing = 'price' | 'atr' | 'trend' | 'oi' | 'vix';
+/** `anchor` = no price at the story: no 15m bar then, and no bar / dated daily close of the last finished session. */
+export type MarketCheckMissing = 'price' | 'anchor' | 'atr' | 'trend' | 'oi' | 'vix';
 
 /**
  * MarketCheck plus which inputs were missing. `moveAtr` is in DAILY-ATR units (14-session ATR of daily bars, not a
@@ -83,17 +86,32 @@ export function venueOf(underlying: string): UnderlyingVenue {
   return { calendar: 'NSE', options: 'NFO' };
 }
 
+/** The trading calendar the check uses: holidays + HUB_MCX_LATE_CLOSE, as the other modules build it. */
+export function marketCheckClock(lateClose: string | undefined): SessionClock {
+  return new SessionClock({ holidays: MARKET_HOLIDAYS, mcxLateClose: parseLateClose(lateClose) });
+}
+
+export interface FinishedSession {
+  /** IST midnight of the session's date. */
+  dayStart: Date;
+  /** The session's close. */
+  end: Date;
+  /** IST date. */
+  ymd: string;
+}
+
 /**
  * The last session of `calendar` that ENDED at or before `at` (trading calendar: weekends, holidays, MCX evening
- * days): its IST midnight and date. An NSE story at 19:00 IST → that day; at 11:00 → the previous trading day.
+ * days, MCX late close): an NSE story at 19:00 IST → that day; at 11:00 → the previous trading day.
  */
-export function lastSessionEnded(clock: SessionClock, calendar: string, at: Date): { dayStart: Date; ymd: string } | null {
+export function lastSessionEnded(clock: SessionClock, calendar: string, at: Date): FinishedSession | null {
   const today = istDayStart(at).getTime();
   for (let d = 0; d <= SESSION_SEARCH_DAYS; d++) {
     const dayStart = new Date(today - d * DAY);
     const w = clock.tradingWindow(calendar, new Date(dayStart.getTime() + MIN));
     if (!w) continue;
-    if (dayStart.getTime() + w.closeMin * MIN <= at.getTime()) return { dayStart, ymd: istDate(dayStart) };
+    const end = new Date(dayStart.getTime() + w.closeMin * MIN);
+    if (end.getTime() <= at.getTime()) return { dayStart, end, ymd: istDate(dayStart) };
   }
   return null;
 }
@@ -130,8 +148,9 @@ function settle<T>(p: Promise<T>, deadline: Promise<void>, fallback: T): Promise
   return Promise.race([p.catch(() => fallback), deadline.then(() => fallback)]);
 }
 
-type Yard = { atr: number | null; lastClose: number | null };
-const NO_YARD: Yard = { atr: null, lastClose: null };
+/** `anchorClose` = the anchor session's own daily close, only from a DATED daily row (the broker loader). */
+type Yard = { atr: number | null; anchorClose: number | null };
+const NO_YARD: Yard = { atr: null, anchorClose: null };
 
 /**
  * Market check at call time (news engine Task 4): what the market has already done since a story began, so the
@@ -140,15 +159,21 @@ const NO_YARD: Yard = { atr: null, lastClose: null };
  * daily loader), the near expiry's option OI at strikes within ±2 % of the price now (oi_snapshots, on the
  * underlying's own options exchange), and the last INDIAVIX close (mbm_bars_1m).
  *
+ * Price at the story: the desk's 15m bar at `since`; else the ANCHOR — the close of the last session that ended
+ * before the story (trading calendar): that session's last 15m bar (desk bars), else its last mbm bar, else its
+ * dated daily close (broker loader). Never an undated store daily close (it may be the session before when the
+ * anchor day's candle is not stored yet). None → `anchor` (and `price`) in `missing`.
+ *
  * Every other module's service is reached lazily through ModuleRef (strict: false), so the news-engine module
  * imports none of them and no module cycle forms. The check is time-boxed (MARKET_CHECK_BUDGET_MS) and never
  * throws: a missing or slow read leaves its field null (oi, vix) or neutral (moveAtr 0, trend FLAT) and is listed
  * in `missing`.
  *
  * Broker-call budget (for Task 5's tick): call `beginTick()` at the start of each tick. An underlying this service
- * has not read within MARKET_CHECK_WARM_MS is "cold" (its desk bars may need a broker fetch); at most
- * `maxColdFetchesPerTick` cold underlyings are fetched per tick — past that, check() skips the desk and broker
- * reads and returns with price / trend in `missing`. Warm underlyings are always read.
+ * has not read in the current 15m slot (floor(t / 15 min)) is "cold" (its desk bars may need a broker fetch); at
+ * most `maxColdFetchesPerTick` cold underlyings are fetched per tick — past that, check() skips the desk and broker
+ * reads and returns with price / trend in `missing`. Warm underlyings are always read. A failed / empty broker
+ * daily ATR lookup is not repeated for MARKET_CHECK_ATR_RETRY_MS.
  */
 @Injectable()
 export class MarketCheckService {
@@ -157,15 +182,17 @@ export class MarketCheckService {
   budgetMs = MARKET_CHECK_BUDGET_MS;
   /** Cold underlyings a tick may fetch (see class doc). */
   maxColdFetchesPerTick = MARKET_CHECK_MAX_COLD_PER_TICK;
-  /** The trading calendar (NSE/BSE holidays, MCX evening days). Test seam. */
-  clock = new SessionClock({ holidays: MARKET_HOLIDAYS });
-  /** Wall clock for the warm/cold decision (the bar cache's own clock). Test seam. */
+  /** The trading calendar (NSE/BSE holidays, MCX evening days, HUB_MCX_LATE_CLOSE). Test seam. */
+  clock = marketCheckClock(process.env.HUB_MCX_LATE_CLOSE);
+  /** Wall clock for the warm/cold slot and the ATR retry. Test seam. */
   wallClock: () => number = () => Date.now();
   private coldUsed = 0;
-  /** Underlying → wall time of this service's last desk read. */
-  private readonly readAt = new Map<string, number>();
+  /** Underlying → 15m slot of this service's last desk read. */
+  private readonly readSlot = new Map<string, number>();
   /** Broker-daily ATR fallback, memoised per (underlying, anchor session): the yardstick only changes once a day. */
   private readonly infoAtr = new Map<string, Promise<Yard>>();
+  /** (underlying, anchor session) → wall time until which a failed / empty broker lookup is not repeated. */
+  private readonly infoFailUntil = new Map<string, number>();
 
   constructor(
     private readonly moduleRef: ModuleRef,
@@ -187,7 +214,15 @@ export class MarketCheckService {
       .trim()
       .toUpperCase();
     const asOf = validDate(now) ? now.toISOString() : new Date().toISOString();
-    const neutral: MarketCheckResult = { underlying: u, moveAtr: 0, trend15m: 'FLAT', oiChangeNear: null, vix: null, asOf, missing: ['price', 'atr', 'trend', 'oi', 'vix'] };
+    const neutral: MarketCheckResult = {
+      underlying: u,
+      moveAtr: 0,
+      trend15m: 'FLAT',
+      oiChangeNear: null,
+      vix: null,
+      asOf,
+      missing: ['price', 'anchor', 'atr', 'trend', 'oi', 'vix'],
+    };
     if (!u || !validDate(since) || !validDate(now)) return neutral;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -199,13 +234,16 @@ export class MarketCheckService {
       const fetchAllowed = this.admit(u);
       const desk = fetchAllowed ? this.lazy<DeskReads>(DeskMarketAdapter) : null;
       const daily = this.lazy<DailyReads>(NewsImpactRepository);
+      const anchor = lastSessionEnded(this.clock, venue.calendar, since);
 
+      const yardP = this.yardstick(daily, u, since, anchor, fetchAllowed).catch(() => NO_YARD);
       const priceNowP = this.priceNow(desk, u, now);
-      const [priceAtSince, priceNow, trendText, yard, oi, vix] = await Promise.all([
-        settle(desk ? desk.priceAt(u, since) : Promise.resolve(null), deadline, null),
+      const fromP = this.priceAtStory(desk, u, since, anchor, yardP);
+      const [from, priceNow, trendText, yard, oi, vix] = await Promise.all([
+        settle(fromP, deadline, { price: null, anchorMissing: false }),
         settle(priceNowP, deadline, null),
         settle(desk ? desk.trend15m(u, now) : Promise.resolve(null), deadline, null),
-        settle(this.yardstick(daily, u, since, venue, fetchAllowed), deadline, NO_YARD),
+        settle(yardP, deadline, NO_YARD),
         settle(
           priceNowP.then((p) => this.oiChange(u, venue, since, now, p)),
           deadline,
@@ -215,9 +253,9 @@ export class MarketCheckService {
       ]);
 
       const missing: MarketCheckMissing[] = [];
-      const from = pos(priceAtSince) ?? yard.lastClose;
-      const move = moveInAtr(from, pos(priceNow), yard.atr);
-      if (pos(priceNow) === null || from === null) missing.push('price');
+      const move = moveInAtr(from.price, pos(priceNow), yard.atr);
+      if (pos(priceNow) === null || from.price === null) missing.push('price');
+      if (from.anchorMissing) missing.push('anchor');
       if (yard.atr === null) missing.push('atr');
       const tag = trendTag(trendText);
       if (tag === null) missing.push('trend');
@@ -232,17 +270,16 @@ export class MarketCheckService {
     }
   }
 
-  /** May this check read the desk / broker for `u`? Warm → yes; cold → only while the tick's budget lasts. */
+  /** May this check read the desk / broker for `u`? Same 15m slot as its last read → warm; else cold, on budget. */
   private admit(u: string): boolean {
-    const t = this.wallClock();
-    const last = this.readAt.get(u);
-    const warm = last !== undefined && t - last < MARKET_CHECK_WARM_MS;
+    const slot = Math.floor(this.wallClock() / MARKET_CHECK_SLOT_MS);
+    const warm = this.readSlot.get(u) === slot;
     if (!warm) {
       if (this.coldUsed >= this.maxColdFetchesPerTick) return false;
       this.coldUsed++;
     }
-    this.readAt.set(u, t);
-    if (this.readAt.size > 500) this.readAt.delete(this.readAt.keys().next().value as string);
+    this.readSlot.set(u, slot);
+    if (this.readSlot.size > 500) this.readSlot.delete(this.readSlot.keys().next().value as string);
     return true;
   }
 
@@ -254,21 +291,45 @@ export class MarketCheckService {
     return desk.ltp ? pos(await desk.ltp(u, now).catch(() => null)) : null;
   }
 
+  /** The desk's 15m bar at the story; else the anchor session's close (see class doc). */
+  private async priceAtStory(desk: DeskReads | null, u: string, since: Date, anchor: FinishedSession | null, yardP: Promise<Yard>): Promise<{ price: number | null; anchorMissing: boolean }> {
+    const atStory = desk ? pos(await desk.priceAt(u, since).catch(() => null)) : null;
+    if (atStory !== null) return { price: atStory, anchorMissing: false };
+    if (!anchor) return { price: null, anchorMissing: true };
+    const bar = desk ? pos(await desk.priceAt(u, anchor.end).catch(() => null)) : null;
+    if (bar !== null) return { price: bar, anchorMissing: false };
+    const mbm = await this.mbmCloseIn(u, anchor).catch(() => null);
+    if (mbm !== null) return { price: mbm, anchorMissing: false };
+    const dated = (await yardP).anchorClose;
+    return dated !== null ? { price: dated, anchorMissing: false } : { price: null, anchorMissing: true };
+  }
+
+  /** The last mbm bar close inside the anchor session (NIFTY / BANKNIFTY, EQ_<stock> series); null when none. */
+  private async mbmCloseIn(u: string, anchor: FinishedSession): Promise<number | null> {
+    const rows = await this.prisma.$queryRaw<Array<{ close: unknown }>>`
+      SELECT close FROM mbm_bars_1m
+      WHERE series IN (${u}, ${`EQ_${u}`}) AND ts >= ${anchor.dayStart} AND ts < ${anchor.end}
+      ORDER BY ts DESC LIMIT 1`;
+    return pos(rows?.[0]?.close);
+  }
+
   /**
-   * Daily ATR and the anchor close, both up to the last session that ENDED at or before the story (trading
-   * calendar): an evening story anchors on that day's close, a mid-session one on the previous session's (the
-   * story's own session is not inside its own yardstick). The anchor close is the price at the story when it is
-   * older than the 15m cache. news-impact's store first (stocks: candles 1d; NIFTY / BANKNIFTY: mbm), else the
-   * broker daily loader (indices / MCX with no store) when the fetch is admitted.
+   * Daily ATR from the sessions up to the anchor session (the story's own session is not inside its own
+   * yardstick): news-impact's store first (stocks: candles 1d; NIFTY / BANKNIFTY: mbm), else the broker daily
+   * loader (indices / MCX with no store) when the fetch is admitted — that one is dated, so it also gives the
+   * anchor session's own close.
    */
-  private async yardstick(daily: DailyReads | null, u: string, since: Date, venue: UnderlyingVenue, fetchAllowed: boolean): Promise<Yard> {
-    const anchor = lastSessionEnded(this.clock, venue.calendar, since);
+  private async yardstick(daily: DailyReads | null, u: string, since: Date, anchor: FinishedSession | null, fetchAllowed: boolean): Promise<Yard> {
     const anchorStart = anchor?.dayStart ?? new Date(istDayStart(since).getTime() - DAY);
     const before = new Date(anchorStart.getTime() + DAY);
     const res = daily ? await daily.dailyBars(u, before, MARKET_CHECK_ATR_DAYS).catch(() => null) : null;
     const rows = Array.isArray(res) ? res : [];
     const atr = pos(atrOf(rows));
-    if (atr !== null) return { atr, lastClose: pos(rows[rows.length - 1]?.close) };
+    if (atr !== null) {
+      // Undated store rows: the anchor close is not taken from them, but the dated loader may already be memoised.
+      const memo = anchor ? this.infoAtr.get(`${u}|${anchor.ymd}`) : undefined;
+      return { atr, anchorClose: memo ? (await memo).anchorClose : null };
+    }
     return fetchAllowed ? this.infoYardstick(u, since, istDate(anchorStart), before) : NO_YARD;
   }
 
@@ -276,6 +337,7 @@ export class MarketCheckService {
     const key = `${u}|${anchorYmd}`;
     const hit = this.infoAtr.get(key);
     if (hit) return hit;
+    if ((this.infoFailUntil.get(key) ?? 0) > this.wallClock()) return Promise.resolve(NO_YARD);
     const p = (async (): Promise<Yard> => {
       const refs = this.lazy<RefReads>(SETUP_WATCH_MARKET);
       const info = this.lazy<InfoDailyReads>(SIGNAL_INFO_BARS);
@@ -286,14 +348,19 @@ export class MarketCheckService {
       const rows = (Array.isArray(raw) ? raw : [])
         .filter((d) => typeof d.day === 'string' && d.day <= anchorYmd && [d.high, d.low, d.close].every((x) => Number.isFinite(Number(x))))
         .sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0))
-        .slice(-MARKET_CHECK_ATR_DAYS)
-        .map((d) => ({ high: Number(d.high), low: Number(d.low), close: Number(d.close) }));
-      return { atr: pos(atrOf(rows)), lastClose: pos(rows[rows.length - 1]?.close) };
+        .slice(-MARKET_CHECK_ATR_DAYS);
+      const last = rows[rows.length - 1];
+      const anchorClose = last && last.day === anchorYmd ? pos(last.close) : null;
+      return { atr: pos(atrOf(rows.map((d) => ({ high: Number(d.high), low: Number(d.low), close: Number(d.close) })))), anchorClose };
     })().catch(() => NO_YARD);
     this.infoAtr.set(key, p);
-    // A failed / empty answer is not kept: the next check asks again.
+    // A failed / empty answer is not kept, and not asked again for MARKET_CHECK_ATR_RETRY_MS.
     void p.then((v) => {
-      if (v.atr === null) this.infoAtr.delete(key);
+      if (v.atr === null) {
+        this.infoAtr.delete(key);
+        this.infoFailUntil.set(key, this.wallClock() + MARKET_CHECK_ATR_RETRY_MS);
+        if (this.infoFailUntil.size > 500) this.infoFailUntil.delete(this.infoFailUntil.keys().next().value as string);
+      }
     });
     if (this.infoAtr.size > 500) this.infoAtr.delete(this.infoAtr.keys().next().value as string);
     return p;

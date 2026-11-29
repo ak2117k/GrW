@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import { ClsService } from 'nestjs-cls';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { TenantContextService } from '../../common/tenant/tenant-context.service';
 import { AuditService } from '../../common/audit/audit.service';
@@ -24,12 +25,21 @@ export class BillingSweepService {
     private readonly prisma: PrismaService,
     private readonly tenant: TenantContextService,
     private readonly audit: AuditService,
+    private readonly cls: ClsService,
   ) {}
 
-  /** Daily at 02:00 IST — after the trading day, before the next open. */
+  /**
+   * Daily at 02:00 IST — after the trading day, before the next open. The
+   * scheduler gives a cron no CLS context, so the body runs in a fresh one
+   * (no tenant = system scope), exactly as the sweep behaves in a request. The
+   * work is awaited INSIDE the scope: Prisma promises are lazy.
+   */
   @Cron(CronExpression.EVERY_DAY_AT_2AM, { timeZone: 'Asia/Kolkata' })
   async runDailySweep(): Promise<void> {
-    const { expired } = await this.expireLapsedSubscriptions();
+    const { expired } = await this.cls.run(
+      { ifNested: 'override' },
+      async () => await this.expireLapsedSubscriptions(),
+    );
     if (expired > 0) {
       this.logger.log(`Lapse sweep expired ${expired} subscription(s)`);
     }

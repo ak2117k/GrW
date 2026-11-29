@@ -45,8 +45,14 @@ export class TenantContextService {
    * query runs — restoring synchronously would re-arm scoping before the query
    * executes, silently defeating the bypass. So for thenables we restore after
    * the promise settles; for synchronous `fn` we restore immediately.
+   *
+   * Outside any CLS context (an @Cron, a Bull worker, a timer) there is no
+   * tenant to clear — {@link get} already returns `undefined`, which Prisma
+   * treats as system scope — so `fn` simply runs. `ClsService.set` would
+   * otherwise throw "No CLS context available" (the nightly billing sweep did).
    */
   runWithoutTenant<T>(fn: () => T): T {
+    if (!this.cls.isActive()) return fn();
     const previous = this.cls.get<TenantContext | undefined>(TENANT_KEY);
     this.cls.set(TENANT_KEY, undefined);
     const restore = (): void => {

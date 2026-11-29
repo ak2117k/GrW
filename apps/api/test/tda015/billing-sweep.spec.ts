@@ -28,7 +28,7 @@ const tenant = new TenantContextService(cls);
 const prisma = new PrismaService(tenant);
 const audit = new AuditService(prisma);
 const subs = new SubscriptionService(prisma, tenant);
-const sweep = new BillingSweepService(prisma, tenant, audit);
+const sweep = new BillingSweepService(prisma, tenant, audit, cls);
 
 const run = <T>(fn: () => Promise<T>): Promise<T> => cls.run(() => fn());
 

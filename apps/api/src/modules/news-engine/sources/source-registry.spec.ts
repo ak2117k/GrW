@@ -1,7 +1,7 @@
 import { rssSources, US_MACRO_RSS_SOURCES } from '../../news/services/news-aggregator.service';
 import { NSE_ANN_SOURCE } from '../../news-events/ingest/nse-announcements.service';
 import { NEWS_SOURCE_TYPES } from '../domain/news-engine.types';
-import { hostOf, isOfficialType, seedList, seedSources, SOURCE_TYPES, sourceTypeOf } from './source-registry';
+import { ensureSourcesSeeded, hostOf, isOfficialType, seedList, seedSources, SOURCE_TYPES, sourceIdFor, sourceTypeOf } from './source-registry';
 import { WIRE_AGENCIES } from './wire-detect';
 
 /** The 23 names in prod news_articles.source on 2026-11-29 (read-only check). */
@@ -28,12 +28,11 @@ describe('source type table', () => {
     for (const w of WIRE_AGENCIES) expect(sourceTypeOf(w)).toBe('wire');
   });
 
-  it('unlisted names fall back by pattern: regulators, exchanges, else aggregator', () => {
-    expect(sourceTypeOf('RBI Press Releases')).toBe('regulator');
-    expect(sourceTypeOf('SEBI Circulars')).toBe('regulator');
-    expect(sourceTypeOf('BSE Corporate Filings')).toBe('exchange');
-    expect(sourceTypeOf('MCX Circulars')).toBe('exchange');
-    expect(sourceTypeOf('Some Blog')).toBe('aggregator');
+  it('an unlisted name is an aggregator — a name pattern never grants official', () => {
+    for (const n of ['RBI Press Releases', 'SEBI Circulars', 'BSE Corporate Filings', 'MCX Circulars', 'Some Blog']) {
+      expect(sourceTypeOf(n)).toBe('aggregator');
+      expect(isOfficialType(sourceTypeOf(n))).toBe(false);
+    }
   });
 
   it('regulator and exchange are official', () => {
@@ -62,8 +61,41 @@ describe('seedSources', () => {
     }
   });
 
+  it('ensureSourcesSeeded: seeds once per repository, concurrent callers share the run; a failure lets the next call retry', async () => {
+    const upsertSource = jest.fn(async (x: unknown) => x);
+    const repo = { upsertSource } as any;
+    await Promise.all([ensureSourcesSeeded(repo), ensureSourcesSeeded(repo)]);
+    await ensureSourcesSeeded(repo);
+    expect(upsertSource).toHaveBeenCalledTimes(seedList().length);
+
+    const bad = { upsertSource: jest.fn().mockRejectedValueOnce(new Error('db down')).mockImplementation(async (x: unknown) => x) } as any;
+    await expect(ensureSourcesSeeded(bad)).rejects.toThrow('db down');
+    await expect(ensureSourcesSeeded(bad)).resolves.toBe(seedList().length);
+  });
+
   it('hostOf: hostname or null', () => {
     expect(hostOf('https://www.livemint.com/rss/markets')).toBe('www.livemint.com');
     expect(hostOf('not a url')).toBeNull();
+  });
+});
+
+describe('sourceIdFor', () => {
+  it('returns the registered id; on a miss upserts with the table type so source_id is never null', async () => {
+    const repo = {
+      sourceByName: jest.fn(async (n: string) => (n === 'LiveMint' ? { id: 'lm', name: n } : null)),
+      upsertSource: jest.fn(async (x: any) => ({ id: `new-${x.name}`, ...x })),
+    };
+    expect(await sourceIdFor(repo as any, 'LiveMint')).toBe('lm');
+    expect(repo.upsertSource).not.toHaveBeenCalled();
+    expect(await sourceIdFor(repo as any, 'NSE Announcements')).toBe('new-NSE Announcements');
+    expect(repo.upsertSource).toHaveBeenLastCalledWith({ name: 'NSE Announcements', host: null, type: 'exchange' });
+    expect(await sourceIdFor(repo as any, 'Brand New Feed')).toBe('new-Brand New Feed');
+    expect(repo.upsertSource).toHaveBeenLastCalledWith({ name: 'Brand New Feed', host: null, type: 'aggregator' });
+  });
+
+  it('blank name → null (no row created)', async () => {
+    const repo = { sourceByName: jest.fn(), upsertSource: jest.fn() };
+    expect(await sourceIdFor(repo as any, '  ')).toBeNull();
+    expect(repo.upsertSource).not.toHaveBeenCalled();
   });
 });

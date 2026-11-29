@@ -56,16 +56,12 @@ const WIRE_HOSTS: Readonly<Record<string, string>> = Object.freeze({
   Bloomberg: 'www.bloomberg.com',
 });
 
-const REGULATOR_RE = /\b(RBI|Reserve Bank|SEBI|PIB|Ministry of Finance|IRDAI|PFRDA)\b/i;
-const EXCHANGE_RE = /\b(NSE|BSE|MCX)\b/;
-
-/** Table first; unlisted names by pattern (regulator, exchange); anything else is an aggregator (least trusted). */
+/**
+ * The table type; any unlisted name is an aggregator (least trusted). No name pattern ever grants official — a
+ * regulator / exchange feed must be added to SOURCE_TYPES on purpose (an outlet called "… RBI …" is not the RBI).
+ */
 export function sourceTypeOf(name: string): NewsSourceType {
-  const t = SOURCE_TYPES[name];
-  if (t) return t;
-  if (REGULATOR_RE.test(name)) return 'regulator';
-  if (EXCHANGE_RE.test(name)) return 'exchange';
-  return 'aggregator';
+  return SOURCE_TYPES[name] ?? 'aggregator';
 }
 
 /** Regulator and exchange sources confirm a claim (RBI, SEBI, NSE, company filings). */
@@ -99,4 +95,34 @@ export async function seedSources(repo: Pick<NewsEngineRepository, 'upsertSource
   const list = seedList();
   for (const s of list) await repo.upsertSource({ name: s.name, host: s.host, type: s.type });
   return list.length;
+}
+
+const seeded = new WeakMap<object, Promise<number>>();
+
+/**
+ * Seeds the registry once per repository instance (module start — Task 10 wiring). Concurrent callers share one run;
+ * a failed run is forgotten so the next call retries. Upserts are idempotent anyway.
+ */
+export function ensureSourcesSeeded(repo: Pick<NewsEngineRepository, 'upsertSource'>): Promise<number> {
+  let p = seeded.get(repo);
+  if (!p) {
+    p = seedSources(repo).catch((e) => {
+      seeded.delete(repo);
+      throw e;
+    });
+    seeded.set(repo, p);
+  }
+  return p;
+}
+
+/**
+ * The registry id for a source name; on a miss the source is created (type from the table, else aggregator), so the
+ * threader never stores a member with source_id null. Blank name → null.
+ */
+export async function sourceIdFor(repo: Pick<NewsEngineRepository, 'sourceByName' | 'upsertSource'>, name: string | null | undefined): Promise<string | null> {
+  const n = String(name ?? '').trim();
+  if (!n) return null;
+  const hit = await repo.sourceByName(n);
+  if (hit) return hit.id;
+  return (await repo.upsertSource({ name: n, host: null, type: sourceTypeOf(n) })).id;
 }

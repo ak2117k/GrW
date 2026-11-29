@@ -22,12 +22,14 @@ HEARTBEAT_MAX_S=900
 DISK_MIN_BYTES=$((2 * 1024 * 1024 * 1024))
 BACKUP_MAX_S=$((26 * 3600))
 PAGE_EVERY_S=3600
+DB_TIMEOUT_S="${DB_TIMEOUT_S:-20}"
 
 # --- mode -------------------------------------------------------------------
-mode=""
-if [[ -r "$API_ENV" ]]; then
-  mode="$(grep -E '^[[:space:]]*(export[[:space:]]+)?OPS_MANAGER=' "$API_ENV" | tail -n 1 | cut -d= -f2-)"
+if [[ ! -r "$API_ENV" ]]; then
+  echo "ops-watchdog: cannot read $API_ENV - treating OPS_MANAGER as off" >&2
+  exit 0
 fi
+mode="$(grep -E '^[[:space:]]*(export[[:space:]]+)?OPS_MANAGER=' "$API_ENV" | tail -n 1 | cut -d= -f2-)"
 mode="${mode%%#*}"; mode="${mode//[[:space:]]/}"; mode="${mode//\"/}"; mode="${mode//\'/}"
 mode="${mode,,}"
 [[ "$mode" == observe || "$mode" == on ]] || exit 0
@@ -36,13 +38,19 @@ now="$(date +%s)"
 problems=()
 
 # --- heartbeat --------------------------------------------------------------
-age="$(docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -tA \
-  -c "select extract(epoch from now() - at) from ops_heartbeat where id='ops-manager'" 2>/dev/null)"
-age="${age//[[:space:]]/}"; age="${age%%.*}"
-if [[ ! "$age" =~ ^-?[0-9]+$ ]]; then
-  problems+=("ops-manager heartbeat missing (no row or database unreachable)")
-elif (( age > HEARTBEAT_MAX_S )); then
-  problems+=("ops-manager heartbeat ${age} s old (> ${HEARTBEAT_MAX_S} s)")
+# `timeout`: a hung docker/database must not wedge the oneshot (unit also has TimeoutStartSec).
+if age="$(timeout "$DB_TIMEOUT_S" docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -tA \
+  -c "select extract(epoch from now() - at) from ops_heartbeat where id='ops-manager'" 2>/dev/null)"; then
+  age="${age//[[:space:]]/}"; age="${age%%.*}"
+  if [[ -z "$age" ]]; then
+    problems+=("ops-manager heartbeat missing (no ops_heartbeat row)")
+  elif [[ ! "$age" =~ ^-?[0-9]+$ ]]; then
+    problems+=("ops-manager heartbeat unreadable (psql returned a non-number)")
+  elif (( age > HEARTBEAT_MAX_S )); then
+    problems+=("ops-manager heartbeat ${age} s old (> ${HEARTBEAT_MAX_S} s)")
+  fi
+else
+  problems+=("database unreachable (docker exec psql failed or timed out after ${DB_TIMEOUT_S} s)")
 fi
 
 # --- disk -------------------------------------------------------------------
@@ -58,8 +66,10 @@ newest="$(ls -1t "$BACKUP_DIR"/grw-*.dump 2>/dev/null | head -n 1)"
 if [[ -z "$newest" ]]; then
   problems+=("no backup dump in $BACKUP_DIR")
 else
-  bage=$(( now - $(stat -c %Y "$newest") ))
-  if (( bage > BACKUP_MAX_S )); then
+  mtime="$(stat -c %Y "$newest" 2>/dev/null)"
+  if [[ ! "$mtime" =~ ^[0-9]+$ ]]; then
+    problems+=("cannot read the age of last backup $(basename "$newest")")
+  elif bage=$(( now - mtime )); (( bage > BACKUP_MAX_S )); then
     problems+=("last backup $(basename "$newest") is $((bage / 3600)) h old (> 26 h)")
   fi
 fi
@@ -68,7 +78,8 @@ fi
 
 # --- rate limit -------------------------------------------------------------
 last="$(cat "$STATE_FILE" 2>/dev/null)"; last="${last//[[:space:]]/}"
-if [[ "$last" =~ ^[0-9]+$ ]] && (( now - last < PAGE_EVERY_S )); then
+# A last-page time in the future (clock stepped back) does not suppress.
+if [[ "$last" =~ ^[0-9]+$ ]] && (( now >= last && now - last < PAGE_EVERY_S )); then
   exit 0
 fi
 
@@ -83,9 +94,15 @@ for p in "${problems[@]}"; do text+=$'\n'"- $p"; done
 if printf 'url = https://api.telegram.org/bot%s/sendMessage\n' "$TELEGRAM_ALERT_BOT_TOKEN" \
   | curl -fsS -m 10 -K - --data-urlencode "chat_id=${TELEGRAM_ALERT_CHAT_ID}" \
       --data-urlencode "text=${text}" >/dev/null; then
-  mkdir -p "$(dirname "$STATE_FILE")" && echo "$now" > "$STATE_FILE"
   echo "ops-watchdog: paged: ${problems[*]}"
-  exit 0
+  tmp="$STATE_FILE.tmp.$$"
+  if mkdir -p "$(dirname "$STATE_FILE")" 2>/dev/null && echo "$now" > "$tmp" 2>/dev/null \
+    && mv -f "$tmp" "$STATE_FILE" 2>/dev/null; then
+    exit 0
+  fi
+  rm -f "$tmp" 2>/dev/null
+  echo "ops-watchdog: paged but could not write $STATE_FILE - rate limit will not hold" >&2
+  exit 1
 fi
 echo "ops-watchdog: Telegram send FAILED: ${problems[*]}" >&2
 exit 1

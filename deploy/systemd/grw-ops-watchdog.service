@@ -4,6 +4,8 @@ After=docker.service
 
 [Service]
 Type=oneshot
+# A hung docker/database must not wedge the oneshot (the script also caps psql at 20 s).
+TimeoutStartSec=120
 User=grw
 # TELEGRAM_ALERT_BOT_TOKEN / TELEGRAM_ALERT_CHAT_ID; the script reads OPS_MANAGER from api.env itself.
 EnvironmentFile=/opt/grw/env/ops.env

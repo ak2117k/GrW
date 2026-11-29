@@ -256,6 +256,14 @@ export class MarketHubService implements OnModuleInit, OnModuleDestroy, HubCandl
   }
 
   /**
+   * Ops-manager repair (2026-11-29): re-send the live subscription of ONE token (EXCHANGE + token) that stopped
+   * streaming. 'NOT_LIVE' when it holds no live slot, 'NO_HUB' when the hub is not running. Rejects on a broker refusal.
+   */
+  async ensureSubscribed(ref: Pick<InstrumentRef, 'exchange' | 'token'>): Promise<'RESUBSCRIBED' | 'NOT_LIVE' | 'NO_HUB'> {
+    return this.engine ? this.engine.resubscribe(ref) : 'NO_HUB';
+  }
+
+  /**
    * See HubPriceSource.hubFor. Personal MVP: only the owner's hub exists.
    * `null` means the system-wide paper tracks; a browser always has a user, so
    * 'browser' never serves null.

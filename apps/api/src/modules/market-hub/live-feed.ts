@@ -71,6 +71,29 @@ export class LiveFeed {
     return this.trailing;
   }
 
+  /**
+   * Ops-manager repair (2026-11-29): drop and re-add ONE live subscription — a token Angel stopped streaming while
+   * `live` still lists it, which reconcile alone never re-sends. Runs inside the single-flight reconcile (the next
+   * run), so it never races a plan. 'NOT_LIVE' (nothing sent) when the allocation gives the token no live slot.
+   * Rejects when the broker refuses; the token is then re-added by the next reconcile.
+   */
+  async resubscribe(ref: Pick<InstrumentRef, 'exchange' | 'token'>): Promise<'RESUBSCRIBED' | 'NOT_LIVE'> {
+    const key = refKey(ref);
+    this.resubAsked.add(key);
+    this.resubResult.delete(key);
+    try {
+      await this.reconcile();
+    } finally {
+      this.resubAsked.delete(key);
+    }
+    const out = this.resubResult.get(key) ?? 'NOT_LIVE';
+    this.resubResult.delete(key);
+    return out;
+  }
+
+  private readonly resubAsked = new Set<string>();
+  private readonly resubResult = new Map<string, 'RESUBSCRIBED' | 'NOT_LIVE'>();
+
   /** Start one run now and mark it in flight until it settles (resolved or rejected). */
   private launch(): Promise<Allocation> {
     const run = this.reconcileOnce();
@@ -96,8 +119,20 @@ export class LiveFeed {
     const remove = [...this.live].filter(([k]) => !want.has(k)).map(([k, r]) => [k, r] as const);
     const stillWatched = new Set(alloc.nearLive.map((e) => refKey(e.ref)));
     this.demotionsTotal += remove.filter(([k]) => stillWatched.has(k)).length;
+    // Ops-manager resubscribe requests (resubscribe()): tokens that stay live this run are dropped and re-added.
+    const asked = [...this.resubAsked];
+    for (const k of asked) this.resubAsked.delete(k);
+    const resub = asked.filter((k) => this.live.has(k) && want.has(k)).map((k) => want.get(k)!);
+    for (const k of asked) this.resubResult.set(k, this.live.has(k) && want.has(k) ? 'RESUBSCRIBED' : 'NOT_LIVE');
     if (remove.length > 0) await this.d.broker.unsubscribe(remove.map(([, r]) => r));
-    if (add.length > 0) await this.d.broker.subscribe(add);
+    if (resub.length > 0) await this.d.broker.unsubscribe(resub);
+    try {
+      if (add.length > 0 || resub.length > 0) await this.d.broker.subscribe([...add, ...resub]);
+    } catch (err) {
+      // A re-subscribe that fails after its unsubscribe must not stay listed as live, or no later run re-adds it.
+      for (const r of resub) this.live.delete(refKey(r));
+      throw err;
+    }
     this.live = want;
     this.current = alloc;
     return alloc;

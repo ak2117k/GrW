@@ -359,6 +359,11 @@ export class HubEngine {
     await this.reconcileSafely();
   }
 
+  /** Ops-manager repair: re-send ONE live token's subscription (LiveFeed.resubscribe). Rejects on a broker refusal. */
+  resubscribe(ref: Pick<InstrumentRef, 'exchange' | 'token'>): Promise<'RESUBSCRIBED' | 'NOT_LIVE'> {
+    return this.feed.resubscribe(ref);
+  }
+
   /** The current lines (for status / tests). */
   lineRefs(): InstrumentRef[] {
     return [...this.lines.values()];

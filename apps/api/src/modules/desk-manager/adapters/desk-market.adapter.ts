@@ -317,6 +317,49 @@ export class DeskMarketAdapter implements DeskMarketPort, OnApplicationBootstrap
     return visited;
   }
 
+  /**
+   * Ops-manager reseed-levels repair (2026-11-29): re-fetch ONE underlying's inputs even when cached — its 15m
+   * bars (line, and an index's near-month future) and its daily statics — then rebuild its level book. Unlike
+   * prewarm it visits only this underlying, and it stops once `maxHistoricalCalls` fetches are spent (the shared
+   * historical gate). Never throws on a fetch failure (the caches keep their own empty/retry rules).
+   */
+  async reseed(underlying: string, maxHistoricalCalls = 20): Promise<{ underlying: string; found: boolean; historicalCalls: number; bars: number; daily: number; book: boolean }> {
+    const u = underlying.toUpperCase();
+    const t = this.clock();
+    const now = new Date(t);
+    this.refs.delete(u);
+    const ref = await this.ref(u, now, false);
+    if (!ref) return { underlying: u, found: false, historicalCalls: 0, bars: 0, daily: 0, book: false };
+    const budget = Math.max(0, Math.floor(maxHistoricalCalls));
+    let calls = 0;
+    const lines = [ref];
+    if (INDEX_UNDERLYINGS[u]) {
+      const fut = await this.futureRef(u, now);
+      if (fut) lines.push(fut);
+    }
+    let bars = 0;
+    for (const line of lines) {
+      if (calls >= budget) break;
+      const before = this.historicalCalls;
+      const got = await this.loadRefBars(line, true, true);
+      calls += this.historicalCalls - before;
+      if (line === ref) bars = got.length;
+    }
+    let daily = 0;
+    let dailyDone = false;
+    if (calls < budget && this.infoBars()) {
+      const key = keyOf(ref);
+      if (!this.dailies.get(key)?.inflight) this.dailies.delete(key);
+      calls++;
+      daily = (await this.dailyOf(ref, t)).length;
+      dailyDone = true;
+    }
+    this.builtBooks.delete(ref.token);
+    // Only build when every input was (re)fetched: a build would otherwise fetch past the budget.
+    const book = dailyDone ? (await this.bookOf(u, ref, now).catch(() => null)) !== null : this.sharedBook(ref) !== null;
+    return { underlying: u, found: true, historicalCalls: calls, bars, daily, book };
+  }
+
   private async ref(underlying: string, now: Date, track = true): Promise<WatchRef | null> {
     const key = underlying.toUpperCase();
     if (track) this.seen.set(key, this.clock());

@@ -77,6 +77,15 @@ describe('ThreadCard', () => {
     expect(html).toContain('No view yet');
     expect(html).not.toContain('RBI MPC');
   });
+
+  it('a view without moveBand still renders; one underlying with both directions renders both', () => {
+    const lv = thread.latestView!;
+    const odd = { ...lv.views[0], moveBand: undefined } as unknown as (typeof lv.views)[number];
+    const both = [odd, { ...lv.views[0], direction: 'UP' as const, probability: 0.55 }];
+    const html = renderToStaticMarkup(<ThreadCard thread={{ ...thread, latestView: { ...lv, views: both } }} now={NOW} />);
+    expect(html).toContain('unknown move');
+    expect(html).toContain('UP 55%');
+  });
 });
 
 describe('NewsThreadsView', () => {

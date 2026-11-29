@@ -41,7 +41,7 @@ function ViewRow({ v }: { v: ThreadUnderlyingView }) {
         {v.direction} {pct(v.probability)}
       </span>
       <span className="text-[var(--color-text-muted)]">
-        {v.moveBand.toLowerCase()} move · {pct(v.pricedIn)} priced in
+        {v.moveBand?.toLowerCase() ?? 'unknown'} move · {pct(v.pricedIn)} priced in
       </span>
     </li>
   );
@@ -85,7 +85,7 @@ export default function ThreadCard({ thread, detail, expanded = false, onToggle,
       {view && view.views.length > 0 ? (
         <ul className="mt-2 space-y-1">
           {view.views.map((v) => (
-            <ViewRow key={v.underlying} v={v} />
+            <ViewRow key={`${v.underlying}-${v.direction}`} v={v} />
           ))}
         </ul>
       ) : (

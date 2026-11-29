@@ -6,12 +6,15 @@ import {
   NEWS_THREAD_WAKE_COOLDOWN_MS,
   NEWS_THREAD_WAKE_MIN_CORROBORATION,
   NEWS_THREAD_WAKE_MIN_PROBABILITY,
+  NEWS_THREAD_WAKE_REEMIT_DELTA,
   NewsThreadWakeService,
+  TrackerExposureReader,
   wakeMatches,
   type OpenExposure,
 } from './news-thread-wake';
 
 const NOW = new Date('2026-12-02T05:00:00.000Z'); // 10:30 IST
+const MIN = 60_000;
 
 const thread = (over: Partial<NewsThreadRow> = {}): NewsThreadRow => ({
   id: 't1',
@@ -75,17 +78,17 @@ describe('news thread wake — the stated conditions', () => {
   it('uses the brief values', () => {
     expect(NEWS_THREAD_WAKE_MIN_PROBABILITY).toBe(0.65);
     expect(NEWS_THREAD_WAKE_MIN_CORROBORATION).toBe(2);
-    expect(NEWS_THREAD_WAKE_COOLDOWN_MS).toBe(30 * 60_000);
+    expect(NEWS_THREAD_WAKE_COOLDOWN_MS).toBe(30 * MIN);
+    expect(NEWS_THREAD_WAKE_REEMIT_DELTA).toBe(0.05);
   });
 
-  it('wakes for a promoted kind, corroboration ≥ 2, p ≥ 0.65 against an open position', () => {
-    const m = wakeMatches(view([tv()]), 'paper', [longBank], NOW);
-    expect(m).toEqual([{ view: tv(), exposures: [longBank] }]);
-    expect(wakeMatches(view([tv()]), 'live', [longBank], NOW)).toHaveLength(1);
-    expect(wakeMatches(view([tv({ probability: 0.65 })], 2), 'paper', [longBank], NOW)).toHaveLength(1);
+  it('wakes for a live kind, corroboration ≥ 2, p ≥ 0.65 against an open position', () => {
+    expect(wakeMatches(view([tv()]), 'live', [longBank], NOW)).toEqual([{ view: tv(), exposures: [longBank] }]);
+    expect(wakeMatches(view([tv({ probability: 0.65 })], 2), 'live', [longBank], NOW)).toHaveLength(1);
   });
 
-  it('never wakes for a context kind', () => {
+  it('ruling: a paper kind never wakes a live position; nor does a context kind', () => {
+    expect(wakeMatches(view([tv()]), 'paper', [longBank], NOW)).toEqual([]);
     expect(wakeMatches(view([tv()]), 'context', [longBank], NOW)).toEqual([]);
   });
 
@@ -121,43 +124,98 @@ describe('news thread wake — the stated conditions', () => {
 
   it('maps an MCX mini position to its data underlying', () => {
     const goldm: OpenExposure = { underlying: 'GOLD', direction: 'UP', symbol: 'GOLDM05JAN27FUT' };
-    expect(wakeMatches(view([tv({ underlying: 'GOLD' })]), 'paper', [goldm], NOW)).toHaveLength(1);
+    expect(wakeMatches(view([tv({ underlying: 'GOLD' })]), 'live', [goldm], NOW)).toHaveLength(1);
   });
 });
 
-describe('exposureOf (tracker → underlying direction)', () => {
-  it('long CE / short PE / long future / holding are UP; long PE / short CE / short future are DOWN', () => {
-    expect(exposureOf('BANKNIFTY30DEC2652000CE', 15)).toEqual({ underlying: 'BANKNIFTY', direction: 'UP', symbol: 'BANKNIFTY30DEC2652000CE' });
-    expect(exposureOf('NIFTY02DEC2624500PE', -75)?.direction).toBe('UP');
-    expect(exposureOf('NIFTY02DEC2624500PE', 75)?.direction).toBe('DOWN');
-    expect(exposureOf('NIFTY02DEC2624500CE', -75)?.direction).toBe('DOWN');
+describe('exposureOf (leg → underlying direction)', () => {
+  it('SENSEX weekly option symbols (no DDMMMYY) read CE/PE from the trailing suffix', () => {
+    expect(exposureOf('SENSEX26N0574500CE', 20)).toEqual({ underlying: 'SENSEX', direction: 'UP', symbol: 'SENSEX26N0574500CE' });
+    expect(exposureOf('SENSEX26N0574500CE', -20)?.direction).toBe('DOWN');
+    expect(exposureOf('SENSEX2610298000CE', 20)).toEqual({ underlying: 'SENSEX', direction: 'UP', symbol: 'SENSEX2610298000CE' });
+    expect(exposureOf('SENSEX2610298000PE', 20)?.direction).toBe('DOWN');
+  });
+
+  it('BANKEX weekly PE: long is DOWN, short is UP', () => {
+    expect(exposureOf('BANKEX2610362000PE', 15)).toEqual({ underlying: 'BANKEX', direction: 'DOWN', symbol: 'BANKEX2610362000PE' });
+    expect(exposureOf('BANKEX2610362000PE', -15)?.direction).toBe('UP');
+  });
+
+  it('NIFTY monthly options and short legs', () => {
+    expect(exposureOf('NIFTY30DEC2624500CE', 75)?.direction).toBe('UP');
+    expect(exposureOf('NIFTY30DEC2624500CE', -75)?.direction).toBe('DOWN');
+    expect(exposureOf('NIFTY30DEC2624500PE', 75)?.direction).toBe('DOWN');
+    expect(exposureOf('NIFTY30DEC2624500PE', -75)?.direction).toBe('UP');
+    expect(exposureOf('NIFTY30DEC2624500PE', -75)?.underlying).toBe('NIFTY');
+  });
+
+  it('MCX futures (minis map to the parent); long UP, short DOWN', () => {
     expect(exposureOf('GOLDM05JAN27FUT', 1)).toEqual({ underlying: 'GOLD', direction: 'UP', symbol: 'GOLDM05JAN27FUT' });
     expect(exposureOf('CRUDEOIL19DEC26FUT', -1)?.direction).toBe('DOWN');
-    expect(exposureOf('RELIANCE-EQ', 10)).toEqual({ underlying: 'RELIANCE', direction: 'UP', symbol: 'RELIANCE-EQ' });
+  });
+
+  it('the resolved contract wins over the symbol', () => {
+    expect(exposureOf('SENSEX26N0574500CE', 20, { name: 'SENSEX', optionType: 'CE' })?.direction).toBe('UP');
+    // A token resolving to a PE flips a misleading symbol.
+    expect(exposureOf('ODDSYMBOL', 20, { name: 'BANKEX', optionType: 'PE' })).toEqual({ underlying: 'BANKEX', direction: 'DOWN', symbol: 'ODDSYMBOL' });
+    expect(exposureOf('GOLDM05JAN27FUT', -1, { name: 'GOLDM', optionType: null })).toEqual({ underlying: 'GOLD', direction: 'DOWN', symbol: 'GOLDM05JAN27FUT' });
+  });
+
+  it('a symbol ending CE/PE that cannot be read as an option is skipped, never treated as a future', () => {
+    expect(exposureOf('WEIRDCE', 10)).toBeNull();
+    expect(exposureOf('ABCPE', -10)).toBeNull();
   });
 
   it('flat or unreadable → null', () => {
-    expect(exposureOf('NIFTY02DEC2624500CE', 0)).toBeNull();
+    expect(exposureOf('NIFTY30DEC2624500CE', 0)).toBeNull();
     expect(exposureOf('', 5)).toBeNull();
   });
 });
 
-function setup(opts: { mode?: 'off' | 'shadow' | 'on'; state?: NewsKindState; views?: ThreadView[]; exposures?: OpenExposure[] } = {}) {
+describe('TrackerExposureReader', () => {
+  it('reads OPEN POSITION trackers only and resolves each leg token → contract', async () => {
+    const prisma = {
+      tradeTracker: {
+        findMany: jest.fn(async () => [
+          { symbol: 'SENSEX26N0574500CE', qty: -20, exchange: 'BFO', token: '111' },
+          { symbol: 'MYSTERY', qty: 15, exchange: 'BFO', token: '222' },
+        ]),
+      },
+      instrument: {
+        findMany: jest.fn(async () => [
+          { id: 'i1', symbol: 'SENSEX26N0574500CE', name: 'SENSEX', exchange: 'BFO', token: '111', lotSize: 20, tickSize: 0.05, expiry: new Date('2026-12-05T00:00:00.000Z'), strike: 74500, optionType: 'CE', isActive: true, createdAt: new Date(0), updatedAt: new Date(0) },
+          { id: 'i2', symbol: 'BANKEX2610362000PE', name: 'BANKEX', exchange: 'BFO', token: '222', lotSize: 15, tickSize: 0.05, expiry: new Date('2026-12-05T00:00:00.000Z'), strike: 62000, optionType: 'PE', isActive: true, createdAt: new Date(0), updatedAt: new Date(0) },
+        ]),
+      },
+    };
+    const out = await new TrackerExposureReader(prisma as never).openExposures();
+    expect(prisma.tradeTracker.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { status: 'OPEN', kind: 'POSITION' } }));
+    expect(out).toEqual([
+      { underlying: 'SENSEX', direction: 'DOWN', symbol: 'SENSEX26N0574500CE' },
+      { underlying: 'BANKEX', direction: 'DOWN', symbol: 'MYSTERY' },
+    ]);
+  });
+});
+
+function setup(opts: { mode?: 'off' | 'shadow' | 'on'; state?: NewsKindState; views?: ThreadView[]; exposures?: OpenExposure[]; noEmitter?: boolean } = {}) {
   const t = thread();
-  const v = view(opts.views ?? [tv()]);
+  const cur = { v: view(opts.views ?? [tv()]) };
   const repo = {
     openThreads: jest.fn(async () => [t]),
-    latestView: jest.fn(async () => v),
-    kindStatus: jest.fn(async () => status(opts.state ?? 'paper')),
+    latestView: jest.fn(async () => cur.v),
+    kindStatus: jest.fn(async () => status(opts.state ?? 'live')),
   };
   const positions = { openExposures: jest.fn(async () => opts.exposures ?? [longBank]) };
   const events = { emit: jest.fn() };
-  const svc = new NewsThreadWakeService(repo as never, opts.mode ?? 'on', positions, events as never);
-  return { svc, repo, positions, events, t, v };
+  const svc = new NewsThreadWakeService(repo as never, opts.mode ?? 'on', positions, opts.noEmitter ? undefined : (events as never));
+  const setView = (views: ThreadView[], revision = 3) => {
+    cur.v = view(views, 3, { id: `v${revision}`, revision });
+  };
+  return { svc, repo, positions, events, t, setView };
 }
 
 describe('NewsThreadWakeService.tick', () => {
-  it('emits one NEWS_IMPACT_HIGH_EVENT-shaped event for a matching view', async () => {
+  it('emits one NEWS_IMPACT_HIGH_EVENT-shaped event keyed on (thread, underlying, direction), stating the view only', async () => {
     const { svc, events } = setup();
     const r = await svc.tick(NOW);
     expect(r).toEqual({ woke: 1, observed: 0 });
@@ -165,34 +223,55 @@ describe('NewsThreadWakeService.tick', () => {
     const [name, evt] = events.emit.mock.calls[0] as [string, NewsImpactHighEvent];
     expect(name).toBe(NEWS_IMPACT_HIGH_EVENT);
     expect(evt).toEqual({
-      clusterId: 'news-thread:t1:r2',
+      clusterId: 'news-thread:t1:BANKNIFTY:DOWN',
       impactId: 'v1',
       headline: 'RBI seen hiking repo by 25 bp',
       direction: 'BEAR',
       magnitude: 'MED',
       horizon: 'DAYS',
-      oneLine: expect.stringContaining('p 0.70'),
+      oneLine: 'BANKNIFTY DOWN p 0.70 until 2026-12-05T10:00:00.000Z — rates news thread',
       targets: ['BANKNIFTY'],
       analysedAt: NOW.toISOString(),
     });
-    expect(evt.oneLine).toContain('3 independent sources');
-    expect(evt.oneLine).toContain('rates (paper)');
+    expect(evt.oneLine).not.toMatch(/position/i);
   });
 
-  it('cooldown: at most one wake per thread per 30 min', async () => {
-    const { svc, events } = setup();
+  it('a new revision with the same call does not re-emit, even after the cooldown', async () => {
+    const { svc, events, setView } = setup();
     await svc.tick(NOW);
-    await svc.tick(new Date(NOW.getTime() + 29 * 60_000));
+    setView([tv({ probability: 0.72 })]);
+    await svc.tick(new Date(NOW.getTime() + 60 * MIN));
     expect(events.emit).toHaveBeenCalledTimes(1);
-    await svc.tick(new Date(NOW.getTime() + 30 * 60_000));
-    expect(events.emit).toHaveBeenCalledTimes(2);
   });
 
-  it('does nothing for a context kind (no emit, no cooldown burned)', async () => {
-    const { svc, events, repo } = setup({ state: 'context' });
-    expect(await svc.tick(NOW)).toEqual({ woke: 0, observed: 0 });
-    expect(events.emit).not.toHaveBeenCalled();
-    expect(repo.kindStatus).toHaveBeenCalledWith('rates');
+  it('re-emits when the probability moves ≥ 0.05 (after the 30 min cooldown), same id', async () => {
+    const { svc, events, setView } = setup();
+    await svc.tick(NOW);
+    setView([tv({ probability: 0.75 })]);
+    await svc.tick(new Date(NOW.getTime() + 29 * MIN));
+    expect(events.emit).toHaveBeenCalledTimes(1);
+    await svc.tick(new Date(NOW.getTime() + 30 * MIN));
+    expect(events.emit).toHaveBeenCalledTimes(2);
+    expect((events.emit.mock.calls[1][1] as NewsImpactHighEvent).clusterId).toBe('news-thread:t1:BANKNIFTY:DOWN');
+  });
+
+  it('a direction flip emits under the new id', async () => {
+    const short: OpenExposure = { underlying: 'BANKNIFTY', direction: 'DOWN', symbol: 'BANKNIFTY30DEC2652000CE' };
+    const { svc, events, setView } = setup({ exposures: [longBank, short] });
+    await svc.tick(NOW);
+    setView([tv({ direction: 'UP', probability: 0.7 })]);
+    await svc.tick(new Date(NOW.getTime() + 31 * MIN));
+    expect(events.emit).toHaveBeenCalledTimes(2);
+    expect((events.emit.mock.calls[1][1] as NewsImpactHighEvent).clusterId).toBe('news-thread:t1:BANKNIFTY:UP');
+  });
+
+  it('paper and context kinds never emit (no cooldown burned)', async () => {
+    for (const state of ['paper', 'context'] as const) {
+      const { svc, events, repo } = setup({ state });
+      expect(await svc.tick(NOW)).toEqual({ woke: 0, observed: 0 });
+      expect(events.emit).not.toHaveBeenCalled();
+      expect(repo.kindStatus).toHaveBeenCalledWith('rates');
+    }
   });
 
   it('mode off: reads nothing, emits nothing', async () => {
@@ -207,6 +286,13 @@ describe('NewsThreadWakeService.tick', () => {
     const { svc, events } = setup({ mode: 'shadow' });
     expect(await svc.tick(NOW)).toEqual({ woke: 0, observed: 1 });
     expect(events.emit).not.toHaveBeenCalled();
+  });
+
+  it('mode on without an event emitter: warns, does not throw', async () => {
+    const { svc } = setup({ noEmitter: true });
+    const warn = jest.spyOn((svc as unknown as { logger: { warn: (m: string) => void } }).logger, 'warn').mockImplementation(() => undefined);
+    await expect(svc.tick(NOW)).resolves.toEqual({ woke: 0, observed: 0 });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('no event emitter'));
   });
 
   it('no open positions: does not read threads', async () => {

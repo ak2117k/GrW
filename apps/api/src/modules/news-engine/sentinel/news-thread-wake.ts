@@ -1,11 +1,11 @@
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Cron } from '@nestjs/schedule';
+import { contractsByTokens, type InstrumentReader } from '../../../common/instruments/contract-by-token';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { bootJobsEnabled } from '../../../common/utils/boot-jobs';
 import { normaliseUnderlyingKey, underlyingFromSymbol } from '../../desk-manager/domain/packet-blocks';
 import { NEWS_IMPACT_HIGH_EVENT, type NewsImpactHighEvent } from '../../news-impact/news-impact.ports';
-import { parseOptionSymbol } from '../../trade-sentinel/overnight/overnight-evidence';
 import type { Corroboration, NewsEngineMode, NewsKindState, NewsThreadRow, NewsThreadViewRow, ThreadView } from '../domain/news-engine.types';
 import { NEWS_ENGINE_MODE } from '../news-engine.tokens';
 import { NewsEngineRepository } from '../repositories/news-engine.repository';
@@ -14,16 +14,19 @@ import { NewsEngineRepository } from '../repositories/news-engine.repository';
  * News engine → sentinel rejudge trigger (spec §7 "Sentinel / trade agents", plan Task 9).
  *
  * A thread view is a reason for the sentinel to LOOK NOW — never an exit — when all of:
- *  - its kind is promoted (`paper` or `live`; a `context` kind never wakes anything),
+ *  - its kind is `live` (controller ruling: a `paper` or `context` kind never wakes a live position),
  *  - corroborated: an official source, or ≥ {@link NEWS_THREAD_WAKE_MIN_CORROBORATION} non-derivative sources,
  *  - probability ≥ {@link NEWS_THREAD_WAKE_MIN_PROBABILITY},
  *  - its horizon has not ended, and
  *  - it points against an open position's direction on the same underlying.
  *
  * It emits a {@link NEWS_IMPACT_HIGH_EVENT}-shaped event, so the existing NewsWakeService path does the rest
- * unchanged: the HighImpactNewsBook shows it to the news sensor as one fresh headline (`impact:news-thread:<id>:r<rev>`),
- * the per-tracker seen-set and the news-wake cooldown / observe mode apply, and the material-change rule counts it once.
- * At most one emit per thread per {@link NEWS_THREAD_WAKE_COOLDOWN_MS}.
+ * unchanged: the HighImpactNewsBook shows it to the news sensor as one fresh headline, the per-tracker seen-set and the
+ * news-wake cooldown / observe mode apply, and the material-change rule counts it once. The event id is
+ * `news-thread:<threadId>:<underlying>:<direction>`: one call per (thread, underlying, direction). It is emitted again
+ * only when the probability moves ≥ {@link NEWS_THREAD_WAKE_REEMIT_DELTA} or the direction flips — never just because a
+ * new revision was written — and at most once per thread per {@link NEWS_THREAD_WAKE_COOLDOWN_MS}.
+ * State is memory only: after a restart each standing call is emitted once more.
  *
  * NEWS_ENGINE: off → nothing read or emitted; shadow → logs the wake it would make (no live effect: a sentinel wake can
  * lead to a real AI exit); on → emits.
@@ -32,10 +35,12 @@ import { NewsEngineRepository } from '../repositories/news-engine.repository';
 export const NEWS_THREAD_WAKE_MIN_PROBABILITY = 0.65;
 export const NEWS_THREAD_WAKE_MIN_CORROBORATION = 2;
 export const NEWS_THREAD_WAKE_COOLDOWN_MS = 30 * 60_000;
+/** A standing call is emitted again only when its probability moved at least this much. */
+export const NEWS_THREAD_WAKE_REEMIT_DELTA = 0.05;
 export const NEWS_THREAD_WAKE_CRON = '50 */5 * * * *';
 export const NEWS_THREAD_WAKE_JOB = 'news-engine-sentinel-wake';
-const PROMOTED: ReadonlySet<NewsKindState> = new Set<NewsKindState>(['paper', 'live']);
 const DAY_MS = 24 * 3_600_000;
+const EPS = 1e-9;
 
 /** DI token for the open-position reader (default: {@link TrackerExposureReader}). */
 export const NEWS_THREAD_WAKE_POSITIONS = 'NEWS_THREAD_WAKE_POSITIONS';
@@ -52,26 +57,41 @@ export interface OpenExposureReader {
   openExposures(): Promise<OpenExposure[]>;
 }
 
+/** The instrument-master facts about a leg, when its (exchange, token) resolved. */
+export interface LegContract {
+  name: string;
+  optionType: string | null;
+}
+
+const optionTypeOf = (s: string | null | undefined): 'CE' | 'PE' | null => {
+  const v = String(s ?? '').trim().toUpperCase();
+  return v === 'CE' || v === 'PE' ? v : null;
+};
+
 /**
  * Which way an open position wins: long CE / short PE / long future / long cash → UP; the reverse → DOWN.
- * `qty` is the broker's signed net quantity. Null when flat or the symbol has no readable underlying.
+ * `qty` is the broker's signed net quantity. The resolved contract (token → master row) wins; without one the
+ * option type is the symbol's trailing CE/PE after a digit (SENSEX26N0574500CE, BANKEX2610362000PE). A symbol that
+ * ends CE/PE but is not readable that way is skipped (null) — it never falls back to the futures rule.
  */
-export function exposureOf(symbol: string, qty: number): OpenExposure | null {
+export function exposureOf(symbol: string, qty: number, contract?: LegContract | null): OpenExposure | null {
   if (!Number.isFinite(qty) || qty === 0) return null;
   const s = String(symbol ?? '').trim().toUpperCase();
-  const opt = parseOptionSymbol(s);
-  const raw = opt?.underlying ?? underlyingFromSymbol(s);
+  let optType: 'CE' | 'PE' | null;
+  let raw: string | null;
+  if (contract && String(contract.name ?? '').trim()) {
+    optType = optionTypeOf(contract.optionType) ?? optionTypeOf(/\d(CE|PE)$/.exec(s)?.[1]);
+    raw = contract.name;
+  } else {
+    if (/(CE|PE)$/.test(s) && !/\d(CE|PE)$/.test(s)) return null;
+    optType = optionTypeOf(/\d(CE|PE)$/.exec(s)?.[1]);
+    raw = underlyingFromSymbol(s);
+  }
   const underlying = normaliseUnderlyingKey(raw);
   if (!underlying) return null;
   const long = qty > 0;
-  const up = opt?.optionType === 'PE' ? !long : long;
+  const up = optType === 'PE' ? !long : long;
   return { underlying, direction: up ? 'UP' : 'DOWN', symbol: s };
-}
-
-export interface WakeMatch {
-  view: ThreadView;
-  /** The open positions the view points against. */
-  exposures: OpenExposure[];
 }
 
 /**
@@ -85,9 +105,15 @@ export function corroboratedEnough(c: Corroboration | null | undefined): boolean
   return Number(n) >= NEWS_THREAD_WAKE_MIN_CORROBORATION;
 }
 
+export interface WakeMatch {
+  view: ThreadView;
+  /** The open positions the view points against. */
+  exposures: OpenExposure[];
+}
+
 /** The views[] entries of `row` that should wake the sentinel, with the positions each points against. */
 export function wakeMatches(row: NewsThreadViewRow, kindState: NewsKindState, exposures: readonly OpenExposure[], now: Date): WakeMatch[] {
-  if (!PROMOTED.has(kindState)) return [];
+  if (kindState !== 'live') return [];
   if (!corroboratedEnough(row.corroboration)) return [];
   const out: WakeMatch[] = [];
   for (const v of row.views ?? []) {
@@ -110,48 +136,63 @@ function horizonOf(madeAt: Date, horizonEnd: string): string {
   return span > 7 * DAY_MS ? 'WEEKS' : 'DAYS';
 }
 
-/** The sentinel event for one matching view entry. */
-export function wakeEvent(thread: NewsThreadRow, row: NewsThreadViewRow, kindState: NewsKindState, m: WakeMatch, now: Date): NewsImpactHighEvent {
+/** The sentinel event id for one call: (thread, underlying, direction). */
+export function wakeId(threadId: string, underlying: string, direction: 'UP' | 'DOWN'): string {
+  return `news-thread:${threadId}:${underlying}:${direction}`;
+}
+
+/** The sentinel event for one matching view entry. States the view only. */
+export function wakeEvent(thread: NewsThreadRow, row: NewsThreadViewRow, m: WakeMatch, now: Date): NewsImpactHighEvent {
   const v = m.view;
   const u = normaliseUnderlyingKey(v.underlying) ?? v.underlying.toUpperCase();
   const targets = [u];
   for (const e of m.exposures) {
-    const own = (parseOptionSymbol(e.symbol)?.underlying ?? underlyingFromSymbol(e.symbol) ?? '').toUpperCase();
+    const own = (underlyingFromSymbol(e.symbol) ?? '').toUpperCase();
     if (own && !targets.includes(own)) targets.push(own);
   }
-  const n = row.corroboration.independent;
   return {
-    clusterId: `news-thread:${thread.id}:r${row.revision}`,
+    clusterId: wakeId(thread.id, u, v.direction),
     impactId: row.id,
     headline: thread.title,
     direction: v.direction === 'UP' ? 'BULL' : 'BEAR',
     magnitude: MAGNITUDE[v.moveBand] ?? 'MED',
     horizon: horizonOf(row.madeAt, v.horizonEnd),
-    oneLine: `news thread ${thread.kind} (${kindState}): ${u} ${v.direction} p ${Number(v.probability).toFixed(2)}, ${n} independent source${n === 1 ? '' : 's'}, until ${v.horizonEnd} — against an open position`,
+    oneLine: `${u} ${v.direction} p ${Number(v.probability).toFixed(2)} until ${v.horizonEnd} — ${thread.kind} news thread`,
     targets,
     analysedAt: now.toISOString(),
   };
 }
 
-/** Open positions and holdings from trade_trackers (all users; the sentinel's own watch book narrows per tracker). */
+/** Open positions (kind POSITION, no holdings) from trade_trackers, each leg resolved token → contract. */
 @Injectable()
 export class TrackerExposureReader implements OpenExposureReader {
   constructor(private readonly prisma: PrismaService) {}
 
   async openExposures(): Promise<OpenExposure[]> {
-    const rows: Array<{ symbol: string; qty: number }> = await this.prisma.tradeTracker.findMany({
-      where: { status: 'OPEN' },
-      select: { symbol: true, qty: true },
+    const rows: Array<{ symbol: string; qty: number; exchange: string; token: string }> = await this.prisma.tradeTracker.findMany({
+      where: { status: 'OPEN', kind: 'POSITION' },
+      select: { symbol: true, qty: true, exchange: true, token: true },
     });
-    return rows.map((r) => exposureOf(r.symbol, Number(r.qty))).filter((x): x is OpenExposure => x !== null);
+    if (rows.length === 0) return [];
+    const contracts = await contractsByTokens(
+      this.prisma as unknown as InstrumentReader,
+      rows.map((r) => ({ exchange: r.exchange, token: r.token, symbol: r.symbol })),
+    );
+    return rows
+      .map((r, i) => exposureOf(r.symbol, Number(r.qty), contracts[i]))
+      .filter((x): x is OpenExposure => x !== null);
   }
 }
 
 @Injectable()
 export class NewsThreadWakeService {
   private readonly logger = new Logger(NewsThreadWakeService.name);
+  /** Last emit per thread (the 30-minute cooldown). */
   private readonly lastWake = new Map<string, number>();
+  /** Last emitted call per (thread, underlying). */
+  private readonly lastCall = new Map<string, { direction: 'UP' | 'DOWN'; probability: number }>();
   private running = false;
+  private warnedNoEmitter = false;
 
   constructor(
     private readonly repo: NewsEngineRepository,
@@ -188,17 +229,23 @@ export class NewsThreadWakeService {
           state = (await this.repo.kindStatus(thread.kind)).state;
           states.set(thread.kind, state);
         }
-        const matches = wakeMatches(row, state, exposures, now);
-        if (matches.length === 0) continue;
+        const fresh = wakeMatches(row, state, exposures, now).filter((m) => this.changed(thread.id, m.view));
+        if (fresh.length === 0) continue;
         this.lastWake.set(thread.id, now.getTime());
-        for (const m of matches) {
-          const evt = wakeEvent(thread, row, state, m, now);
+        for (const m of fresh) {
+          const evt = wakeEvent(thread, row, m, now);
+          this.lastCall.set(this.legKey(thread.id, m.view), { direction: m.view.direction, probability: Number(m.view.probability) });
           if (this.mode !== 'on') {
             this.logger.log(`[news-thread-wake] shadow: would wake the sentinel for ${evt.targets.join('/')} — ${evt.oneLine}`);
             res.observed++;
             continue;
           }
-          this.events?.emit(NEWS_IMPACT_HIGH_EVENT, evt);
+          if (!this.events) {
+            if (!this.warnedNoEmitter) this.logger.warn('[news-thread-wake] NEWS_ENGINE=on but no event emitter is wired; sentinel wakes are dropped');
+            this.warnedNoEmitter = true;
+            continue;
+          }
+          this.events.emit(NEWS_IMPACT_HIGH_EVENT, evt);
           res.woke++;
         }
       }
@@ -206,5 +253,16 @@ export class NewsThreadWakeService {
       this.logger.warn(`[news-thread-wake] tick failed: ${err instanceof Error ? err.message : String(err)}`);
     }
     return res;
+  }
+
+  private legKey(threadId: string, v: ThreadView): string {
+    return `${threadId}:${normaliseUnderlyingKey(v.underlying) ?? v.underlying.toUpperCase()}`;
+  }
+
+  /** New call, a direction flip, or the probability moved ≥ the re-emit delta since the last emit. */
+  private changed(threadId: string, v: ThreadView): boolean {
+    const prev = this.lastCall.get(this.legKey(threadId, v));
+    if (!prev || prev.direction !== v.direction) return true;
+    return Math.abs(Number(v.probability) - prev.probability) >= NEWS_THREAD_WAKE_REEMIT_DELTA - EPS;
   }
 }

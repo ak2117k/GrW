@@ -95,6 +95,12 @@ const SUBJECT_ALIASES: Record<string, string> = {
 const POLICY_TOPICS = new Set(['POLICY-RATE', 'POLICY-RATES', 'RATE', 'RATES', 'INTEREST-RATE', 'INTEREST-RATES', 'MONETARY-POLICY', 'POLICY', 'FED-FUNDS', 'FED-FUNDS-RATE']);
 const POLICY_TOKENS = new Set(['REPO', 'MPC', 'FOMC']);
 const EVENT_REF_RE = /^[A-Z_]+-\d{8}$/;
+/** `<n>[-<n>][-]BPS-<rest>`; segment() turns '.' into '-', so 0.25 arrives as 0-25. */
+const BPS_PREFIX_RE = /^\d+(?:[.-]\d+)*-?BPS-([A-Z][A-Z-]*)$/;
+const NEGATION_TOKENS = new Set(['NO', 'NOT', 'UNLIKELY', 'LESS', 'RULED', 'OUT', 'PAUSE', 'HOLD', 'NEVER', 'WONT', 'DOUBT', 'DOUBTFUL', 'DELAY', 'DELAYED', 'AGAINST', 'NONE']);
+const NEUTRAL_QUALIFIERS = new Set(['LIKELY', 'EXPECTED', 'RATE', 'RATES', 'SEEN', 'BETS', 'ODDS', 'FEARS', 'MORE', 'FURTHER', 'POSSIBLE', 'LIKELIHOOD', 'CALL', 'CALLS']);
+/** Kinds settled on the MCX calendar. */
+const MCX_EVENT_KINDS = new Set(['opec', 'eia_petroleum', 'eia_natgas']);
 
 // ─── Shapes ───────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -185,13 +191,24 @@ export function eventRef(e: Pick<LinkableEvent, 'kind' | 'startsAt'>): string {
   return `${segment(e.kind)}-${istDate(e.startsAt)}`;
 }
 
-/** One synonym token, or `<n>BPS-<token>`, folds; every compound (NO-HIKE, HIKE-UNLIKELY, HAWKISH-HOLD) is kept. */
+/**
+ * Folds a stance to HIKE / CUT / HOLD only when it says exactly that: one synonym token, after an optional bps
+ * prefix (50BPS-, 50-BPS-, 25-50-BPS-, 0.25-BPS-), with only neutral qualifiers around it (LIKELY-HIKE,
+ * HIKE-EXPECTED, RATE-HIKE). A negation or HOLD/PAUSE token in a compound (NO-HIKE, HIKE-UNLIKELY, HAWKISH-HOLD),
+ * two directions, or any other word keeps the stance as-is.
+ */
 export function canonicalStance(stance: string): string {
   const single = STANCE_SYNONYMS[stance];
   if (single) return single;
-  const m = /^\d+(?:-\d+)?BPS-([A-Z]+)$/.exec(stance);
-  if (m && STANCE_SYNONYMS[m[1]]) return STANCE_SYNONYMS[m[1]];
-  return stance;
+  const bps = BPS_PREFIX_RE.exec(stance);
+  const body = bps ? bps[1] : stance;
+  const tokens = body.split('-').filter(Boolean);
+  if (tokens.length === 1) return STANCE_SYNONYMS[tokens[0]] ?? stance;
+  if (tokens.some((t) => NEGATION_TOKENS.has(t))) return stance;
+  const directions = tokens.filter((t) => STANCE_SYNONYMS[t]);
+  if (directions.length !== 1) return stance;
+  if (!tokens.every((t) => STANCE_SYNONYMS[t] || NEUTRAL_QUALIFIERS.has(t))) return stance;
+  return STANCE_SYNONYMS[directions[0]];
 }
 
 export function canonicalSubject(subject: string): string {
@@ -218,8 +235,16 @@ export function canonicalClaimKey(raw: string, event: Pick<LinkableEvent, 'kind'
   const ev = segs[1];
   const ownTopic = segs.length === 4 ? segs[2] : EVENT_REF_RE.test(ev) ? 'POLICY-RATE' : ev;
   const t = topic && segment(topic) ? segment(topic) : ownTopic;
-  if (!event) return segs.length === 4 ? [subject, ev, segs[2], stance].join('|') : [subject, ev, stance].join('|');
-  return isPolicyRateTopic(t) ? [subject, eventRef(event), stance].join('|') : [subject, eventRef(event), t, stance].join('|');
+  const evSeg = event ? eventRef(event) : ev;
+  // Without an event the topic is kept only when one was stated (the key's own 4th part or `topic`).
+  const stated = segs.length === 4 || !!(topic && segment(topic));
+  if (isPolicyRateTopic(t) || (!event && !stated)) return [subject, evSeg, stance].join('|');
+  return [subject, evSeg, t, stance].join('|');
+}
+
+/** The calendar a claim's event settles on: MCX for commodity events / commodity-supply news, else NSE. */
+export function settleExchangeFor(eventKind: string | null, kind: NewsKind): 'NSE' | 'MCX' {
+  return (eventKind && MCX_EVENT_KINDS.has(eventKind)) || kind === 'commodity-supply' ? 'MCX' : 'NSE';
 }
 
 const KIND_RULES: Array<[NewsKind, RegExp]> = [
@@ -269,7 +294,8 @@ export function pickEvent(c: ClaimKey, events: LinkableEvent[], at: Date, clock?
   const subject = canonicalSubject(c.key.split('|')[0]);
   const t = at.getTime();
   const mine = events.filter((e) => e.kind === c.eventKind).filter((e) => !COMPANY_EVENT_KINDS.has(e.kind) || segment(e.key) === subject);
-  if (mine.some((e) => e.startsAt.getTime() <= t && settleEndOf(e.kind, e.startsAt, clock).getTime() >= t)) return null;
+  const ex = settleExchangeFor(c.eventKind, c.kind);
+  if (mine.some((e) => e.startsAt.getTime() <= t && settleEndOf(e.kind, e.startsAt, clock, ex).getTime() >= t)) return null;
   const ok = mine.filter((e) => e.startsAt.getTime() > t && e.startsAt.getTime() - t <= EVENT_LOOKAHEAD_MS).sort((a, b) => a.startsAt.getTime() - b.startsAt.getTime());
   return ok[0] ?? null;
 }

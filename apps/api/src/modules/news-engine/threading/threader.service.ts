@@ -20,6 +20,7 @@ import {
   fallbackClaim,
   isFallbackKey,
   pickEvent,
+  settleExchangeFor,
   THREAD_MIN_IMPORTANCE,
   THREAD_SEARCH_BACK_MS,
   THREAD_TITLE_SIMILARITY,
@@ -37,12 +38,22 @@ import {
 /** An unthreaded article row; `sourceType` is filled by the service from the source registry. */
 export type CandidateArticle = Omit<ThreadArticle, 'sourceType'>;
 
+export interface CandidateQuery {
+  fetchedSince: Date;
+  /** now − 21 d: an older article could only open an already-ended window. */
+  publishedSince: Date;
+  minImportance: number;
+  limit: number;
+  /** Articles this process already skipped as stale (never re-picked). */
+  excludeIds: string[];
+}
+
 export interface ThreadingStore {
   /**
-   * Unthreaded, unfiltered articles fetched since `since` with read importance ≥ minImportance (every source type),
-   * oldest published first.
+   * Unthreaded, unfiltered articles fetched since `fetchedSince` and published since `publishedSince`, with read
+   * importance ≥ minImportance (every source type), not in excludeIds, oldest published first.
    */
-  candidates(since: Date, minImportance: number, limit: number): Promise<CandidateArticle[]>;
+  candidates(q: CandidateQuery): Promise<CandidateArticle[]>;
   /** Title + summary of articles (wire-copy peers). */
   articleTexts(ids: string[]): Promise<Array<{ id: string; title: string; summary: string | null }>>;
   /** market_events of a kind starting in [from, to]. */
@@ -55,17 +66,19 @@ export const NEWS_THREADING_STORE = 'NEWS_THREADING_STORE';
 export class PrismaThreadingStore implements ThreadingStore {
   constructor(private readonly prisma: PrismaService) {}
 
-  async candidates(since: Date, minImportance: number, limit: number): Promise<CandidateArticle[]> {
+  async candidates(q: CandidateQuery): Promise<CandidateArticle[]> {
+    const exclude = q.excludeIds.length ? Prisma.sql`AND a."id" NOT IN (${Prisma.join(q.excludeIds)})` : Prisma.empty;
     const rows = await this.prisma.$queryRaw<any[]>(Prisma.sql`
       SELECT a."id", a."title", a."summary", a."source", a."publishedAt", a."fetchedAt",
              r."importance" AS importance, r."takeaway" AS takeaway
         FROM "news_articles" a
         JOIN "news_ai_reads" r ON r."article_id" = a."id"
         LEFT JOIN "news_thread_members" m ON m."article_id" = a."id"
-       WHERE a."fetchedAt" >= ${since} AND a."filtered" = false AND m."article_id" IS NULL
-         AND r."importance" >= ${minImportance}
+       WHERE a."fetchedAt" >= ${q.fetchedSince} AND a."publishedAt" >= ${q.publishedSince}
+         AND a."filtered" = false AND m."article_id" IS NULL
+         AND r."importance" >= ${q.minImportance} ${exclude}
        ORDER BY a."publishedAt" ASC
-       LIMIT ${limit}`);
+       LIMIT ${q.limit}`);
     return rows.map((r) => ({
       id: r.id,
       title: r.title,
@@ -112,6 +125,7 @@ export interface ThreaderRunSummary {
 }
 
 const KNOWN_KEYS_LIMIT = 60;
+const SKIPPED_MAX = 2_000;
 const TITLE_MAX = 300;
 /** Past events loaded for the post-event check of pickEvent. */
 const EVENT_LOOKBACK_MS = 7 * 86_400_000;
@@ -135,6 +149,8 @@ const isBusy = (e: unknown): boolean => e instanceof Error && ['AgentBusyError',
 export class ThreaderService {
   private readonly logger = new Logger(ThreaderService.name);
   private running = false;
+  /** Articles skipped as stale; passed to the query so they are never picked again (bounded, oldest dropped). */
+  private readonly skipped = new Set<string>();
 
   constructor(
     private readonly repo: NewsEngineRepository,
@@ -169,8 +185,13 @@ export class ThreaderService {
 
     const registry = new Map<string, NewsSourceRow>((await this.repo.listSources()).map((s) => [s.name, s]));
     const typeOf = (name: string): NewsSourceType => registry.get(name)?.type ?? sourceTypeOf(name);
-    const since = new Date(now.getTime() - THREADER_LOOKBACK_MS);
-    const batch = await this.store.candidates(since, THREAD_MIN_IMPORTANCE, THREADER_BATCH);
+    const batch = await this.store.candidates({
+      fetchedSince: new Date(now.getTime() - THREADER_LOOKBACK_MS),
+      publishedSince: new Date(now.getTime() - THREAD_WINDOW_MS),
+      minImportance: THREAD_MIN_IMPORTANCE,
+      limit: THREADER_BATCH,
+      excludeIds: [...this.skipped],
+    });
     out.picked = batch.length;
 
     const known: KnownThreadKey[] = (await this.repo.listThreads({ status: 'OPEN', limit: KNOWN_KEYS_LIMIT }))
@@ -182,9 +203,10 @@ export class ThreaderService {
     for (const c of batch) {
       const a: ThreadArticle = { ...c, sourceType: typeOf(c.source) };
       if (!eligibleForThreading(a)) continue;
-      // Published longer ago than a new thread's window: skipped before any AI call (live threading keys news, not
-      // old articles fetched late; history is the backfill's job).
+      // Published longer ago than a new thread's window (the query filters these; this guards clock skew): skipped
+      // before any AI call and remembered so it is never picked again. History is the backfill's job.
       if (now.getTime() - a.publishedAt.getTime() > THREAD_WINDOW_MS) {
+        this.rememberSkipped(a.id);
         out.stale++;
         continue;
       }
@@ -213,10 +235,6 @@ export class ThreaderService {
         continue;
       }
       const placed = await this.place(a, claim, now);
-      if (!placed) {
-        out.stale++;
-        continue;
-      }
       if (isFallbackKey(claim.key)) out.fallback++;
       if (placed.created) {
         out.created++;
@@ -227,12 +245,20 @@ export class ThreaderService {
     return { ran: true, ...out, ...(providerError ? { providerError } : {}) };
   }
 
-  /** Places one keyed article; returns its thread and whether it was created, or null when no window is open for it. */
-  private async place(a: ThreadArticle, raw: ClaimKey, now: Date): Promise<{ thread: NewsThreadRow; created: boolean } | null> {
+  private rememberSkipped(id: string): void {
+    if (this.skipped.size >= SKIPPED_MAX) this.skipped.delete(this.skipped.values().next().value as string);
+    this.skipped.add(id);
+  }
+
+  /**
+   * Places one keyed article; returns its thread and whether it was created. The article is at most 21 days old
+   * (query + guard), so a new thread's window is always open: the link is dropped if the event already settled.
+   */
+  private async place(a: ThreadArticle, raw: ClaimKey, now: Date): Promise<{ thread: NewsThreadRow; created: boolean }> {
     const at = new Date(Math.min(a.publishedAt.getTime(), now.getTime()));
     const events = raw.eventKind ? await this.store.events(raw.eventKind, new Date(at.getTime() - EVENT_LOOKBACK_MS), new Date(at.getTime() + EVENT_LOOKAHEAD_MS)) : [];
     let event = pickEvent(raw, events, at);
-    let horizonEnd = event ? settleEndOf(event.kind, event.startsAt) : null;
+    let horizonEnd = event ? settleEndOf(event.kind, event.startsAt, undefined, settleExchangeFor(event.kind, raw.kind)) : null;
     // The event has already settled by now (article fetched late): the link would make a closed thread.
     if (horizonEnd && horizonEnd.getTime() < now.getTime()) {
       event = null;
@@ -245,11 +271,6 @@ export class ThreaderService {
     const similar = await this.repo.similarThreads({ title: a.title, kind: claim.kind, since: searchSince, minSimilarity: THREAD_TITLE_SIMILARITY, limit: 10 });
     const candidates = [...(byKey ? [byKey] : []), ...similar];
     const threadId = assignThread(a, claim, candidates);
-
-    if (!threadId) {
-      // Never create a thread whose window has already ended.
-      if (!threadOpenAt({ status: 'OPEN', horizonEnd, lastSeen: at }, now)) return null;
-    }
     const sourceId = await sourceIdFor(this.repo, a.source);
 
     if (threadId) {

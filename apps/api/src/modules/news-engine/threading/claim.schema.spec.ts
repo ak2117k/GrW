@@ -13,6 +13,11 @@ describe('news.claim schema', () => {
   it('builds SUBJECT|EVENT|STANCE from the parts', () => {
     expect(validateClaimReply(reply(), [])).toEqual({ ok: true, reused: false, value: { key: 'RBI|DEC-MPC|HIKE', kind: 'rates', eventKind: 'rbi_mpc', topic: 'POLICY-RATE' } });
     expect(validateClaimReply(reply({ topic: 'A|B' }), []).ok).toBe(false);
+    // a non-policy topic is part of the key
+    expect(validateClaimReply(reply({ topic: 'inflation forecast', stance: 'raise' }), [])).toMatchObject({
+      ok: true,
+      value: { key: 'RBI|DEC-MPC|INFLATION-FORECAST|RAISE', topic: 'INFLATION-FORECAST' },
+    });
   });
 
   it('reuses an offered key; ignores one the model made up', () => {

@@ -70,11 +70,12 @@ function fakeStore(articles: FixtureArticle[], members: NewsThreadMemberRow[]): 
   }));
   const unthreaded = (since: Date) => rows.filter((r) => r.fetchedAt >= since && r.fetchedAt <= clock.now && !members.some((m) => m.articleId === r.id));
   return {
-    candidates: async (since, min, limit) =>
-      unthreaded(since)
-        .filter((r) => r.importance !== null && r.importance >= min)
+    candidates: async (q) =>
+      unthreaded(q.fetchedSince)
+        .filter((r) => r.importance !== null && r.importance >= q.minImportance)
+        .filter((r) => r.publishedAt >= q.publishedSince && !q.excludeIds.includes(r.id))
         .sort((a, b) => a.publishedAt.getTime() - b.publishedAt.getTime())
-        .slice(0, limit),
+        .slice(0, q.limit),
     articleTexts: async (ids) => rows.filter((r) => ids.includes(r.id)).map((r) => ({ id: r.id, title: r.title, summary: r.summary })),
     events: async (kind, from, to) =>
       RBI_MPC_EVENTS.filter((e) => e.kind === kind)
@@ -193,18 +194,31 @@ describe('ThreaderService.tick', () => {
     expect(members).toHaveLength(0);
   });
 
-  it('an article published longer ago than a window: no AI call, no thread', async () => {
+  it('candidates are asked only for articles published in the last 21 days', async () => {
+    const { repo, members } = fakeRepo();
+    const { claims } = fakeClaims();
+    const store = fakeStore([], members);
+    const spy = jest.spyOn(store, 'candidates');
+    clock.now = new Date('2026-11-29T10:00:00Z');
+    await new ThreaderService(repo, claims, store, 'shadow').tick(clock.now);
+    expect(spy.mock.calls[0][0].publishedSince.toISOString()).toBe('2026-11-08T10:00:00.000Z');
+    expect(spy.mock.calls[0][0].minImportance).toBe(40);
+  });
+
+  it('a stale article that still comes back (clock skew): no AI call, no thread, never re-picked', async () => {
     const old: FixtureArticle = { ...RBI_HIKE_ARTICLES[0], id: 'old1' };
     const { repo, members, threads } = fakeRepo();
     const { claims, claimKey } = fakeClaims();
-    const store = fakeStore([{ ...old }], members);
-    // fetched late: make it visible now, 30 days after publication
     clock.now = new Date('2026-11-21T06:17:30Z');
-    const rows = await store.candidates(new Date(0), 40, 20);
-    rows[0].fetchedAt = clock.now;
-    const svc = new ThreaderService(repo, claims, { ...store, candidates: async () => rows }, 'shadow');
+    const row = (await fakeStore([{ ...old }], members).candidates({ fetchedSince: new Date(0), publishedSince: new Date(0), minImportance: 40, limit: 20, excludeIds: [] }))[0];
+    row.fetchedAt = clock.now;
+    const candidates = jest.fn(async (q: { excludeIds: string[] }) => (q.excludeIds.includes(row.id) ? [] : [row]));
+    const svc = new ThreaderService(repo, claims, { ...fakeStore([], members), candidates }, 'shadow');
     const r = await svc.tick(clock.now);
     expect(r).toMatchObject({ stale: 1, created: 0 });
+    const r2 = await svc.tick(new Date(clock.now.getTime() + 120_000));
+    expect(candidates.mock.calls[1][0].excludeIds).toContain('old1');
+    expect(r2).toMatchObject({ picked: 0, stale: 0 });
     expect(claimKey).not.toHaveBeenCalled();
     expect(threads).toHaveLength(0);
   });

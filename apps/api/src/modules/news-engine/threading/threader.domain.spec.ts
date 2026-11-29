@@ -9,6 +9,7 @@ import {
   isPolicyRateTopic,
   normalizeClaimKey,
   pickEvent,
+  settleExchangeFor,
   threadOpenAt,
   THREAD_TITLE_SIMILARITY,
   THREAD_WINDOW_MS,
@@ -83,6 +84,35 @@ describe('claim keys', () => {
     expect(canonicalStance('HAWKISH-HOLD')).toBe('HAWKISH-HOLD');
     expect(canonicalStance('LESS-HAWKISH')).toBe('LESS-HAWKISH');
     expect(canonicalStance('HIKE-RULED-OUT')).toBe('HIKE-RULED-OUT');
+  });
+
+  it('bps prefixes in every form fold; neutral qualifiers fold; negation never does', () => {
+    for (const s of ['50-BPS-HIKE', '25-50-BPS-HIKE', '0.25BPS-HIKE', '0.25-0.5-BPS-HIKE', '50BPS-HIKE', 'LIKELY-HIKE', 'HIKE-EXPECTED', 'RATE-HIKE', 'RATE-HIKE-BETS']) {
+      expect(canonicalStance(s)).toBe('HIKE');
+    }
+    expect(canonicalStance('LIKELY-CUT')).toBe('CUT');
+    for (const s of ['NO-RATE-HIKE', 'HIKE-NOT-EXPECTED', 'RATE-HIKE-UNLIKELY', 'HIKE-CUT', 'HAWKISH-HOLD']) expect(canonicalStance(s)).toBe(s);
+  });
+
+  it('without an event a non-policy topic is kept: repo raise vs inflation-forecast raise on 4 Dec 11:00 IST differ', () => {
+    const at = new Date('2026-12-04T05:30:00Z');
+    const events = RBI_MPC_EVENTS.map((e) => ({ ...e, startsAt: new Date(e.startsAt) }));
+    const repo: ClaimKey = { key: 'RBI|DEC-MPC|RAISE', kind: 'rates', eventKind: 'rbi_mpc', topic: 'REPO-RATE' };
+    const infl: ClaimKey = { key: 'RBI|DEC-MPC|INFLATION-FORECAST|RAISE', kind: 'inflation', eventKind: 'rbi_mpc', topic: 'INFLATION-FORECAST' };
+    expect(pickEvent(repo, events, at)).toBeNull();
+    const k1 = canonicalClaimKey(repo.key, null, repo.topic);
+    const k2 = canonicalClaimKey(infl.key, null, infl.topic);
+    expect(k1).toBe('RBI|DEC-MPC|HIKE');
+    expect(k2).toBe('RBI|DEC-MPC|INFLATION-FORECAST|HIKE');
+    // a 3-part key given with a non-policy topic gains it
+    expect(canonicalClaimKey('RBI|DEC-MPC|RAISE', null, 'INFLATION-FORECAST')).toBe('RBI|DEC-MPC|INFLATION-FORECAST|HIKE');
+  });
+
+  it('commodity events and kinds settle on MCX', () => {
+    expect(settleExchangeFor('opec', 'commodity-supply')).toBe('MCX');
+    expect(settleExchangeFor('eia_petroleum', 'rates')).toBe('MCX');
+    expect(settleExchangeFor(null, 'commodity-supply')).toBe('MCX');
+    expect(settleExchangeFor('rbi_mpc', 'rates')).toBe('NSE');
   });
 
   it('negated stances stay apart from the HIKE key', () => {

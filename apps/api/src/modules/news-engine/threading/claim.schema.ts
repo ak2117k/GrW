@@ -3,7 +3,7 @@
  * nullable enum is anyOf [enum, null]. No numeric/length constraints in the schema: lengths are enforced here.
  */
 import { isNewsKind, NEWS_KINDS } from '../domain/news-engine.types';
-import { CLAIM_EVENT_KINDS, normalizeClaimKey, segment, type ClaimKey } from './threader.domain';
+import { CLAIM_EVENT_KINDS, isPolicyRateTopic, normalizeClaimKey, segment, type ClaimKey } from './threader.domain';
 
 const str = { type: 'string' } as const;
 
@@ -53,9 +53,11 @@ export function validateClaimReply(reply: unknown, offeredKeys: readonly string[
   if (topic !== undefined && topic !== null && (typeof topic !== 'string' || topic.length > SEG_MAX * 2 || topic.includes('|'))) {
     return { ok: false, error: 'topic must be a short string without "|"' };
   }
-  const key = normalizeClaimKey(`${subject}|${event}|${stance}`);
+  const t = typeof topic === 'string' && segment(topic) ? segment(topic) : null;
+  // A stated non-policy-rate topic is part of the key (SUBJECT|EVENT|TOPIC|STANCE): an inflation-forecast raise is
+  // not the repo-rate raise, with or without a linked event.
+  const key = normalizeClaimKey(t && !isPolicyRateTopic(t) ? `${subject}|${event}|${t}|${stance}` : `${subject}|${event}|${stance}`);
   if (!key) return { ok: false, error: 'claim key has an empty part' };
   if (key.startsWith('FALLBACK|')) return { ok: false, error: 'reserved subject' };
-  const t = typeof topic === 'string' && segment(topic) ? segment(topic) : null;
   return { ok: true, value: { key, kind, eventKind: eventKind ?? null, topic: t }, reused: false };
 }

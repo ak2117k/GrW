@@ -697,3 +697,108 @@ describe('mode, heartbeat, cadence, robustness', () => {
     expect(digests[0][0]).toBe('ops-manager:digest:2026-11-30-0815');
   });
 });
+
+describe('final fix wave', () => {
+  it('C1: an idle tick (no pass due, none running) writes the heartbeat, carrying the last pass error text', async () => {
+    const { svc, repo } = build({ mode: 'observe', contracts: [contract()] });
+    await svc.tick(); // first tick: a pass runs and beats
+    expect(repo.beats).toHaveLength(1);
+    await svc.tick(); // not due: idle beat
+    await svc.tick();
+    expect(repo.beats).toHaveLength(3);
+    expect(repo.beats[2]).toEqual({ passCount: 1, lastError: undefined });
+  });
+
+  it('C1: a hung pass (running stays true) gets no idle heartbeat, so the watchdog sees it stale', async () => {
+    const repo = fakeRepo();
+    repo.recordCheck.mockImplementation(() => new Promise<void>(() => undefined)); // phase 1 never finishes
+    const { svc } = build({ repo, mode: 'observe', contracts: [contract()] });
+    void svc.tick();
+    await sleep(10);
+    await svc.tick();
+    await svc.tick();
+    expect(repo.beat).not.toHaveBeenCalled();
+  });
+
+  it('C1: mode off writes nothing on any tick', async () => {
+    const { svc, repo } = build({ mode: 'off', contracts: [contract()] });
+    await svc.tick();
+    await svc.tick();
+    expect(repo.beat).not.toHaveBeenCalled();
+    expect(repo.recordCheck).not.toHaveBeenCalled();
+  });
+
+  it('I1: phase 1 runs at most 4 probes at once; a probe queued behind slow ones is not timed out by its queue wait', async () => {
+    let active = 0;
+    let peak = 0;
+    const slowProbe = jest.fn(async (): Promise<ProbeResult> => {
+      active++;
+      peak = Math.max(peak, active);
+      await sleep(60);
+      active--;
+      return { status: 'GREEN', numbers: {}, note: 'ok' };
+    });
+    const cs = Array.from({ length: 12 }, (_, i) => contract({ id: `c${i}`, probe: slowProbe }));
+    const { svc } = build({ mode: 'observe', contracts: cs });
+    svc.probeTimeoutMs = 100; // 3 waves x 60 ms: the last wave starts ~120 ms after the pass began
+    const s = await run(svc, T0);
+    expect(slowProbe).toHaveBeenCalledTimes(12);
+    expect(peak).toBeLessThanOrEqual(4);
+    expect(peak).toBe(4);
+    expect(s.results.map((r) => r.status)).toEqual(Array(12).fill('GREEN'));
+  });
+
+  it('I3: at most 2 diagnoses in flight across incidents; the rest wait for a later pass', async () => {
+    const ds = [deferred<Diagnosis | 'PENDING_AI'>(), deferred<Diagnosis | 'PENDING_AI'>(), deferred<Diagnosis | 'PENDING_AI'>()];
+    let n = 0;
+    const diag = { diagnose: jest.fn(() => ds[n++].promise) };
+    const cs = ['a', 'b', 'c'].map((id) => contract({ id, probe: scripted('RED') }));
+    const { svc, repo } = build({ mode: 'observe', contracts: cs, diagnoser: diag });
+    await svc.pass(T0);
+    expect(diag.diagnose).toHaveBeenCalledTimes(2);
+    await svc.pass(min(5)); // both still in flight: still no third
+    expect(diag.diagnose).toHaveBeenCalledTimes(2);
+    expect(repo.incidents.find((i) => i.contractId === 'c')!.status).toBe('DIAGNOSING');
+    ds[0].resolve('PENDING_AI');
+    ds[1].resolve('PENDING_AI');
+    await (svc as any).whenIdle();
+    await svc.pass(min(10));
+    expect(diag.diagnose.mock.calls.map(([inc]: any[]) => inc.contractId)).toContain('c');
+    ds[2].resolve('PENDING_AI');
+    await (svc as any).whenIdle();
+  });
+
+  it('M4: Telegram unconfigured → pages still stamped, heartbeat lastError says telegramConfigured:false (also on idle beats)', async () => {
+    const c = contract({ severity: 'TRADING', realertMin: 30, probe: scripted('RED') });
+    const { svc, notify, repo } = build({ mode: 'observe', contracts: [c] });
+    notify.pageBatch.mockResolvedValue(false);
+    notify.alertConfigured.mockReturnValue(false);
+    await svc.tick();
+    await svc.tick();
+    expect(repo.incidents[0].lastPagedAt).not.toBeNull();
+    expect(repo.beats.length).toBeGreaterThanOrEqual(2);
+    for (const b of repo.beats) expect(b.lastError).toContain('telegramConfigured:false');
+  });
+
+  it('M4: configured Telegram adds nothing to the heartbeat', async () => {
+    const { svc, repo } = build({ mode: 'observe', contracts: [contract()] });
+    await svc.tick();
+    expect(repo.beats[0].lastError).toBeUndefined();
+  });
+
+  it('M4: observe/on log ONE boot warning when an alert env var is unset (names only, never values); off and configured log none', () => {
+    const mk = (mode: OpsMode, configured: boolean) => {
+      const { svc, notify } = build({ mode, contracts: [] });
+      notify.alertConfigured.mockReturnValue(configured);
+      const spy = jest.spyOn((svc as any).logger, 'warn').mockImplementation(() => undefined);
+      (svc as any).onModuleInit();
+      return spy;
+    };
+    const on = mk('on', false);
+    expect(on).toHaveBeenCalledTimes(1);
+    expect(String(on.mock.calls[0][0])).toMatch(/TELEGRAM_ALERT_BOT_TOKEN.*TELEGRAM_ALERT_CHAT_ID/);
+    expect(mk('observe', false)).toHaveBeenCalledTimes(1);
+    expect(mk('observe', true)).not.toHaveBeenCalled();
+    expect(mk('off', false)).not.toHaveBeenCalled();
+  });
+});

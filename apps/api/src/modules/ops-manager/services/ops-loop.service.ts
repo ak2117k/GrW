@@ -28,8 +28,14 @@ export const OPS_TICK_MS = 30_000;
 /** Pass cadence while any venue is open / otherwise. */
 export const OPS_PASS_OPEN_MS = 5 * 60_000;
 export const OPS_PASS_CLOSED_MS = 30 * 60_000;
-/** Per-probe budget; a slower probe is PROBE_ERROR (red) and never holds up the others. */
+/** Per-probe budget, counted from when the probe STARTS; a slower probe is PROBE_ERROR (red). */
 export const PROBE_TIMEOUT_MS = 5_000;
+/** Phase-1 probes running at once (each is a DB query: a pass must not take a burst of pool connections). */
+export const PROBE_CONCURRENCY = 4;
+/** AI diagnoses in flight at once across all incidents; the rest are started by later passes. */
+export const MAX_DIAGNOSES_IN_FLIGHT = 2;
+/** Heartbeat lastError marker while the alert bot is not configured (pages are stamped but never delivered). */
+export const TELEGRAM_UNCONFIGURED = 'telegramConfigured:false';
 /** How long a pass waits for one repair; the repair keeps running (in flight) if it overruns. */
 export const REPAIR_TIMEOUT_MS = 120_000;
 /** Loop-side cap on one diagnoser call (the AI transport's own timeout is 300 s); overrun → PENDING_AI, retried. */
@@ -74,6 +80,20 @@ const STILL_RUNNING = 'still running from an earlier pass';
 
 class TimeoutError extends Error {}
 
+/** `fn` over `items`, at most `limit` at a time, results in input order. */
+async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, limit), items.length) }, worker));
+  return out;
+}
+
 async function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   try {
@@ -94,6 +114,12 @@ interface Checked {
   note: string;
 }
 
+/** A red incident phase 2 wants diagnosed this pass. */
+interface DiagnosisWanted {
+  c: HealthContract;
+  inc: OpsIncident;
+}
+
 /** PENDING = the repair answered `detail.pending: true` (its work is still running): no re-probe this pass. */
 type RepairResult = 'GREEN' | 'RAN' | 'SKIPPED' | 'PENDING';
 
@@ -101,14 +127,17 @@ type RepairResult = 'GREEN' | 'RAN' | 'SKIPPED' | 'PENDING';
  * The ops manager's deterministic check loop.
  *
  * Every 30 s tick asks whether a pass is due (5 min while any venue is open, else 30 min). A pass has two phases:
- *  1. over ALL contracts: probe (parallel, 5 s each, one in flight per contract), record ops_checks, open/update
+ *  1. over ALL contracts: probe (4 at a time, 5 s each from its own start, one in flight per contract), record ops_checks, open/update
  *     incidents, green streaks → RESOLVED, and one batched page for TRADING incidents due (realertMin). Then the
  *     heartbeat — so neither repairs nor AI can make the watchdog think the loop is dead.
  *  2. repairs and diagnosis for the red incidents: mode `on` runs the contract's listed repairs in order (120 s wait
  *     each, one in flight per repair; a guard-SKIPPED repair is retried on later passes, a repair that ran is not),
  *     re-probing after each (GREEN → REPAIRED). Still red → DIAGNOSING, and the diagnoser is started fire-and-forget
- *     (one per incident; its result is applied when it lands, after re-reading the incident). An allowlisted AI
- *     RUNTIME_REPAIR runs on a later pass (pending while its guard skips it, OWNER_ACTION once its day limit is spent).
+ *     (one per incident, at most 2 in flight overall; its result is applied when it lands, after re-reading the
+ *     incident). An allowlisted AI RUNTIME_REPAIR runs on a later pass (pending while its guard skips it,
+ *     OWNER_ACTION once its day limit is spent).
+ * Every tick with no pass due and none running also writes the heartbeat (carrying the last pass's errors), so it is
+ * fresh while healthy and off-session; a hung pass (still running) writes none, so the watchdog sees it go stale.
  * Mode `off` does nothing at all (no heartbeat). Never touches trades, positions, limits, env or config.
  */
 @Injectable()
@@ -128,6 +157,10 @@ export class OpsLoopService {
   private readonly lastSeen = new Map<string, number>();
   /** Incidents whose last page attempt failed: the next attempt is the one `:retry` send. */
   private readonly pageRetryDue = new Set<string>();
+  /** When each incident's last diagnosis was started (fair order under the in-flight cap). */
+  private readonly diagnosisStartedAt = new Map<string, number>();
+  /** The last pass's heartbeat error text, repeated by the idle-tick heartbeats. */
+  private lastErrorText: string | undefined;
   /** Overridable in specs. */
   probeTimeoutMs = PROBE_TIMEOUT_MS;
   repairTimeoutMs = REPAIR_TIMEOUT_MS;
@@ -143,11 +176,23 @@ export class OpsLoopService {
     @Optional() @Inject(OPS_DIAGNOSER) private readonly diagnoser?: OpsDiagnoser,
   ) {}
 
+  /** One boot warning when the alert bot is not configured (names only; values are never read out). */
+  onModuleInit(): void {
+    if (this.mode === 'off' || this.notify.alertConfigured()) return;
+    this.logger.warn(
+      `OPS_MANAGER=${this.mode} but TELEGRAM_ALERT_BOT_TOKEN or TELEGRAM_ALERT_CHAT_ID is unset: pages and digests cannot be delivered (heartbeat lastError carries ${TELEGRAM_UNCONFIGURED})`,
+    );
+  }
+
   @Interval(OPS_TICK_MS)
   async tick(): Promise<void> {
     if (this.mode === 'off' || this.running) return;
     const now = new Date();
-    if (!this.isDue(now)) return;
+    if (!this.isDue(now)) {
+      // Idle heartbeat: fresh while healthy and off-session; a hung pass (running) never reaches here.
+      await this.repo.beat(this.passCount, this.beatText(this.lastErrorText));
+      return;
+    }
     try {
       await this.pass(now);
     } catch (err) {
@@ -185,7 +230,8 @@ export class OpsLoopService {
     let beaten = false;
     try {
       // ---- phase 1: every contract ----
-      const checked = await Promise.all(this.contracts.map((c) => this.check(c, now)));
+      // Bounded: each probe's own timeout starts when it starts, so one queued behind slow probes is not cut short.
+      const checked = await mapLimit(this.contracts, PROBE_CONCURRENCY, (c) => this.check(c, now));
       const pages: Array<PageItem & { result: ContractPassResult }> = [];
       for (let i = 0; i < this.contracts.length; i++) {
         const c = this.contracts[i];
@@ -212,14 +258,16 @@ export class OpsLoopService {
       beaten = true;
 
       // ---- phase 2: repairs and diagnosis ----
+      const wanting: DiagnosisWanted[] = [];
       for (const r of red) {
         try {
-          await this.phase2(r.c, r.inc, r.result);
+          await this.phase2(r.c, r.inc, r.result, wanting);
         } catch (err) {
           r.result.error = describe(err);
           summary.errors.push(`${r.c.id}: ${r.result.error}`);
         }
       }
+      this.startDiagnoses(wanting);
       try {
         summary.digestSent = await this.notify.digest(now);
       } catch (err) {
@@ -236,8 +284,16 @@ export class OpsLoopService {
     return summary;
   }
 
+  /** The heartbeat's lastError for a pass (also remembered for the idle-tick heartbeats). */
   private errorText(s: PassSummary): string | undefined {
-    return s.errors.length ? s.errors.join(' | ').slice(0, 500) : undefined;
+    this.lastErrorText = s.errors.length ? s.errors.join(' | ').slice(0, 500) : undefined;
+    return this.beatText(this.lastErrorText);
+  }
+
+  /** `text`, prefixed with the Telegram-unconfigured marker while the alert bot is not set up. */
+  private beatText(text: string | undefined): string | undefined {
+    if (this.notify.alertConfigured()) return text;
+    return text ? `${TELEGRAM_UNCONFIGURED} | ${text}`.slice(0, 500) : TELEGRAM_UNCONFIGURED;
   }
 
   // ---------------------------------------------------------------- probes
@@ -380,7 +436,7 @@ export class OpsLoopService {
 
   // ---------------------------------------------------------------- phase 2
 
-  private async phase2(c: HealthContract, seen: OpsIncident, result: ContractPassResult): Promise<void> {
+  private async phase2(c: HealthContract, seen: OpsIncident, result: ContractPassResult, wanting: DiagnosisWanted[]): Promise<void> {
     // Re-read: an earlier contract's repair, a landed diagnosis or the code-fix queue may have moved it since phase 1.
     let inc = await this.repo.findOpenIncident(c.id);
     if (!inc || inc.id !== seen.id) return;
@@ -409,7 +465,10 @@ export class OpsLoopService {
     if (inc.status === 'OPEN') inc = await this.repo.updateIncident(inc.id, { status: 'DIAGNOSING' });
     if (inc.diagnosisStatus === DIAG_REPAIR_PENDING) {
       if (this.mode === 'on') inc = await this.aiRepairStep(c, inc); // observe: leave it alone, never repair.run
-    } else if (inc.diagnosisStatus !== DIAG_DONE) inc = await this.startDiagnosis(c, inc);
+    } else if (inc.diagnosisStatus !== DIAG_DONE) {
+      if (this.diagnoser) wanting.push({ c, inc }); // started after the loop, fairly, under the in-flight cap
+      else inc = await this.repo.updateIncident(inc.id, { diagnosisStatus: DIAG_PENDING_AI });
+    }
     result.incidentStatus = inc.status;
   }
 
@@ -480,11 +539,26 @@ export class OpsLoopService {
 
   // ---------------------------------------------------------------- diagnosis
 
-  /** Fire-and-forget: one diagnosis per incident in flight; the pass never waits for AI. */
-  private async startDiagnosis(c: HealthContract, inc: OpsIncident): Promise<OpsIncident> {
-    if (!this.diagnoser) return this.repo.updateIncident(inc.id, { diagnosisStatus: DIAG_PENDING_AI });
-    if (this.diagnosesInFlight.has(inc.id)) return inc;
+  /**
+   * Starts the wanted diagnoses under the global cap, least recently started first (never-started first), so a
+   * contract late in the list is not starved by two earlier ones retrying PENDING_AI every pass.
+   */
+  private startDiagnoses(wanting: DiagnosisWanted[]): void {
+    const order = [...wanting].sort((a, b) => (this.diagnosisStartedAt.get(a.inc.id) ?? 0) - (this.diagnosisStartedAt.get(b.inc.id) ?? 0));
+    for (const w of order) {
+      if (this.diagnosesInFlight.size >= MAX_DIAGNOSES_IN_FLIGHT) return;
+      this.startDiagnosis(w.c, w.inc);
+    }
+  }
+
+  /**
+   * Fire-and-forget: one diagnosis per incident in flight and at most MAX_DIAGNOSES_IN_FLIGHT overall (the rest stay
+   * DIAGNOSING, not DONE, so a later pass starts them); the pass never waits for AI.
+   */
+  private startDiagnosis(c: HealthContract, inc: OpsIncident): void {
     const diagnoser = this.diagnoser;
+    if (!diagnoser || this.diagnosesInFlight.has(inc.id) || this.diagnosesInFlight.size >= MAX_DIAGNOSES_IN_FLIGHT) return;
+    this.diagnosisStartedAt.set(inc.id, Date.now());
     const p = (async () => {
       let d: Diagnosis | 'PENDING_AI';
       try {
@@ -500,7 +574,6 @@ export class OpsLoopService {
       .catch((err) => this.logger.warn(`diagnosis result for ${c.id} not applied: ${describe(err)}`))
       .finally(() => this.diagnosesInFlight.delete(inc.id));
     this.diagnosesInFlight.set(inc.id, p);
-    return inc;
   }
 
   /**
@@ -582,6 +655,7 @@ export class OpsLoopService {
 
   private forget(incidentId: string): void {
     this.ranRepairs.delete(incidentId);
+    this.diagnosisStartedAt.delete(incidentId);
     for (const k of [...this.lastSkip.keys()]) if (k.startsWith(`${incidentId}|`)) this.lastSkip.delete(k);
   }
 }

@@ -591,6 +591,39 @@ describe('review round 2', () => {
   });
 });
 
+describe('review round 2 follow-up', () => {
+  it('(a) a repair answering detail.pending=true is not re-probed, not diagnosed this pass, and is tried again next pass', async () => {
+    const probe = scripted('RED', 'RED', 'GREEN');
+    const r = repairOf('rerun-job:hub-candle-fixup');
+    r.run.mockResolvedValueOnce({ outcome: 'DONE', detail: { pending: true } });
+    const d = diagnoserOf('PENDING_AI');
+    const { svc, repo } = build({ contracts: [contract({ repairs: [r.id], probe })], repairs: [r], diagnoser: d });
+    await run(svc, T0);
+    expect(probe).toHaveBeenCalledTimes(1); // phase-1 probe only
+    expect(d.diagnose).not.toHaveBeenCalled();
+    expect(repo.incidents[0].status).toBe('OPEN');
+    await run(svc, min(5)); // phase-1 probe (RED), repair again → DONE, re-probe GREEN
+    expect(r.run).toHaveBeenCalledTimes(2);
+    expect(repo.incidents[0].status).toBe('REPAIRED');
+  });
+
+  it('(b) the loop timeout records FAILED under repair.keyOf(ctx) when the repair has one', async () => {
+    const r: any = { id: 'reseed-levels', window: 'always', maxPerDay: 3, cooldownMin: 0, run: () => new Promise(() => undefined), keyOf: (ctx: any) => `reseed-levels:${ctx.contractId}` };
+    const { svc, repo } = build({ contracts: [contract({ id: 'NIFTY', repairs: [r.id], probe: scripted('RED') })], repairs: [r] });
+    svc.repairTimeoutMs = 30;
+    await run(svc, T0);
+    expect(repo.actions[0]).toMatchObject({ repairId: 'reseed-levels:NIFTY', outcome: 'FAILED' });
+  });
+
+  it('(b) without keyOf the timeout row is keyed by repair.id', async () => {
+    const r: Repair = { id: 'reseed-levels', window: 'always', maxPerDay: 3, cooldownMin: 0, run: () => new Promise(() => undefined) };
+    const { svc, repo } = build({ contracts: [contract({ repairs: [r.id], probe: scripted('RED') })], repairs: [r] });
+    svc.repairTimeoutMs = 30;
+    await run(svc, T0);
+    expect(repo.actions[0]).toMatchObject({ repairId: 'reseed-levels', outcome: 'FAILED' });
+  });
+});
+
 describe('mode, heartbeat, cadence, robustness', () => {
   it('mode off: no pass, no probe, no heartbeat', async () => {
     const probe = scripted('RED');

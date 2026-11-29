@@ -16,6 +16,7 @@ import {
   type OpsMode,
   type ProbeResult,
   type Repair,
+  type RepairContext,
   type RepairOutcome,
 } from '../domain/ops.types';
 import { OPS_MODE } from '../ops-manager.tokens';
@@ -93,7 +94,8 @@ interface Checked {
   note: string;
 }
 
-type RepairResult = 'GREEN' | 'RAN' | 'SKIPPED';
+/** PENDING = the repair answered `detail.pending: true` (its work is still running): no re-probe this pass. */
+type RepairResult = 'GREEN' | 'RAN' | 'SKIPPED' | 'PENDING';
 
 /**
  * The ops manager's deterministic check loop.
@@ -390,6 +392,10 @@ export class OpsLoopService {
       for (const id of c.repairs) {
         if (ran.has(id)) continue;
         const r = await this.attemptRepair(c, inc, id);
+        if (r === 'PENDING') {
+          result.incidentStatus = inc.status;
+          return; // work in progress: no further repairs and no diagnosis this pass
+        }
         if (r === 'SKIPPED') continue; // retried next pass while the incident is open
         ran.add(id);
         if (r === 'GREEN') {
@@ -422,8 +428,9 @@ export class OpsLoopService {
       return 'SKIPPED';
     }
     this.repairsInFlight.add(id);
+    const ctx: RepairContext = { incidentId: inc.id, contractId: c.id, numbers: inc.numbers, now: new Date() };
     const p = Promise.resolve()
-      .then(() => repair.run({ incidentId: inc.id, contractId: c.id, numbers: inc.numbers, now: new Date() }))
+      .then(() => repair.run(ctx))
       .finally(() => this.repairsInFlight.delete(id));
     p.catch(() => undefined);
     let out: RepairOutcome;
@@ -431,9 +438,22 @@ export class OpsLoopService {
       out = await withTimeout(p, this.repairTimeoutMs, `repair ${id}`);
     } catch (err) {
       out = { outcome: 'FAILED', detail: { error: describe(err), ...(err instanceof TimeoutError ? { stillRunning: true } : {}) } };
+      // Key the row the way the repair's own guard counts it (per target), when the repair says how.
+      const keyOf = (repair as Repair & { keyOf?: (ctx: RepairContext) => string }).keyOf;
+      if (typeof keyOf === 'function') {
+        try {
+          const key = keyOf.call(repair, ctx);
+          if (typeof key === 'string' && key) out.detail.actionKey = key;
+        } catch {
+          /* fall back to repair.id */
+        }
+      }
     }
     await this.recordAction(inc, id, out);
     if (out.outcome === 'SKIPPED') return 'SKIPPED';
+    // The repair started work that is still running (e.g. a job past 60 s): treated like "still running" — no
+    // re-probe now; the next pass's probe sees the result and the repair is offered again (its guard decides).
+    if (out.detail?.pending === true) return 'PENDING';
     const at = new Date();
     const re = await this.probe(c, at, false); // not blocked by a phase-1 probe still hanging
     await this.repo.recordCheck({ contractId: c.id, at, status: re.status, numbers: re.numbers, note: `after repair ${id}: ${re.note}` });
@@ -541,7 +561,7 @@ export class OpsLoopService {
       });
     }
     const r = await this.attemptRepair(c, inc, id);
-    if (r === 'SKIPPED') return inc;
+    if (r === 'SKIPPED' || r === 'PENDING') return inc;
     if (r === 'GREEN') {
       this.forget(inc.id);
       return this.repo.updateIncident(inc.id, { ...done, status: 'REPAIRED', closedAt: new Date() });

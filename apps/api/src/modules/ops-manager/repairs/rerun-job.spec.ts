@@ -59,6 +59,15 @@ describe('rerun-job', () => {
     expect(dayOf({ day: 'bad', sessionDate: null })).toBeNull();
   });
 
+  it('numbers.expectedDay (what the data.hub-fixup-1d/1h contracts emit) names the fix-up day too', async () => {
+    const t = triggers(['hub-candle-fixup']);
+    const candleFixup = jest.fn(async () => ({ day: '2026-11-27', filled: 4 }));
+    await repair(t, false, 'rerun-job:hub-candle-fixup', { candleFixup }).run(ctx(SUNDAY, { expectedDay: '2026-11-27', missing: 4 }));
+    expect(candleFixup).toHaveBeenCalledWith('2026-11-27');
+    expect(t.run).not.toHaveBeenCalled();
+    expect(dayOf({ expectedDay: null })).toBeNull();
+  });
+
   it('a fix-up that did not run (null) → SKIPPED; the day is not passed to other jobs', async () => {
     const candleFixup = jest.fn(async () => null);
     expect((await repair(triggers(['hub-candle-fixup']), false, 'rerun-job:hub-candle-fixup', { candleFixup }).run(ctx(SUNDAY, { day: '2026-11-27' }))).outcome).toBe('SKIPPED');

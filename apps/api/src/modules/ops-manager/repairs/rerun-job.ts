@@ -33,9 +33,12 @@ export async function settleWithin<T>(work: Promise<T>, ms: number): Promise<{ p
 
 const YMD = /^\d{4}-\d{2}-\d{2}$/;
 
-/** The day a red contract names (`numbers.day`, else `numbers.sessionDate`), YYYY-MM-DD only. */
+/**
+ * The day a red contract names (`numbers.day`, else `numbers.sessionDate`, else `numbers.expectedDay` — the key the
+ * data.hub-fixup-1d/1h contracts emit), YYYY-MM-DD only.
+ */
 export function dayOf(numbers: RepairContext['numbers']): string | null {
-  for (const v of [numbers.day, numbers.sessionDate]) if (typeof v === 'string' && YMD.test(v)) return v;
+  for (const v of [numbers.day, numbers.sessionDate, numbers.expectedDay]) if (typeof v === 'string' && YMD.test(v)) return v;
   return null;
 }
 

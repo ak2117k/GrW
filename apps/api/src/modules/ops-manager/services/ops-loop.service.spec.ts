@@ -59,6 +59,13 @@ function fakeRepo() {
         .slice(0, f.limit ?? 100)
         .map((i) => ({ ...i })),
     ),
+    updateIncidentIfStatus: jest.fn(async (id: string, status: any, patch: any) => {
+      const row = incidents.find((i) => i.id === id);
+      const want = Array.isArray(status) ? status : [status];
+      if (!row || !want.includes(row.status)) return false;
+      for (const [k, v] of Object.entries(patch)) if (v !== undefined) (row as any)[k] = v;
+      return true;
+    }),
     listClosedSince: jest.fn(async () => []),
     recordAction: jest.fn(async (a: any) => {
       const row = { id: `act-${++seq}`, ...a };
@@ -488,6 +495,99 @@ describe('diagnosis', () => {
     const { svc } = build({ repo, mode: 'observe', contracts: [contract({ probe: scripted('RED') })], diagnoser: d });
     await run(svc, T0);
     expect(d.diagnose).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('review round 2', () => {
+  const pendingIncident = (over: Partial<OpsIncident> = {}): OpsIncident => ({
+    id: 'pend', contractId: 'c1', severity: 'DATA', status: 'DIAGNOSING', openedAt: min(-30), closedAt: null, lastRedAt: min(-5), lastPagedAt: null,
+    greenStreak: 0, numbers: {}, diagnosis: aiRepair('r'), diagnosisStatus: 'REPAIR_PENDING', codeFix: null, prUrl: null, prState: null, ownerNote: null,
+    ...over,
+  });
+
+  it('I1: phase 2 re-reads the incident; one moved meanwhile (e.g. to CODE_FIX) is left alone', async () => {
+    const repo = fakeRepo();
+    const moveB = repairOf('ra');
+    moveB.run.mockImplementation(async () => {
+      const b = repo.incidents.find((i) => i.contractId === 'b')!;
+      b.status = 'CODE_FIX';
+      return { outcome: 'FAILED', detail: {} };
+    });
+    const d = diagnoserOf('PENDING_AI');
+    const a = contract({ id: 'a', repairs: ['ra'], probe: scripted('RED') });
+    const b = contract({ id: 'b', probe: scripted('RED') });
+    const { svc } = build({ repo, contracts: [a, b], repairs: [moveB], diagnoser: d });
+    await run(svc, T0);
+    expect(repo.incidents.find((i) => i.contractId === 'b')!.status).toBe('CODE_FIX');
+    expect(d.diagnose.mock.calls.map((x: any[]) => x[0].contractId)).toEqual(['a']);
+  });
+
+  it('I2: a REPAIR_PENDING incident in mode observe is left alone (repair.run never called)', async () => {
+    const repo = fakeRepo();
+    repo.incidents.push(pendingIncident());
+    const r = repairOf('r');
+    const { svc } = build({ repo, mode: 'observe', contracts: [contract({ probe: scripted('RED') })], repairs: [r], diagnoser: diagnoserOf('PENDING_AI') });
+    await run(svc, T0);
+    expect(r.run).not.toHaveBeenCalled();
+    expect(repo.incidents[0]).toMatchObject({ status: 'DIAGNOSING', diagnosisStatus: 'REPAIR_PENDING' });
+  });
+
+  it('M1: a landed diagnosis is written compare-and-set: lost if the row left DIAGNOSING after the re-read', async () => {
+    const dd = deferred<Diagnosis | 'PENDING_AI'>();
+    const repo = fakeRepo();
+    const { svc } = build({ repo, mode: 'observe', contracts: [contract({ probe: scripted('RED') })], diagnoser: { diagnose: jest.fn(() => dd.promise) } });
+    await svc.pass(T0);
+    const stale = { ...repo.incidents[0] };
+    repo.incidents[0].status = 'CODE_FIX'; // e.g. the code-fix queue moved it
+    repo.findOpenIncident.mockResolvedValueOnce(stale); // the re-read raced the move
+    dd.resolve({ cause: 'x', confidence: 0.5, evidence: [], action: 'OWNER_ACTION', ownerAction: 'do y' });
+    await (svc as any).whenIdle();
+    expect(repo.incidents[0].status).toBe('CODE_FIX');
+    expect(repo.updateIncidentIfStatus).toHaveBeenCalled();
+  });
+
+  it('M2: a diagnosis that overruns the loop timeout is dropped: in-flight cleared, PENDING_AI, retried next pass', async () => {
+    expect(loop.DIAGNOSIS_TIMEOUT_MS).toBe(330_000);
+    const diag = { diagnose: jest.fn(() => new Promise<Diagnosis>(() => undefined)) };
+    const { svc, repo } = build({ mode: 'observe', contracts: [contract({ probe: scripted('RED') })], diagnoser: diag });
+    (svc as any).diagnosisTimeoutMs = 30;
+    await run(svc, T0);
+    expect(repo.incidents[0].diagnosisStatus).toBe('PENDING_AI');
+    await run(svc, min(5));
+    expect(diag.diagnose).toHaveBeenCalledTimes(2);
+  });
+
+  it('M3: the post-repair re-probe is not blocked by a hung phase-1 probe', async () => {
+    const probe = scripted('HANG', 'GREEN');
+    const r = repairOf('r');
+    const { svc, repo } = build({ contracts: [contract({ repairs: ['r'], probe })], repairs: [r] });
+    await run(svc, T0);
+    expect(probe).toHaveBeenCalledTimes(2);
+    expect(repo.incidents[0].status).toBe('REPAIRED');
+  });
+
+  it('M4: after a failed page the next pass retries once with the retry key (past sendOpsAlert cooldown)', async () => {
+    const c = contract({ severity: 'TRADING', realertMin: 30, probe: scripted('RED') });
+    const { svc, notify } = build({ mode: 'observe', contracts: [c] });
+    notify.pageBatch.mockResolvedValueOnce(false);
+    await run(svc, T0);
+    await run(svc, min(5));
+    expect((notify.pageBatch.mock.calls[0] as any[])[1]).toBeFalsy();
+    expect((notify.pageBatch.mock.calls[1] as any[])[1]).toEqual({ retry: true });
+  });
+
+  it('M5: per-incident memory is pruned once the incident has not been seen in phase 1 for 24 h', async () => {
+    const r = repairOf('r', 'FAILED');
+    const repo = fakeRepo();
+    const { svc } = build({ repo, contracts: [contract({ repairs: ['r'], probe: scripted('RED') })], repairs: [r], diagnoser: diagnoserOf('PENDING_AI') });
+    await run(svc, T0);
+    const id = repo.incidents[0].id;
+    expect((svc as any).ranRepairs.has(id)).toBe(true);
+    (windowOpen as jest.Mock).mockReturnValue(false); // contract out of window: incident not seen
+    await run(svc, min(23 * 60));
+    expect((svc as any).ranRepairs.has(id)).toBe(true);
+    await run(svc, min(24 * 60 + 1));
+    expect((svc as any).ranRepairs.has(id)).toBe(false);
   });
 });
 

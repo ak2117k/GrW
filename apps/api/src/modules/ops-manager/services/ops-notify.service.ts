@@ -102,7 +102,7 @@ export class OpsNotifyService {
    * One message for every incident due a page in this pass. The caller decides who is due (realertMin) and stamps
    * last_paged_at. Resolves true when Telegram accepted it.
    */
-  async pageBatch(items: PageItem[]): Promise<boolean> {
+  async pageBatch(items: PageItem[], opts: { retry?: boolean } = {}): Promise<boolean> {
     if (!items.length) return false;
     const blocks = items.map(({ incident: i, purpose, note }) =>
       [
@@ -117,7 +117,9 @@ export class OpsNotifyService {
         .join('\n'),
     );
     const head = items.length === 1 ? 'GrW ops:' : `GrW ops: ${items.length} TRADING contracts red`;
-    const key = `ops-manager:page:${items.map((x) => x.incident.id).sort().join('+')}`;
+    // sendOpsAlert holds a 30-min cooldown per key from the first attempt, even a failed one; the one retry after a
+    // failed send uses its own key so it is not swallowed by that cooldown.
+    const key = `ops-manager:page:${items.map((x) => x.incident.id).sort().join('+')}${opts.retry ? ':retry' : ''}`;
     try {
       return await sendOpsAlert(key, [head, ...blocks].join('\n'));
     } catch (err) {

@@ -31,6 +31,10 @@ export const OPS_PASS_CLOSED_MS = 30 * 60_000;
 export const PROBE_TIMEOUT_MS = 5_000;
 /** How long a pass waits for one repair; the repair keeps running (in flight) if it overruns. */
 export const REPAIR_TIMEOUT_MS = 120_000;
+/** Loop-side cap on one diagnoser call (the AI transport's own timeout is 300 s); overrun → PENDING_AI, retried. */
+export const DIAGNOSIS_TIMEOUT_MS = 330_000;
+/** Per-incident memory (ran repairs, skip dedupe) is dropped once the incident is not seen in phase 1 for this long. */
+export const INCIDENT_MEMORY_TTL_MS = 24 * 3_600_000;
 /** Consecutive green passes that close an incident. */
 export const GREEN_PASSES_TO_CLOSE = 2;
 /** Red again within this long after a close → the new incident may reuse the old diagnosis… */
@@ -118,9 +122,14 @@ export class OpsLoopService {
   private readonly ranRepairs = new Map<string, Set<string>>();
   /** Last SKIPPED reason recorded per incident+repair, so a repair skipped every pass writes one row, not hundreds. */
   private readonly lastSkip = new Map<string, string>();
+  /** When each incident was last seen red in phase 1 (drives the 24 h memory prune). */
+  private readonly lastSeen = new Map<string, number>();
+  /** Incidents whose last page attempt failed: the next attempt is the one `:retry` send. */
+  private readonly pageRetryDue = new Set<string>();
   /** Overridable in specs. */
   probeTimeoutMs = PROBE_TIMEOUT_MS;
   repairTimeoutMs = REPAIR_TIMEOUT_MS;
+  diagnosisTimeoutMs = DIAGNOSIS_TIMEOUT_MS;
 
   constructor(
     private readonly repo: OpsRepository,
@@ -186,6 +195,7 @@ export class OpsLoopService {
           await this.repo.recordCheck({ contractId: c.id, at: now, status: chk.status, numbers: chk.numbers, note: chk.note });
           const inc = await this.phase1(c, chk, now, result);
           if (inc) {
+            this.lastSeen.set(inc.id, now.getTime());
             red.push({ c, inc, result });
             if (c.severity === 'TRADING' && (await this.pageDue(c, inc, now))) pages.push({ incident: inc, purpose: c.purpose, note: chk.note, result });
           }
@@ -195,6 +205,7 @@ export class OpsLoopService {
         }
       }
       if (pages.length) await this.sendPages(pages, now, summary);
+      this.pruneMemory(now);
       await this.repo.beat(this.passCount, this.errorText(summary));
       beaten = true;
 
@@ -241,13 +252,18 @@ export class OpsLoopService {
     return this.probe(c, now);
   }
 
-  /** One probe, at most one in flight per contract (a hung probe is not stacked up pass after pass). */
-  private async probe(c: HealthContract, now: Date): Promise<Checked> {
-    if (this.probesInFlight.has(c.id)) return { status: 'PROBE_ERROR', numbers: { error: 'probe still running' }, note: `probe ${STILL_RUNNING}` };
-    this.probesInFlight.add(c.id);
+  /**
+   * One probe with its own timeout. Guarded (the pass's check): at most one in flight per contract, so a hung probe
+   * is not stacked up pass after pass. Unguarded (the post-repair re-probe): runs even while an earlier probe hangs.
+   */
+  private async probe(c: HealthContract, now: Date, guarded = true): Promise<Checked> {
+    if (guarded && this.probesInFlight.has(c.id)) return { status: 'PROBE_ERROR', numbers: { error: 'probe still running' }, note: `probe ${STILL_RUNNING}` };
+    if (guarded) this.probesInFlight.add(c.id);
     const p = Promise.resolve()
       .then(() => c.probe({ prisma: this.prisma, now }))
-      .finally(() => this.probesInFlight.delete(c.id));
+      .finally(() => {
+        if (guarded) this.probesInFlight.delete(c.id);
+      });
     p.catch(() => undefined); // a late rejection after the timeout is not unhandled
     try {
       const r = await withTimeout(p, this.probeTimeoutMs, `probe ${c.id}`);
@@ -333,12 +349,23 @@ export class OpsLoopService {
   /** One message for every page due; last_paged_at stamped only when delivered (or when nothing can be). */
   private async sendPages(pages: Array<PageItem & { result: ContractPassResult }>, now: Date, summary: PassSummary): Promise<void> {
     let ok = false;
+    const retry = pages.some((p) => this.pageRetryDue.has(p.incident.id));
     try {
-      ok = await this.notify.pageBatch(pages.map(({ incident, purpose, note }) => ({ incident, purpose, note })));
+      const items = pages.map(({ incident, purpose, note }) => ({ incident, purpose, note }));
+      ok = retry ? await this.notify.pageBatch(items, { retry: true }) : await this.notify.pageBatch(items);
     } catch (err) {
       summary.errors.push(`page: ${describe(err)}`);
     }
-    if (!ok && this.notify.alertConfigured()) return; // retried by the next pass
+    if (!ok && this.notify.alertConfigured()) {
+      // Retried by the next pass — once with the `:retry` key (sendOpsAlert's per-key cooldown would swallow a
+      // same-key resend for 30 min); if that retry fails too, later attempts fall back to the normal key.
+      for (const p of pages) {
+        if (retry) this.pageRetryDue.delete(p.incident.id);
+        else this.pageRetryDue.add(p.incident.id);
+      }
+      return;
+    }
+    for (const p of pages) this.pageRetryDue.delete(p.incident.id);
     for (const p of pages) {
       try {
         await this.repo.updateIncident(p.incident.id, { lastPagedAt: now });
@@ -351,7 +378,11 @@ export class OpsLoopService {
 
   // ---------------------------------------------------------------- phase 2
 
-  private async phase2(c: HealthContract, inc: OpsIncident, result: ContractPassResult): Promise<void> {
+  private async phase2(c: HealthContract, seen: OpsIncident, result: ContractPassResult): Promise<void> {
+    // Re-read: an earlier contract's repair, a landed diagnosis or the code-fix queue may have moved it since phase 1.
+    let inc = await this.repo.findOpenIncident(c.id);
+    if (!inc || inc.id !== seen.id) return;
+    result.incidentStatus = inc.status;
     if (inc.status !== 'OPEN' && inc.status !== 'DIAGNOSING') return;
     if (this.mode === 'on') {
       const ran = this.ranRepairs.get(inc.id) ?? new Set<string>();
@@ -370,8 +401,9 @@ export class OpsLoopService {
       }
     }
     if (inc.status === 'OPEN') inc = await this.repo.updateIncident(inc.id, { status: 'DIAGNOSING' });
-    if (inc.diagnosisStatus === DIAG_REPAIR_PENDING) inc = await this.aiRepairStep(c, inc);
-    else if (inc.diagnosisStatus !== DIAG_DONE) inc = await this.startDiagnosis(c, inc);
+    if (inc.diagnosisStatus === DIAG_REPAIR_PENDING) {
+      if (this.mode === 'on') inc = await this.aiRepairStep(c, inc); // observe: leave it alone, never repair.run
+    } else if (inc.diagnosisStatus !== DIAG_DONE) inc = await this.startDiagnosis(c, inc);
     result.incidentStatus = inc.status;
   }
 
@@ -403,7 +435,7 @@ export class OpsLoopService {
     await this.recordAction(inc, id, out);
     if (out.outcome === 'SKIPPED') return 'SKIPPED';
     const at = new Date();
-    const re = await this.probe(c, at);
+    const re = await this.probe(c, at, false); // not blocked by a phase-1 probe still hanging
     await this.repo.recordCheck({ contractId: c.id, at, status: re.status, numbers: re.numbers, note: `after repair ${id}: ${re.note}` });
     return re.status === 'GREEN' ? 'GREEN' : 'RAN';
   }
@@ -436,7 +468,9 @@ export class OpsLoopService {
     const p = (async () => {
       let d: Diagnosis | 'PENDING_AI';
       try {
-        d = await diagnoser.diagnose(inc);
+        const call = Promise.resolve().then(() => diagnoser.diagnose(inc));
+        call.catch(() => undefined);
+        d = await withTimeout(call, this.diagnosisTimeoutMs, `diagnosis ${c.id}`);
       } catch (err) {
         this.logger.warn(`diagnosis for ${c.id} failed: ${describe(err)}`);
         d = 'PENDING_AI';
@@ -449,15 +483,18 @@ export class OpsLoopService {
     return inc;
   }
 
-  /** Applies a landed diagnosis only if the incident is still the contract's open one and still DIAGNOSING. */
+  /**
+   * Applies a landed diagnosis only if the incident is still the contract's open one and still DIAGNOSING — checked
+   * on the re-read AND enforced by the write itself (compare-and-set on status), since the queue or a pass may move
+   * the row between the two.
+   */
   private async applyLanded(c: HealthContract, incidentId: string, d: Diagnosis | 'PENDING_AI'): Promise<void> {
     const cur = await this.repo.findOpenIncident(c.id);
     if (!cur || cur.id !== incidentId || cur.status !== 'DIAGNOSING' || cur.diagnosisStatus === DIAG_DONE) return;
-    if (d === 'PENDING_AI' || !d || typeof d !== 'object') {
-      await this.repo.updateIncident(cur.id, { diagnosisStatus: DIAG_PENDING_AI });
-      return;
-    }
-    await this.repo.updateIncident(cur.id, await this.diagnosisPatch(cur, d));
+    const patch: OpsIncidentPatch =
+      d === 'PENDING_AI' || !d || typeof d !== 'object' ? { diagnosisStatus: DIAG_PENDING_AI } : await this.diagnosisPatch(cur, d);
+    const wrote = await this.repo.updateIncidentIfStatus(cur.id, 'DIAGNOSING', patch);
+    if (!wrote) this.logger.log(`diagnosis for ${c.id} dropped: incident ${cur.id} left DIAGNOSING before it landed`);
   }
 
   /** What a diagnosis does to an incident (also used when one is reused). */
@@ -510,6 +547,17 @@ export class OpsLoopService {
       return this.repo.updateIncident(inc.id, { ...done, status: 'REPAIRED', closedAt: new Date() });
     }
     return this.repo.updateIncident(inc.id, { ...done, status: 'OWNER_ACTION', ownerNote: `AI repair "${id}" ran and the contract is still red. Cause: ${d.cause}`.slice(0, 500) });
+  }
+
+  /** Drops per-incident memory for incidents not seen red in phase 1 for 24 h (closed, out of window, gone). */
+  private pruneMemory(now: Date): void {
+    for (const [id, at] of [...this.lastSeen]) {
+      if (now.getTime() - at > INCIDENT_MEMORY_TTL_MS) {
+        this.forget(id);
+        this.lastSeen.delete(id);
+        this.pageRetryDue.delete(id);
+      }
+    }
   }
 
   private forget(incidentId: string): void {

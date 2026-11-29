@@ -63,6 +63,11 @@ describe('OpsNotifyService pages', () => {
     expect(text).toContain('contract b');
   });
 
+  it('a retry uses the `:retry` key so the per-key cooldown in sendOpsAlert does not swallow it', async () => {
+    await svcOf(repoWith([])).pageBatch([{ incident: inc() }], { retry: true });
+    expect((sendOpsAlert as jest.Mock).mock.calls[0][0]).toBe('ops-manager:page:inc-1:retry');
+  });
+
   it('alertConfigured reflects the alert bot env', () => {
     expect(svcOf(repoWith([])).alertConfigured()).toBe(true);
     expect(svcOf(repoWith([]), undefined, {}).alertConfigured()).toBe(false);

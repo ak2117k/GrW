@@ -8,11 +8,12 @@ describe('TenantContextService.runWithoutTenant', () => {
     return { cls, tenant: new TenantContextService(cls) };
   };
 
-  it('outside any CLS context (cron / Bull worker / timer) runs fn instead of throwing', async () => {
+  it('outside any CLS context it THROWS and never runs fn (deliberate safety: keeps the execute-user worker path dead)', () => {
     const { cls, tenant } = make();
     expect(cls.isActive()).toBe(false);
-    expect(tenant.runWithoutTenant(() => 7)).toBe(7);
-    await expect(tenant.runWithoutTenant(async () => tenant.get())).resolves.toBeUndefined();
+    const fn = jest.fn(() => 7);
+    expect(() => tenant.runWithoutTenant(fn)).toThrow(/No CLS context available/);
+    expect(fn).not.toHaveBeenCalled();
   });
 
   it('inside a request context still clears the tenant for fn and restores it after', async () => {

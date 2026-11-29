@@ -1,10 +1,11 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { Newspaper, RefreshCw } from 'lucide-react';
 import { useNews } from '@/hooks/useNews';
 import { useNewsAiReads } from '@/hooks/useNewsAiReads';
 import { NewsFeed, NewsFilters } from '@/components/news';
 import NewsBrief, { type ArticleRef } from '@/components/news/NewsBrief';
 import AiSentimentOverview from '@/components/news/AiSentimentOverview';
+import NewsThreads from '@/components/news/NewsThreads';
 import { NewsAiReadsContext } from '@/components/news/NewsAiReadsContext';
 import AIInsightCard from '@/components/ai/AIInsightCard';
 import { cn } from '@/utils/cn';
@@ -19,6 +20,7 @@ function formatTime(date: Date | null): string {
 }
 
 export default function NewsPage() {
+  const [tab, setTab] = useState<'feed' | 'threads'>('feed');
   const {
     articles,
     filters,
@@ -117,6 +119,30 @@ export default function NewsPage() {
         </div>
       </div>
 
+      {/* Tabs: the article feed, or the news engine's story threads */}
+      <div className="flex gap-1 border-b border-[var(--color-border-subtle)]" role="tablist">
+        {(['feed', 'threads'] as const).map((t) => (
+          <button
+            key={t}
+            role="tab"
+            aria-selected={tab === t}
+            onClick={() => setTab(t)}
+            className={cn(
+              '-mb-px border-b-2 px-3 py-1.5 text-xs font-medium transition-colors',
+              tab === t
+                ? 'border-[var(--color-accent-blue)] text-[var(--color-accent-blue)]'
+                : 'border-transparent text-[var(--color-text-muted)] hover:text-[var(--color-text-secondary)]',
+            )}
+          >
+            {t === 'feed' ? 'Feed' : 'Threads'}
+          </button>
+        ))}
+      </div>
+
+      {tab === 'threads' ? (
+        <NewsThreads />
+      ) : (
+      <>
       {/* AI market brief: Claude's read across the whole news window */}
       <NewsBrief articleLookup={articleLookup} />
 
@@ -218,6 +244,8 @@ export default function NewsPage() {
           </div>
         </div>
       </div>
+      </>
+      )}
     </div>
     </NewsAiReadsContext.Provider>
   );

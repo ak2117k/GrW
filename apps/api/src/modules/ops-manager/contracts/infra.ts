@@ -3,7 +3,7 @@
  * the AI transport and Telegram delivery. Disk, backups, restore test, containers and TLS are host-side
  * and belong to the host watchdog (Task 9), not here.
  */
-import type { HealthContract, ProbeDeps } from '../domain/ops.types';
+import { AI_SKIP_ERROR_CLASSES, type HealthContract, type ProbeDeps } from '../domain/ops.types';
 import { MCX_HOLIDAYS } from '../../market-data/services/mcx-holidays';
 import { liveSessionClock } from '../../trade-sentinel/overnight/overnight-calendar';
 import { DAY_MS, HOUR_MS, REALERT_MIN, asDate, asNum, green, iso, red } from './probe-kit';
@@ -13,7 +13,7 @@ export const AI_FAILURE_RATE_MAX = 0.1;
 /** Fewer calls than this in the hour is too small a sample to judge a rate. */
 export const AI_FAILURE_MIN_CALLS = 5;
 
-type AiJobRow = { job: string; calls: unknown; errors: unknown; maxErrorClass: string | null };
+type AiJobRow = { job: string; calls: unknown; errors: unknown; skipped?: unknown; maxErrorClass: string | null };
 
 /** `trading`: jobs served by the trading agent (sentinel/desk/entry/signal judges); `other`: everything else. */
 function aiFailureRate(group: 'trading' | 'other'): HealthContract {
@@ -28,16 +28,26 @@ function aiFailureRate(group: 'trading' | 'other'): HealthContract {
     repairs: [],
     async probe({ prisma, now }: ProbeDeps) {
       const since = new Date(now.getTime() - HOUR_MS);
+      // By-design skips (never dispatched) are neither attempts nor failures: counted apart as `skipped`.
+      const skips = [...AI_SKIP_ERROR_CLASSES];
       const rows =
         group === 'trading'
           ? await prisma.$queryRaw<AiJobRow[]>`
               /* ops:ai-failure-trading */
-              SELECT job, count(*) AS calls, count("errorClass") AS errors, max("errorClass") AS "maxErrorClass"
+              SELECT job,
+                     count(*) FILTER (WHERE "errorClass" IS NULL OR NOT ("errorClass" = ANY(${skips}))) AS calls,
+                     count("errorClass") FILTER (WHERE NOT ("errorClass" = ANY(${skips}))) AS errors,
+                     count(*) FILTER (WHERE "errorClass" = ANY(${skips})) AS skipped,
+                     max("errorClass") FILTER (WHERE NOT ("errorClass" = ANY(${skips}))) AS "maxErrorClass"
               FROM "ai_calls" WHERE "createdAt" >= (${since}::timestamptz AT TIME ZONE 'UTC') AND agent = 'trading'
               GROUP BY job`
           : await prisma.$queryRaw<AiJobRow[]>`
               /* ops:ai-failure-other */
-              SELECT job, count(*) AS calls, count("errorClass") AS errors, max("errorClass") AS "maxErrorClass"
+              SELECT job,
+                     count(*) FILTER (WHERE "errorClass" IS NULL OR NOT ("errorClass" = ANY(${skips}))) AS calls,
+                     count("errorClass") FILTER (WHERE NOT ("errorClass" = ANY(${skips}))) AS errors,
+                     count(*) FILTER (WHERE "errorClass" = ANY(${skips})) AS skipped,
+                     max("errorClass") FILTER (WHERE NOT ("errorClass" = ANY(${skips}))) AS "maxErrorClass"
               FROM "ai_calls" WHERE "createdAt" >= (${since}::timestamptz AT TIME ZONE 'UTC') AND agent IS DISTINCT FROM 'trading'
               GROUP BY job`;
       const judged = rows.filter((r) => asNum(r.calls) >= AI_FAILURE_MIN_CALLS);
@@ -51,6 +61,7 @@ function aiFailureRate(group: 'trading' | 'other'): HealthContract {
         jobs1h: rows.length,
         calls1h: calls,
         errors1h: errors,
+        skipped1h: rows.reduce((s, r) => s + asNum(r.skipped), 0),
         failingJobs: bad.map((b) => b.job).join(',') || null,
         worstRatePct: bad[0] ? Math.round((bad[0].errors / bad[0].calls) * 1000) / 10 : 0,
         maxErrorClass: bad[0]?.maxErrorClass ?? null,

@@ -5,7 +5,7 @@
  * Each query starts with a `/* ops:<tag> *\/` comment: it names the probe in pg_stat_statements and
  * lets the contract spec route a mocked `$queryRaw` to the right fixture.
  */
-import type { ProbeResult, Severity } from '../domain/ops.types';
+import type { HealthContract, ProbeDeps, ProbeResult, Severity } from '../domain/ops.types';
 import { RERUN_JOBS } from '../repairs/rerun-job';
 
 export const MIN_MS = 60_000;
@@ -23,6 +23,34 @@ export function green(numbers: Numbers, note: string): ProbeResult {
 
 export function red(numbers: Numbers, note: string): ProbeResult {
   return { status: 'RED', numbers, note };
+}
+
+/** Minutes after process start in which TRADING freshness contracts are not judged (feeds, reader, desk reconnect). */
+export const BOOT_GRACE_MIN = 10;
+/** When this process started (specs override `startedAtMs`). */
+export const BOOT = { startedAtMs: Date.now() - process.uptime() * 1000 };
+
+/** Minutes since process start when `now` is inside the boot grace, else null. */
+export function bootGraceAge(now: Date): number | null {
+  const age = (now.getTime() - BOOT.startedAtMs) / MIN_MS;
+  return age >= 0 && age < BOOT_GRACE_MIN ? Math.round(age * 10) / 10 : null;
+}
+
+/**
+ * A freshness contract with the boot grace: GREEN "boot grace" (no query) for the first BOOT_GRACE_MIN minutes after
+ * the process started — a deploy restarts the feed, the Telegram reader and the desk, and their first bars / posts /
+ * runs need those minutes. Judged normally afterwards.
+ */
+export function withBootGrace(c: HealthContract): HealthContract {
+  const probe = c.probe.bind(c);
+  return {
+    ...c,
+    async probe(deps: ProbeDeps): Promise<ProbeResult> {
+      const age = bootGraceAge(deps.now);
+      if (age !== null) return green({ bootAgeMin: age, bootGraceMin: BOOT_GRACE_MIN }, `boot grace: process started ${age} min ago`);
+      return probe(deps);
+    },
+  };
 }
 
 /** A pg value (Date, ISO text, null) as a Date, or null. */

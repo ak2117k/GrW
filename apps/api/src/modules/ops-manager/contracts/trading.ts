@@ -6,7 +6,7 @@ import { parseDeskManagerConfig } from '../../desk-manager/desk-manager.config';
 import { isHeld } from '../../sentinel-executor/domain/guards';
 import { isAgentLookRow } from '../../trade-sentinel/services/alarm-look';
 import type { HealthContract, ProbeDeps } from '../domain/ops.types';
-import { DAY_MS, HOUR_MS, MIN_MS, REALERT_MIN, ageMin, asDate, asNum, green, iso, red } from './probe-kit';
+import { DAY_MS, HOUR_MS, MIN_MS, REALERT_MIN, ageMin, asDate, asNum, green, iso, red, withBootGrace } from './probe-kit';
 import { istMidnight, istMinutes, istYmd, minutesSinceAnyOpen, minutesSinceOpen } from './window';
 
 /** A desk manager run must complete at least this often while a venue is open (brief: 15 min). */
@@ -344,13 +344,14 @@ const signalClassified: HealthContract = {
   },
 };
 
+/** The TRADING freshness contracts (last run / look / post age) get the boot grace; the rest are judged at once. */
 export const TRADING_CONTRACTS: HealthContract[] = [
-  deskRunRecent,
+  withBootGrace(deskRunRecent),
   deskRunStuck,
   levelBooks,
-  sentinelCadence,
+  withBootGrace(sentinelCadence),
   exitDailyCap,
   exitStuck,
-  telegramFresh,
+  withBootGrace(telegramFresh),
   signalClassified,
 ];

@@ -7,7 +7,7 @@ import { futureExchangeFor, parseLineFutures } from '../../market-hub/hub-lines'
 import { INDEX_UNDERLYINGS } from '../../market-hub/underlying';
 import { liveSessionClock } from '../../trade-sentinel/overnight/overnight-calendar';
 import type { HealthContract, ProbeDeps, ProbeResult } from '../domain/ops.types';
-import { DAY_MS, HOUR_MS, MIN_MS, REALERT_MIN, ageMin, asDate, asNum, green, iso, red, rerunJobId } from './probe-kit';
+import { DAY_MS, HOUR_MS, MIN_MS, REALERT_MIN, ageMin, asDate, asNum, green, iso, red, rerunJobId, withBootGrace } from './probe-kit';
 import { istMidnight, istYmd, lastDueTradingDay, minutesSinceOpen } from './window';
 
 /** Index lines the hub pins for the whole session (always subscribed, not on demand). */
@@ -85,7 +85,7 @@ function staleness(now: Date, last: Date | null, exchange: string, token: string
 function indexFreshness(name: string): HealthContract {
   const ref = indexRef(name);
   const venue: Venue = ref.exchange === 'BSE' ? 'BSE' : 'NSE';
-  return {
+  return withBootGrace({
     id: `data.candles-1m-fresh.${name}`,
     module: 'market-hub',
     files: CANDLE_FILES,
@@ -102,11 +102,11 @@ function indexFreshness(name: string): HealthContract {
         WHERE exchange = ${ref.exchange} AND token = ${ref.token} AND ts >= ${since}`;
       return staleness(now, asDate(rows[0]?.last), ref.exchange, ref.token, venue, CANDLE_OPEN_GRACE_MIN);
     },
-  };
+  });
 }
 
 function mcxFreshness(name: string): HealthContract {
-  return {
+  return withBootGrace({
     id: `data.candles-1m-fresh.${name}`,
     module: 'market-hub',
     files: [...CANDLE_FILES, 'apps/api/src/modules/market-data/services/market-feed.service.ts'],
@@ -130,7 +130,7 @@ function mcxFreshness(name: string): HealthContract {
         GROUP BY c.token ORDER BY last DESC LIMIT 1`;
       return staleness(now, asDate(rows[0]?.last), 'MCX', rows[0]?.token ?? null, 'MCX', CANDLE_OPEN_GRACE_MIN);
     },
-  };
+  });
 }
 
 /** MIDCPNIFTY / BANKEX: tradable index underlyings with no stored history (data.md problem 1). */

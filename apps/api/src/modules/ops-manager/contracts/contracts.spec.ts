@@ -3,7 +3,8 @@ import { REPAIR_IDS } from '../repairs';
 import type { HealthContract, ProbeDeps } from '../domain/ops.types';
 import { HEALTH_CONTRACTS, KNOWN_REPAIR_IDS } from './index';
 import { PINNED_INDEX_NAMES } from './data';
-import { REALERT_MIN } from './probe-kit';
+import { BOOT, BOOT_GRACE_MIN, REALERT_MIN } from './probe-kit';
+import { AI_SKIP_ERROR_CLASSES } from '../domain/ops.types';
 import { RETIRED_JOB_NAMES, isRerunTriggered, learnSchedule, rerunSlotRows } from './jobs';
 import { mcxCalendarGap } from './infra';
 
@@ -604,6 +605,70 @@ describe('probe edge cases', () => {
   it('ai failure numbers name the max error class', async () => {
     const r = await byId('infra.ai-calls-failure-rate.trading').probe(deps('stale'));
     expect(r.numbers.maxErrorClass).toBe('BadRequestError');
+  });
+
+  it('I2: ai failure rate leaves by-design skips (AgentBusyError, AiQueueTimeout) out of calls, errors and the max class', async () => {
+    expect([...AI_SKIP_ERROR_CLASSES].sort()).toEqual(['AgentBusyError', 'AiQueueTimeout']);
+    for (const id of ['infra.ai-calls-failure-rate.trading', 'infra.ai-calls-failure-rate.other']) {
+      const seen: Array<{ sql: string; values: unknown[] }> = [];
+      const $queryRaw = jest.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        seen.push({ sql: sqlOf(strings), values });
+        // The SQL already split skips out: 20 real attempts, 0 errors, 12 busy skips (reported, not judged).
+        return [{ job: 'desk.manager', calls: BigInt(20), errors: BigInt(0), skipped: BigInt(12), maxErrorClass: null }];
+      });
+      const r = await byId(id).probe({ prisma: { $queryRaw } as never, now: NOW });
+      expect(r.status).toBe('GREEN');
+      expect(r.numbers.skipped1h).toBe(12);
+      const { sql, values } = seen[0];
+      // calls / errors / maxErrorClass are each filtered to non-skip rows (NULL errorClass = a success, kept).
+      expect(sql).toMatch(/count\(\*\) FILTER \(WHERE "errorClass" IS NULL OR NOT \("errorClass" = ANY\(\?\)\)\) AS calls/);
+      expect(sql).toMatch(/count\("errorClass"\) FILTER \(WHERE NOT \("errorClass" = ANY\(\?\)\)\) AS errors/);
+      expect(sql).toMatch(/count\(\*\) FILTER \(WHERE "errorClass" = ANY\(\?\)\) AS skipped/);
+      expect(sql).toMatch(/max\("errorClass"\) FILTER \(WHERE NOT \("errorClass" = ANY\(\?\)\)\) AS "maxErrorClass"/);
+      const lists = values.filter(Array.isArray);
+      expect(lists.length).toBe(4);
+      for (const l of lists) expect(l).toEqual([...AI_SKIP_ERROR_CLASSES]);
+    }
+  });
+});
+
+describe('M7: boot grace for TRADING freshness contracts', () => {
+  const FRESHNESS = [
+    'data.candles-1m-fresh.NIFTY',
+    'data.candles-1m-fresh.CRUDEOIL',
+    'trading.telegram-reader-receiving',
+    'trading.desk-run-recent',
+    'trading.sentinel-look-cadence',
+  ];
+  const saved = BOOT.startedAtMs;
+  afterEach(() => {
+    BOOT.startedAtMs = saved;
+  });
+
+  it('every freshness contract is GREEN "boot grace" without querying in the first 10 min after process start', async () => {
+    expect(BOOT_GRACE_MIN).toBe(10);
+    BOOT.startedAtMs = NOW.getTime() - 9 * MIN;
+    for (const id of FRESHNESS) {
+      const d = deps('stale');
+      const r = await byId(id).probe(d);
+      expect({ id, status: r.status }).toEqual({ id, status: 'GREEN' });
+      expect(r.note).toContain('boot grace');
+      expect(calls(d)).toBe(0);
+    }
+  });
+
+  it('judged normally from minute 10 (stale → RED)', async () => {
+    BOOT.startedAtMs = NOW.getTime() - 10 * MIN;
+    for (const id of FRESHNESS) {
+      const r = await byId(id).probe(deps('stale'));
+      expect({ id, status: r.status }).toEqual({ id, status: 'RED' });
+    }
+  });
+
+  it('non-freshness contracts get no grace', async () => {
+    BOOT.startedAtMs = NOW.getTime() - 1 * MIN;
+    expect((await byId('trading.signal-intake-classified').probe(deps('stale'))).status).toBe('RED');
+    expect((await byId('trading.exit-daily-cap-skips').probe(deps('stale'))).status).toBe('RED');
   });
 });
 

@@ -151,6 +151,13 @@ export interface OpsAction {
 
 export type OpsActionInput = Omit<OpsAction, 'id'>;
 
+/**
+ * ai_calls.errorClass values that are by-design skips, not failures: the call was refused before it was dispatched
+ * (agent semaphore / the API's global limiter = `AgentBusyError`, the AI gateway's queue wait = `AiQueueTimeout`).
+ * Nothing was spent; failure rates and the diagnosis day cap leave them out.
+ */
+export const AI_SKIP_ERROR_CLASSES: readonly string[] = ['AgentBusyError', 'AiQueueTimeout'];
+
 /** listIncidents filter; all fields optional, newest opened first. */
 export interface OpsIncidentFilter {
   status?: IncidentStatus[];

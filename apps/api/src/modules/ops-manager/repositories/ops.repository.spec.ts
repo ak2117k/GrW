@@ -138,6 +138,25 @@ describe('OpsRepository actions', () => {
   });
 });
 
+describe('OpsRepository.listClosedSince', () => {
+  it('REPAIRED / RESOLVED incidents whose closed_at is at or after `since` (not opened_at)', async () => {
+    const p = fakePrisma();
+    const repo = repoOf(p);
+    const old = new Date('2026-11-20T00:00:00Z');
+    const a = await repo.openIncident({ contractId: 'a', severity: 'DATA', numbers: {}, now: old });
+    const b = await repo.openIncident({ contractId: 'b', severity: 'DATA', numbers: {}, now: old });
+    const c = await repo.openIncident({ contractId: 'c', severity: 'DATA', numbers: {}, now: old });
+    await repo.updateIncident(a.id, { status: 'RESOLVED', closedAt: NOW });
+    await repo.updateIncident(b.id, { status: 'REPAIRED', closedAt: new Date(NOW.getTime() - 86_400_000) });
+    await repo.updateIncident(c.id, { status: 'CODE_FIX' });
+    const since = new Date(NOW.getTime() - 3_600_000);
+    const got = await repo.listClosedSince(since);
+    expect(got.map((r) => r.id)).toEqual([a.id]);
+    const where = (p.opsIncident.findMany.mock.calls.at(-1) as any[])[0].where;
+    expect(where).toEqual({ status: { in: ['REPAIRED', 'RESOLVED'] }, closedAt: { gte: since } });
+  });
+});
+
 describe('OpsRepository misc', () => {
   it('pruneChecks deletes rows older than 14 days, at most once per 24 h per instance', async () => {
     const p = fakePrisma();

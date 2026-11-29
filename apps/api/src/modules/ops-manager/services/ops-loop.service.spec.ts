@@ -3,22 +3,21 @@ jest.mock('../../../common/utils/ops-alert', () => ({ sendOpsAlert: jest.fn(asyn
 
 import { windowOpen } from '../contracts/window';
 import { sendOpsAlert } from '../../../common/utils/ops-alert';
-import type {
-  Diagnosis,
-  HealthContract,
-  OpsAction,
-  OpsDiagnoser,
-  OpsIncident,
-  OpsMode,
-  ProbeResult,
-  Repair,
-} from '../domain/ops.types';
+import type { Diagnosis, HealthContract, OpsAction, OpsDiagnoser, OpsIncident, OpsMode, ProbeResult, Repair } from '../domain/ops.types';
 import { OPEN_INCIDENT_STATUSES } from '../domain/ops.types';
+import * as loop from './ops-loop.service';
 import { OpsLoopService } from './ops-loop.service';
 import { OpsNotifyService } from './ops-notify.service';
 
 const T0 = new Date('2026-11-30T05:30:00.000Z'); // Mon 11:00 IST
 const min = (n: number) => new Date(T0.getTime() + n * 60_000);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function deferred<T>() {
+  let resolve!: (v: T) => void;
+  const promise = new Promise<T>((r) => (resolve = r));
+  return { promise, resolve };
+}
 
 /** In-memory OpsRepository with the Task 1 semantics (openIncident returns the existing open row unchanged). */
 function fakeRepo() {
@@ -28,13 +27,16 @@ function fakeRepo() {
   const beats: Array<{ passCount: number; lastError?: string }> = [];
   let seq = 0;
   const isOpen = (i: OpsIncident) => OPEN_INCIDENT_STATUSES.includes(i.status);
-  const repo = {
+  return {
     incidents,
     actions,
     checks,
     beats,
     recordCheck: jest.fn(async (c: any) => void checks.push(c)),
-    findOpenIncident: jest.fn(async (id: string) => incidents.find((i) => i.contractId === id && isOpen(i)) ?? null),
+    findOpenIncident: jest.fn(async (id: string) => {
+      const r = incidents.find((i) => i.contractId === id && isOpen(i));
+      return r ? { ...r } : null;
+    }),
     openIncident: jest.fn(async ({ contractId, severity, numbers, now }: any) => {
       const ex = incidents.find((i) => i.contractId === contractId && isOpen(i));
       if (ex) return { ...ex };
@@ -57,20 +59,20 @@ function fakeRepo() {
         .slice(0, f.limit ?? 100)
         .map((i) => ({ ...i })),
     ),
+    listClosedSince: jest.fn(async () => []),
     recordAction: jest.fn(async (a: any) => {
       const row = { id: `act-${++seq}`, ...a };
       actions.push(row);
       return row;
     }),
-    actionsToday: jest.fn(async () => 0),
+    actionsToday: jest.fn(async (key: string) => actions.filter((a) => a.repairId === key && a.outcome !== 'SKIPPED').length),
     lastAction: jest.fn(async () => null),
     beat: jest.fn(async (passCount: number, lastError?: string) => void beats.push({ passCount, lastError })),
     pruneChecks: jest.fn(async () => 0),
   };
-  return repo;
 }
 
-function contract(over: Partial<HealthContract> & { probe?: HealthContract['probe'] } = {}): HealthContract {
+function contract(over: Partial<HealthContract> = {}): HealthContract {
   return {
     id: 'c1', module: 'market-hub', files: ['a.ts'], purpose: 'candles fresh', when: 'nse-session', severity: 'DATA', realertMin: 120,
     repairs: [], probe: async () => ({ status: 'GREEN', numbers: {}, note: '' }), ...over,
@@ -88,31 +90,43 @@ function scripted(...statuses: Array<'GREEN' | 'RED' | 'THROW' | 'HANG'>): jest.
   });
 }
 
-function build(opts: { mode?: OpsMode; contracts: HealthContract[]; repairs?: Repair[]; diagnoser?: OpsDiagnoser }) {
-  const repo = fakeRepo();
-  const notify = { pageNow: jest.fn(async () => true), digest: jest.fn(async () => false) };
+function notifyMock() {
+  return { pageBatch: jest.fn(async () => true), digest: jest.fn(async () => false), alertConfigured: jest.fn(() => true) };
+}
+
+function build(opts: { mode?: OpsMode; contracts: HealthContract[]; repairs?: Repair[]; diagnoser?: OpsDiagnoser; repo?: ReturnType<typeof fakeRepo> }) {
+  const repo = opts.repo ?? fakeRepo();
+  const notify = notifyMock();
   const svc = new OpsLoopService(repo as never, notify as never, {} as never, opts.mode ?? 'on', opts.contracts, opts.repairs ?? [], opts.diagnoser);
   svc.probeTimeoutMs = 50;
   return { svc, repo, notify };
 }
 
-const repairOf = (id: string, outcome: 'DONE' | 'SKIPPED' | 'FAILED' = 'DONE'): Repair & { run: jest.Mock } => ({
-  id, window: 'always', maxPerDay: 2, cooldownMin: 0, run: jest.fn(async () => ({ outcome, detail: { via: id } })),
+/** A pass plus any fire-and-forget diagnosis it started. */
+async function run(svc: OpsLoopService, at: Date) {
+  const s = await svc.pass(at);
+  await (svc as any).whenIdle?.();
+  return s;
+}
+
+const repairOf = (id: string, outcome: 'DONE' | 'SKIPPED' | 'FAILED' = 'DONE', maxPerDay = 2): Repair & { run: jest.Mock } => ({
+  id, window: 'always', maxPerDay, cooldownMin: 0, run: jest.fn(async () => ({ outcome, detail: { via: id, ...(outcome === 'SKIPPED' ? { reason: 'outside window' } : {}) } })),
 });
 
 const diagnoserOf = (d: Diagnosis | 'PENDING_AI'): OpsDiagnoser & { diagnose: jest.Mock } => ({ diagnose: jest.fn(async () => d) });
+const aiRepair = (repairId: string): Diagnosis => ({ cause: 'reader dropped', confidence: 0.9, evidence: [], action: 'RUNTIME_REPAIR', repairId });
 
 beforeEach(() => {
   (windowOpen as jest.Mock).mockReset().mockReturnValue(true);
   (sendOpsAlert as jest.Mock).mockClear();
 });
 
-describe('OpsLoopService — Review Focus 1: market closed', () => {
+describe('Review Focus 1: market closed', () => {
   it('a contract whose window is not open is SKIPPED, never probed, and opens no incident', async () => {
     (windowOpen as jest.Mock).mockReturnValue(false);
     const probe = scripted('RED');
     const { svc, repo } = build({ contracts: [contract({ probe })] });
-    const s = await svc.pass(T0);
+    const s = await run(svc, T0);
     expect(s.results[0].status).toBe('SKIPPED');
     expect(probe).not.toHaveBeenCalled();
     expect(repo.openIncident).not.toHaveBeenCalled();
@@ -120,138 +134,257 @@ describe('OpsLoopService — Review Focus 1: market closed', () => {
   });
 });
 
-describe('OpsLoopService — Review Focus 2: probe throws / DB slow', () => {
+describe('Review Focus 2: probe throws / DB slow', () => {
   it('a throwing probe is PROBE_ERROR (red: opens an incident), never green', async () => {
     const { svc, repo } = build({ mode: 'observe', contracts: [contract({ probe: scripted('THROW') })] });
-    const s = await svc.pass(T0);
+    const s = await run(svc, T0);
     expect(s.results[0].status).toBe('PROBE_ERROR');
     expect(repo.incidents).toHaveLength(1);
     expect(repo.checks[0].numbers).toEqual({ error: 'db down' });
   });
 
   it('a hung probe times out as PROBE_ERROR and does not block the other probes', async () => {
-    const slow = contract({ id: 'slow', probe: scripted('HANG') });
-    const fast = contract({ id: 'fast', probe: scripted('GREEN') });
-    const { svc } = build({ mode: 'observe', contracts: [slow, fast] });
-    const s = await svc.pass(T0);
+    const { svc } = build({ mode: 'observe', contracts: [contract({ id: 'slow', probe: scripted('HANG') }), contract({ id: 'fast', probe: scripted('GREEN') })] });
+    const s = await run(svc, T0);
     expect(s.results.find((r) => r.contractId === 'slow')!.status).toBe('PROBE_ERROR');
     expect(s.results.find((r) => r.contractId === 'fast')!.status).toBe('GREEN');
-    expect(s.counts).toMatchObject({ GREEN: 1, PROBE_ERROR: 1 });
+  });
+
+  it('I1: a probe still running from an earlier pass is PROBE_ERROR "still running" and is not started again', async () => {
+    const probe = scripted('HANG');
+    const { svc, repo } = build({ mode: 'observe', contracts: [contract({ probe })] });
+    await run(svc, T0);
+    await run(svc, min(5));
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(repo.checks[1]).toMatchObject({ status: 'PROBE_ERROR' });
+    expect(repo.checks[1].note).toContain('still running');
   });
 });
 
-describe('OpsLoopService — Review Focus 3: flapping contract', () => {
+describe('Review Focus 3: flapping and pages', () => {
   it('red/green/red keeps ONE incident and pages once inside realertMin', async () => {
-    const probe = scripted('RED', 'GREEN', 'RED');
-    const c = contract({ severity: 'TRADING', realertMin: 30, probe });
+    const c = contract({ severity: 'TRADING', realertMin: 30, probe: scripted('RED', 'GREEN', 'RED') });
     const { svc, repo, notify } = build({ mode: 'observe', contracts: [c] });
-    await svc.pass(T0);
-    await svc.pass(min(5));
-    await svc.pass(min(10));
+    for (const m of [0, 5, 10]) await run(svc, min(m));
     expect(repo.incidents).toHaveLength(1);
-    expect(repo.incidents[0].greenStreak).toBe(0);
-    expect(repo.incidents[0].lastRedAt).toEqual(min(10));
-    expect(notify.pageNow).toHaveBeenCalledTimes(1);
+    expect(repo.incidents[0]).toMatchObject({ greenStreak: 0, lastRedAt: min(10) });
+    expect(notify.pageBatch).toHaveBeenCalledTimes(1);
   });
 
   it('pages again once realertMin has passed while still red', async () => {
     const c = contract({ severity: 'TRADING', realertMin: 30, probe: scripted('RED') });
     const { svc, notify, repo } = build({ mode: 'observe', contracts: [c] });
-    await svc.pass(T0);
-    await svc.pass(min(25));
-    await svc.pass(min(31));
-    expect(notify.pageNow).toHaveBeenCalledTimes(2);
+    for (const m of [0, 25, 31]) await run(svc, min(m));
+    expect(notify.pageBatch).toHaveBeenCalledTimes(2);
     expect(repo.incidents[0].lastPagedAt).toEqual(min(31));
   });
 
-  it('a new incident right after a resolved one inherits the last page time (no second page inside realertMin)', async () => {
+  it('a new incident right after a resolved one inherits the last page time', async () => {
     const c = contract({ severity: 'TRADING', realertMin: 30, probe: scripted('RED', 'GREEN', 'GREEN', 'RED') });
     const { svc, repo, notify } = build({ mode: 'observe', contracts: [c] });
-    for (const m of [0, 5, 10, 15]) await svc.pass(min(m));
-    expect(repo.incidents.map((i) => i.status)).toEqual(['RESOLVED', 'DIAGNOSING']);
-    expect(notify.pageNow).toHaveBeenCalledTimes(1);
+    for (const m of [0, 5, 10, 15]) await run(svc, min(m));
+    expect(repo.incidents).toHaveLength(2);
+    expect(repo.incidents[0].status).toBe('RESOLVED');
+    expect(notify.pageBatch).toHaveBeenCalledTimes(1);
   });
 
   it('a DATA contract never pages at once', async () => {
     const { svc, notify } = build({ mode: 'observe', contracts: [contract({ probe: scripted('RED') })] });
-    await svc.pass(T0);
-    expect(notify.pageNow).not.toHaveBeenCalled();
+    await run(svc, T0);
+    expect(notify.pageBatch).not.toHaveBeenCalled();
   });
 
   it('two green passes close the incident as RESOLVED', async () => {
     const { svc, repo } = build({ mode: 'observe', contracts: [contract({ probe: scripted('RED', 'GREEN', 'GREEN') })] });
-    await svc.pass(T0);
-    await svc.pass(min(5));
+    await run(svc, T0);
+    await run(svc, min(5));
     expect(repo.incidents[0].status).toBe('DIAGNOSING');
-    await svc.pass(min(10));
+    await run(svc, min(10));
     expect(repo.incidents[0]).toMatchObject({ status: 'RESOLVED', closedAt: min(10), greenStreak: 2 });
+  });
+
+  it('M5: TRADING pages in one pass go out as ONE batched message', async () => {
+    const a = contract({ id: 'a', severity: 'TRADING', realertMin: 30, probe: scripted('RED') });
+    const b = contract({ id: 'b', severity: 'TRADING', realertMin: 30, probe: scripted('RED') });
+    const { svc, notify, repo } = build({ mode: 'observe', contracts: [a, b] });
+    await run(svc, T0);
+    expect(notify.pageBatch).toHaveBeenCalledTimes(1);
+    expect((notify.pageBatch.mock.calls[0] as any[])[0].map((x: any) => x.incident.contractId)).toEqual(['a', 'b']);
+    expect(repo.incidents.every((i) => i.lastPagedAt?.getTime() === T0.getTime())).toBe(true);
+  });
+
+  it('I2: a failed page does not stamp lastPagedAt; the next pass retries', async () => {
+    const c = contract({ severity: 'TRADING', realertMin: 30, probe: scripted('RED') });
+    const { svc, notify, repo } = build({ mode: 'observe', contracts: [c] });
+    notify.pageBatch.mockResolvedValueOnce(false);
+    await run(svc, T0);
+    expect(repo.incidents[0].lastPagedAt).toBeNull();
+    await run(svc, min(5));
+    expect(notify.pageBatch).toHaveBeenCalledTimes(2);
+    expect(repo.incidents[0].lastPagedAt).toEqual(min(5));
+  });
+
+  it('I2: Telegram unconfigured → stamped anyway (nothing can succeed; no retry every pass)', async () => {
+    const c = contract({ severity: 'TRADING', realertMin: 30, probe: scripted('RED') });
+    const { svc, notify, repo } = build({ mode: 'observe', contracts: [c] });
+    notify.pageBatch.mockResolvedValue(false);
+    notify.alertConfigured.mockReturnValue(false);
+    await run(svc, T0);
+    expect(repo.incidents[0].lastPagedAt).toEqual(T0);
+  });
+
+  it('pages BEFORE any repair runs (mode on)', async () => {
+    const c = contract({ severity: 'TRADING', realertMin: 30, repairs: ['r'], probe: scripted('RED') });
+    let pagedFirst: boolean | null = null;
+    const r = repairOf('r');
+    const { svc, notify } = build({ contracts: [c], repairs: [r] });
+    r.run.mockImplementation(async () => {
+      pagedFirst = notify.pageBatch.mock.calls.length === 1;
+      return { outcome: 'FAILED', detail: {} };
+    });
+    await run(svc, T0);
+    expect(pagedFirst).toBe(true);
   });
 });
 
-describe('OpsLoopService — repairs', () => {
-  it('mode on: repairs in listed order, re-probe after each; GREEN → REPAIRED and recorded in ops_actions', async () => {
-    const probe = scripted('RED', 'RED', 'GREEN');
+describe('C1: two phases, heartbeat after phase 1, diagnosis off the pass', () => {
+  it('every contract is checked and the heartbeat written before any repair runs', async () => {
+    const r = repairOf('r');
+    const a = contract({ id: 'a', repairs: ['r'], probe: scripted('RED') });
+    const b = contract({ id: 'b', probe: scripted('GREEN') });
+    const { svc, repo } = build({ contracts: [a, b], repairs: [r] });
+    let seen: { checks: number; beats: number } | null = null;
+    r.run.mockImplementation(async () => {
+      seen = { checks: repo.checks.length, beats: repo.beats.length };
+      return { outcome: 'FAILED', detail: {} };
+    });
+    await run(svc, T0);
+    expect(seen).toEqual({ checks: 2, beats: 1 });
+  });
+
+  it('a slow diagnosis does not hold the pass', async () => {
+    const d = deferred<Diagnosis | 'PENDING_AI'>();
+    const diag = { diagnose: jest.fn(() => d.promise) };
+    const { svc } = build({ mode: 'observe', contracts: [contract({ probe: scripted('RED') })], diagnoser: diag });
+    const raced = await Promise.race([svc.pass(T0).then(() => 'done'), sleep(500).then(() => 'hung')]);
+    expect(raced).toBe('done');
+    d.resolve('PENDING_AI');
+  });
+
+  it('never two diagnoses in flight for one incident; the result is applied when it lands', async () => {
+    const d = deferred<Diagnosis | 'PENDING_AI'>();
+    const diag = { diagnose: jest.fn(() => d.promise) };
+    const { svc, repo } = build({ mode: 'observe', contracts: [contract({ probe: scripted('RED') })], diagnoser: diag });
+    await svc.pass(T0);
+    await svc.pass(min(5));
+    expect(diag.diagnose).toHaveBeenCalledTimes(1);
+    d.resolve({ cause: 'bug', confidence: 0.8, evidence: [], action: 'CODE_FIX', codeFix: { summary: 's', files: [] } });
+    await (svc as any).whenIdle?.();
+    expect(repo.incidents[0].status).toBe('CODE_FIX');
+  });
+
+  it('a diagnosis that lands after the incident closed is dropped (incident re-read first)', async () => {
+    const d = deferred<Diagnosis | 'PENDING_AI'>();
+    const diag = { diagnose: jest.fn(() => d.promise) };
+    const { svc, repo } = build({ mode: 'observe', contracts: [contract({ probe: scripted('RED', 'GREEN', 'GREEN') })], diagnoser: diag });
+    for (const m of [0, 5, 10]) await svc.pass(min(m));
+    expect(repo.incidents[0].status).toBe('RESOLVED');
+    d.resolve({ cause: 'bug', confidence: 0.8, evidence: [], action: 'CODE_FIX', codeFix: { summary: 's', files: [] } });
+    await (svc as any).whenIdle?.();
+    expect(repo.incidents[0].status).toBe('RESOLVED');
+  });
+
+  it('the in-loop guard time per repair is 120 s', () => {
+    expect(loop.REPAIR_TIMEOUT_MS).toBe(120_000);
+  });
+});
+
+describe('repairs', () => {
+  it('mode on: listed repairs in order, re-probe after each; GREEN → REPAIRED, recorded in ops_actions', async () => {
     const a = repairOf('rerun-job:hub-candle-fixup');
     const b = repairOf('reseed-levels');
-    const { svc, repo } = build({ contracts: [contract({ repairs: [a.id, b.id], probe })], repairs: [a, b] });
-    await svc.pass(T0);
-    expect(a.run).toHaveBeenCalledTimes(1);
-    expect(b.run).toHaveBeenCalledTimes(1);
+    const { svc, repo } = build({ contracts: [contract({ repairs: [a.id, b.id], probe: scripted('RED', 'RED', 'GREEN') })], repairs: [a, b] });
+    await run(svc, T0);
     expect(repo.actions.map((x) => [x.repairId, x.outcome])).toEqual([['rerun-job:hub-candle-fixup', 'DONE'], ['reseed-levels', 'DONE']]);
-    expect(repo.incidents[0]).toMatchObject({ status: 'REPAIRED', closedAt: T0 });
+    expect(repo.incidents[0].status).toBe('REPAIRED');
+  });
+
+  it('I4: ops_actions `at` and the re-probe use a fresh clock, not the pass start', async () => {
+    const probe = scripted('RED', 'GREEN');
+    const a = repairOf('r');
+    const { svc, repo } = build({ contracts: [contract({ repairs: ['r'], probe })], repairs: [a] });
+    const past = new Date(Date.now() - 3_600_000);
+    await run(svc, past);
+    expect(repo.actions[0].at.getTime()).toBeGreaterThan(past.getTime() + 1_000);
+    expect((probe.mock.calls[1] as any[])[0].now.getTime()).toBeGreaterThan(past.getTime() + 1_000);
   });
 
   it('a repair may key its ops_actions row per target via detail.actionKey', async () => {
     const r: Repair = { id: 'reseed-levels', window: 'always', maxPerDay: 3, cooldownMin: 0, run: async () => ({ outcome: 'DONE', detail: { actionKey: 'reseed-levels:NIFTY' } }) };
     const { svc, repo } = build({ contracts: [contract({ repairs: [r.id], probe: scripted('RED', 'GREEN') })], repairs: [r] });
-    await svc.pass(T0);
+    await run(svc, T0);
     expect(repo.actions[0].repairId).toBe('reseed-levels:NIFTY');
   });
 
-  it('a SKIPPED repair (its guard) is recorded and not re-probed; still red → DIAGNOSING', async () => {
-    const probe = scripted('RED', 'GREEN');
+  it('I3: a guard-SKIPPED listed repair is not re-probed and is retried on later passes while the incident is open', async () => {
+    const probe = scripted('RED');
     const a = repairOf('rerun-job:billing-sweep', 'SKIPPED');
     const { svc, repo } = build({ contracts: [contract({ repairs: [a.id], probe })], repairs: [a], diagnoser: diagnoserOf('PENDING_AI') });
-    await svc.pass(T0);
+    await run(svc, T0);
     expect(probe).toHaveBeenCalledTimes(1);
-    expect(repo.actions[0].outcome).toBe('SKIPPED');
     expect(repo.incidents[0].status).toBe('DIAGNOSING');
+    a.run.mockResolvedValue({ outcome: 'FAILED', detail: {} });
+    await run(svc, min(5));
+    await run(svc, min(10));
+    expect(a.run).toHaveBeenCalledTimes(2); // retried once it was skipped; not again after it really ran
+  });
+
+  it('I1: a repair still running from earlier is SKIPPED "still running", not started twice', async () => {
+    const r = repairOf('shared');
+    r.run.mockImplementation(() => new Promise(() => undefined));
+    const a = contract({ id: 'a', repairs: ['shared'], probe: scripted('RED') });
+    const b = contract({ id: 'b', repairs: ['shared'], probe: scripted('RED') });
+    const { svc, repo } = build({ contracts: [a, b], repairs: [r] });
+    svc.repairTimeoutMs = 30;
+    await run(svc, T0);
+    expect(r.run).toHaveBeenCalledTimes(1);
+    const skipped = repo.actions.find((x) => x.outcome === 'SKIPPED')!;
+    expect(String(skipped.detail.reason)).toContain('still running');
   });
 
   it('a throwing repair is FAILED, never stops the pass', async () => {
     const r: Repair = { id: 'x', window: 'always', maxPerDay: 1, cooldownMin: 0, run: async () => { throw new Error('boom'); } };
     const { svc, repo } = build({ contracts: [contract({ repairs: ['x'], probe: scripted('RED') })], repairs: [r] });
-    const s = await svc.pass(T0);
+    const s = await run(svc, T0);
     expect(s.errors).toEqual([]);
     expect(repo.actions[0]).toMatchObject({ outcome: 'FAILED', detail: { error: 'boom' } });
   });
 
   it('mode observe never calls repair.run', async () => {
     const a = repairOf('reseed-levels');
-    const d = diagnoserOf({ cause: 'stale', confidence: 0.9, evidence: [], action: 'RUNTIME_REPAIR', repairId: 'reseed-levels' });
-    const { svc, repo } = build({ mode: 'observe', contracts: [contract({ repairs: [a.id], probe: scripted('RED') })], repairs: [a], diagnoser: d });
-    await svc.pass(T0);
-    await svc.pass(min(5));
+    const { svc, repo } = build({ mode: 'observe', contracts: [contract({ repairs: [a.id], probe: scripted('RED') })], repairs: [a], diagnoser: diagnoserOf(aiRepair('reseed-levels')) });
+    await run(svc, T0);
+    await run(svc, min(5));
     expect(a.run).not.toHaveBeenCalled();
     expect(repo.actions).toHaveLength(0);
     expect(repo.incidents[0].status).toBe('OWNER_ACTION');
   });
 });
 
-describe('OpsLoopService — diagnosis', () => {
+describe('diagnosis', () => {
   it('PENDING_AI stays DIAGNOSING and is retried next pass', async () => {
     const d = diagnoserOf('PENDING_AI');
     const { svc, repo } = build({ mode: 'observe', contracts: [contract({ probe: scripted('RED') })], diagnoser: d });
-    await svc.pass(T0);
+    await run(svc, T0);
     expect(repo.incidents[0]).toMatchObject({ status: 'DIAGNOSING', diagnosisStatus: 'PENDING_AI' });
-    await svc.pass(min(5));
+    await run(svc, min(5));
     expect(d.diagnose).toHaveBeenCalledTimes(2);
   });
 
   it('a throwing diagnoser counts as PENDING_AI', async () => {
     const d: OpsDiagnoser = { diagnose: async () => { throw new Error('vertex 503'); } };
     const { svc, repo } = build({ mode: 'observe', contracts: [contract({ probe: scripted('RED') })], diagnoser: d });
-    const s = await svc.pass(T0);
+    const s = await run(svc, T0);
     expect(s.errors).toEqual([]);
     expect(repo.incidents[0].diagnosisStatus).toBe('PENDING_AI');
   });
@@ -259,8 +392,8 @@ describe('OpsLoopService — diagnosis', () => {
   it('CODE_FIX → status CODE_FIX with codeFix stored; not re-diagnosed', async () => {
     const d = diagnoserOf({ cause: 'bug', confidence: 0.8, evidence: ['e'], action: 'CODE_FIX', codeFix: { summary: 'fix it', files: ['a.ts'] } });
     const { svc, repo } = build({ mode: 'observe', contracts: [contract({ probe: scripted('RED') })], diagnoser: d });
-    await svc.pass(T0);
-    await svc.pass(min(5));
+    await run(svc, T0);
+    await run(svc, min(5));
     expect(repo.incidents[0]).toMatchObject({ status: 'CODE_FIX', codeFix: { summary: 'fix it', files: ['a.ts'] }, diagnosisStatus: 'DONE' });
     expect(d.diagnose).toHaveBeenCalledTimes(1);
   });
@@ -268,15 +401,25 @@ describe('OpsLoopService — diagnosis', () => {
   it('OWNER_ACTION → status OWNER_ACTION with the owner note', async () => {
     const d = diagnoserOf({ cause: 'margin', confidence: 0.9, evidence: [], action: 'OWNER_ACTION', ownerAction: 'free margin' });
     const { svc, repo } = build({ mode: 'observe', contracts: [contract({ probe: scripted('RED') })], diagnoser: d });
-    await svc.pass(T0);
+    await run(svc, T0);
     expect(repo.incidents[0]).toMatchObject({ status: 'OWNER_ACTION', ownerNote: 'free margin' });
+  });
+
+  it('NO_ACTION → stays DIAGNOSING with the diagnosis stored, not re-diagnosed, closes on two greens', async () => {
+    const d = diagnoserOf({ cause: 'transient', confidence: 0.6, evidence: [], action: 'NO_ACTION', reason: 'blip' });
+    const { svc, repo } = build({ mode: 'observe', contracts: [contract({ probe: scripted('RED', 'RED', 'GREEN', 'GREEN') })], diagnoser: d });
+    for (const m of [0, 5]) await run(svc, min(m));
+    expect(repo.incidents[0]).toMatchObject({ status: 'DIAGNOSING', diagnosisStatus: 'DONE', diagnosis: { action: 'NO_ACTION' } });
+    expect(d.diagnose).toHaveBeenCalledTimes(1);
+    for (const m of [10, 15]) await run(svc, min(m));
+    expect(repo.incidents[0].status).toBe('RESOLVED');
   });
 
   it('RUNTIME_REPAIR with an id not on the allowlist is refused → OWNER_ACTION, repair never run', async () => {
     const a = repairOf('reseed-levels');
-    const d = diagnoserOf({ cause: 'x', confidence: 0.5, evidence: [], action: 'RUNTIME_REPAIR', repairId: 'restart-api' });
-    const { svc, repo } = build({ contracts: [contract({ probe: scripted('RED') })], repairs: [a], diagnoser: d });
-    await svc.pass(T0);
+    const { svc, repo } = build({ contracts: [contract({ probe: scripted('RED') })], repairs: [a], diagnoser: diagnoserOf(aiRepair('restart-api')) });
+    await run(svc, T0);
+    await run(svc, min(5));
     expect(a.run).not.toHaveBeenCalled();
     expect(repo.incidents[0].status).toBe('OWNER_ACTION');
     expect(repo.incidents[0].ownerNote).toContain('not on the allowlist');
@@ -285,39 +428,110 @@ describe('OpsLoopService — diagnosis', () => {
 
   it('RUNTIME_REPAIR on the allowlist (mode on) runs once; GREEN → REPAIRED', async () => {
     const a = repairOf('reconnect-telegram-reader');
-    const d = diagnoserOf({ cause: 'reader dropped', confidence: 0.9, evidence: [], action: 'RUNTIME_REPAIR', repairId: a.id });
-    const { svc, repo } = build({ contracts: [contract({ probe: scripted('RED', 'GREEN') })], repairs: [a], diagnoser: d });
-    await svc.pass(T0);
+    const { svc, repo } = build({ contracts: [contract({ probe: scripted('RED', 'RED', 'GREEN') })], repairs: [a], diagnoser: diagnoserOf(aiRepair(a.id)) });
+    await run(svc, T0);
+    await run(svc, min(5));
     expect(a.run).toHaveBeenCalledTimes(1);
     expect(repo.incidents[0].status).toBe('REPAIRED');
   });
 
-  it('RUNTIME_REPAIR that does not help → OWNER_ACTION, not run again next pass', async () => {
+  it('RUNTIME_REPAIR that ran and did not help → OWNER_ACTION, not run again', async () => {
     const a = repairOf('reconnect-telegram-reader');
-    const d = diagnoserOf({ cause: 'reader dropped', confidence: 0.9, evidence: [], action: 'RUNTIME_REPAIR', repairId: a.id });
-    const { svc, repo } = build({ contracts: [contract({ probe: scripted('RED') })], repairs: [a], diagnoser: d });
-    await svc.pass(T0);
-    await svc.pass(min(5));
+    const { svc, repo } = build({ contracts: [contract({ probe: scripted('RED') })], repairs: [a], diagnoser: diagnoserOf(aiRepair(a.id)) });
+    for (const m of [0, 5, 10]) await run(svc, min(m));
     expect(a.run).toHaveBeenCalledTimes(1);
     expect(repo.incidents[0].status).toBe('OWNER_ACTION');
   });
+
+  it('I3: an AI repair SKIPPED by its guard stays pending (DIAGNOSING) and is retried; limit spent → OWNER_ACTION', async () => {
+    const a = repairOf('reconnect-telegram-reader', 'SKIPPED', 1);
+    const repo = fakeRepo();
+    const { svc } = build({ repo, contracts: [contract({ probe: scripted('RED') })], repairs: [a], diagnoser: diagnoserOf(aiRepair(a.id)) });
+    await run(svc, T0); // diagnosis lands → repair pending
+    await run(svc, min(5)); // skipped by guard
+    expect(repo.incidents[0].status).toBe('DIAGNOSING');
+    await run(svc, min(10)); // retried
+    expect(a.run).toHaveBeenCalledTimes(2);
+    expect(repo.incidents[0].status).toBe('DIAGNOSING');
+    // another incident spent today's limit for this repair
+    repo.actions.push({ id: 'x', incidentId: 'other', repairId: a.id, at: min(11), outcome: 'DONE', detail: {} });
+    await run(svc, min(15));
+    expect(repo.incidents[0].status).toBe('OWNER_ACTION');
+    expect(repo.incidents[0].ownerNote).toContain('limit');
+  });
+
+  it('M3: red again < 30 min after a resolve opens a NEW incident that reuses a < 6 h diagnosis (no AI call)', async () => {
+    const repo = fakeRepo();
+    const prev: OpsIncident = {
+      id: 'old', contractId: 'c1', severity: 'DATA', status: 'RESOLVED', openedAt: min(-60), closedAt: min(-10), lastRedAt: min(-20), lastPagedAt: null,
+      greenStreak: 2, numbers: {}, diagnosis: { cause: 'bug', confidence: 0.8, evidence: [], action: 'CODE_FIX', codeFix: { summary: 's', files: ['f.ts'] } },
+      diagnosisStatus: 'DONE', codeFix: { summary: 's', files: ['f.ts'] }, prUrl: null, prState: null, ownerNote: null,
+    };
+    repo.incidents.push(prev);
+    const d = diagnoserOf('PENDING_AI');
+    const { svc } = build({ repo, mode: 'observe', contracts: [contract({ probe: scripted('RED') })], diagnoser: d });
+    await run(svc, T0);
+    expect(repo.incidents).toHaveLength(2);
+    expect(repo.incidents[0].status).toBe('RESOLVED');
+    expect(repo.incidents[1]).toMatchObject({ status: 'CODE_FIX', diagnosisStatus: 'DONE', codeFix: { summary: 's', files: ['f.ts'] } });
+    expect(d.diagnose).not.toHaveBeenCalled();
+  });
+
+  it('M3: a resolve older than 30 min gets a fresh diagnosis', async () => {
+    const repo = fakeRepo();
+    repo.incidents.push({
+      id: 'old', contractId: 'c1', severity: 'DATA', status: 'RESOLVED', openedAt: min(-120), closedAt: min(-40), lastRedAt: min(-50), lastPagedAt: null,
+      greenStreak: 2, numbers: {}, diagnosis: { cause: 'bug', confidence: 0.8, evidence: [], action: 'CODE_FIX' }, diagnosisStatus: 'DONE',
+      codeFix: null, prUrl: null, prState: null, ownerNote: null,
+    });
+    const d = diagnoserOf('PENDING_AI');
+    const { svc } = build({ repo, mode: 'observe', contracts: [contract({ probe: scripted('RED') })], diagnoser: d });
+    await run(svc, T0);
+    expect(d.diagnose).toHaveBeenCalledTimes(1);
+  });
 });
 
-describe('OpsLoopService — mode, heartbeat, cadence', () => {
+describe('mode, heartbeat, cadence, robustness', () => {
   it('mode off: no pass, no probe, no heartbeat', async () => {
     const probe = scripted('RED');
     const { svc, repo } = build({ mode: 'off', contracts: [contract({ probe })] });
-    const s = await svc.pass(T0);
+    const s = await run(svc, T0);
     await svc.tick();
     expect(s.ran).toBe(false);
     expect(probe).not.toHaveBeenCalled();
     expect(repo.beat).not.toHaveBeenCalled();
   });
 
+  it('re-entrancy: two concurrent pass() calls → only one runs', async () => {
+    const probe = scripted('GREEN');
+    const { svc } = build({ mode: 'observe', contracts: [contract({ probe })] });
+    const [a, b] = await Promise.all([svc.pass(T0), svc.pass(T0)]);
+    expect([a.ran, b.ran].filter(Boolean)).toHaveLength(1);
+    expect(probe).toHaveBeenCalledTimes(1);
+  });
+
+  it('a throwing updateIncident for one contract does not stop the next; heartbeat carries lastError', async () => {
+    const repo = fakeRepo();
+    const a = contract({ id: 'a', probe: scripted('RED') });
+    const b = contract({ id: 'b', probe: scripted('RED') });
+    const { svc } = build({ repo, mode: 'observe', contracts: [a, b] });
+    const real = repo.updateIncident.getMockImplementation()!;
+    repo.updateIncident.mockImplementation(async (id: string, patch: any) => {
+      const row = repo.incidents.find((i) => i.id === id)!;
+      if (row.contractId === 'a') throw new Error('db hiccup');
+      return real(id, patch);
+    });
+    repo.openIncident.mockImplementationOnce(async () => { throw new Error('db hiccup'); });
+    const s = await run(svc, T0);
+    expect(s.errors.join()).toContain('a: db hiccup');
+    expect(repo.incidents.find((i) => i.contractId === 'b')).toBeDefined();
+    expect(repo.beats[0].lastError).toContain('a: db hiccup');
+  });
+
   it('writes the heartbeat, prunes and asks for the digest every pass', async () => {
     const { svc, repo, notify } = build({ mode: 'observe', contracts: [contract()] });
-    await svc.pass(T0);
-    await svc.pass(min(5));
+    await run(svc, T0);
+    await run(svc, min(5));
     expect(repo.beats).toEqual([{ passCount: 1, lastError: undefined }, { passCount: 2, lastError: undefined }]);
     expect(repo.pruneChecks).toHaveBeenCalledTimes(2);
     expect(notify.digest).toHaveBeenCalledTimes(2);
@@ -326,24 +540,23 @@ describe('OpsLoopService — mode, heartbeat, cadence', () => {
   it('a pass is due every 5 min while a venue is open, every 30 min otherwise', async () => {
     const { svc } = build({ mode: 'observe', contracts: [] });
     expect(svc.isDue(T0)).toBe(true);
-    await svc.pass(T0); // Mon 11:00 IST — NSE open
+    await run(svc, T0); // Mon 11:00 IST — NSE open
     expect(svc.isDue(min(4))).toBe(false);
     expect(svc.isDue(min(5))).toBe(true);
     const sun = new Date('2026-11-29T05:30:00.000Z'); // Sunday 11:00 IST — all closed
-    await svc.pass(sun);
+    await run(svc, sun);
     expect(svc.isDue(new Date(sun.getTime() + 10 * 60_000))).toBe(false);
     expect(svc.isDue(new Date(sun.getTime() + 30 * 60_000))).toBe(true);
   });
-});
 
-describe('OpsNotifyService wiring with the loop', () => {
   it('digest is sent once per slot even with two passes in the slot', async () => {
     const repo = fakeRepo();
     const notify = new OpsNotifyService(repo as never);
+    notify.env = { TELEGRAM_ALERT_BOT_TOKEN: 't', TELEGRAM_ALERT_CHAT_ID: 'c' };
     const svc = new OpsLoopService(repo as never, notify, {} as never, 'observe', [contract()], [], undefined);
     const at0815 = new Date('2026-11-30T02:45:00.000Z'); // 08:15 IST
-    await svc.pass(at0815);
-    await svc.pass(new Date(at0815.getTime() + 30 * 60_000));
+    await run(svc, at0815);
+    await run(svc, new Date(at0815.getTime() + 30 * 60_000));
     const digests = (sendOpsAlert as jest.Mock).mock.calls.filter(([k]) => String(k).startsWith('ops-manager:digest:'));
     expect(digests).toHaveLength(1);
     expect(digests[0][0]).toBe('ops-manager:digest:2026-11-30-0815');

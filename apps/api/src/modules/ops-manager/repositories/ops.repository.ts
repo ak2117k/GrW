@@ -146,6 +146,16 @@ export class OpsRepository {
     return rows.map(toIncident);
   }
 
+  /** REPAIRED / RESOLVED incidents closed at or after `since` (by closed_at), newest opened first. For the digest. */
+  async listClosedSince(since: Date, limit = 50): Promise<OpsIncident[]> {
+    const rows = await this.db.opsIncident.findMany({
+      where: { status: { in: ['REPAIRED', 'RESOLVED'] }, closedAt: { gte: since } },
+      orderBy: { openedAt: 'desc' },
+      take: limit,
+    });
+    return rows.map(toIncident);
+  }
+
   async recordAction(input: OpsActionInput): Promise<OpsAction> {
     const r = await this.db.opsAction.create({
       data: { incidentId: input.incidentId ?? null, repairId: input.repairId, at: input.at, outcome: input.outcome, detail: json(input.detail ?? {}) },

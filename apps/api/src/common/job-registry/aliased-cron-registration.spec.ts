@@ -31,13 +31,13 @@ function bare<T>(cls: Type<T>): T {
 
 /** Every @Cron method on the class, with the decorator's options. */
 function cronMethods(cls: Type<unknown>): Array<{ method: string; name?: string }> {
-  return Object.getOwnPropertyNames(cls.prototype)
-    .map((method) => {
-      const fn: unknown = Object.getOwnPropertyDescriptor(cls.prototype, method)?.value; // value only: never run a getter
-      const opts = typeof fn === 'function' ? (Reflect.getMetadata(SCHEDULE_CRON_OPTIONS, fn) as { name?: string } | undefined) : undefined;
-      return opts ? { method, name: opts.name } : null;
-    })
-    .filter((x): x is { method: string; name?: string } => x !== null);
+  const out: Array<{ method: string; name?: string }> = [];
+  for (const method of Object.getOwnPropertyNames(cls.prototype)) {
+    const fn: unknown = Object.getOwnPropertyDescriptor(cls.prototype, method)?.value; // value only: never run a getter
+    const opts = typeof fn === 'function' ? (Reflect.getMetadata(SCHEDULE_CRON_OPTIONS, fn) as { name?: string } | undefined) : undefined;
+    if (opts) out.push({ method, name: opts.name });
+  }
+  return out;
 }
 
 async function cronCount(cls: Type<unknown>, aliases: symbol[]): Promise<{ count: number; names: string[] }> {

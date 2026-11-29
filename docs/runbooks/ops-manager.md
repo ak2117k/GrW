@@ -11,15 +11,19 @@ a severity and an ordered list of allowlisted repairs. The registry is `HEALTH_C
 
 A pass runs every 5 min while any venue (NSE / BSE / MCX) is open and every 30 min otherwise.
 
-1. **Phase 1, every contract.** Each probe gets a 5 s budget. One `ops_checks` row is written per contract. A red
+1. **Phase 1, every contract.** Probes run 4 at a time; each gets a 5 s budget from when it starts. One `ops_checks` row is written per contract. A red
    contract opens or updates its one open `ops_incidents` row. Two green passes in a row close it as `RESOLVED`.
    TRADING incidents page Telegram straight away, then again at most every `realertMin` (TRADING 30 min, DATA
-   120 min, HYGIENE 720 min). The `ops_heartbeat` row is written at the end of this phase.
+   120 min, HYGIENE 720 min). The `ops_heartbeat` row is written at the end of this phase, and again on every
+   30 s tick when no pass is due and none is running (so it stays fresh off-session; a hung pass lets it go stale).
+   In the first 10 min after the API starts, the TRADING freshness contracts (candles-1m-fresh, telegram reader,
+   desk-run-recent, sentinel cadence) are GREEN with the note "boot grace".
 2. **Phase 2, red incidents only.**
    - In mode `on`, the contract's repairs run in order. Each re-probes afterwards, and a green re-probe closes the
      incident as `REPAIRED`. Every run is one `ops_actions` row. Only the loop writes ops_actions; repairs only read it.
-   - If the contract is still red, the incident goes to `DIAGNOSING`. One AI diagnosis is started, with a cap of 40
-     a day; the calls are recorded in `ai_calls` with job `ops.diagnose`.
+   - If the contract is still red, the incident goes to `DIAGNOSING`. One AI diagnosis is started (at most 2 in flight
+     across all incidents; the rest wait for a later pass), with a cap of 40 a day (a busy / queue-wait refusal does
+     not count); the calls are recorded in `ai_calls` with job `ops.diagnose`.
    - The diagnosis ends in one of these actions:
      - `CODE_FIX`: the incident goes on the code-fix queue.
      - `OWNER_ACTION`: you have to act.
@@ -130,7 +134,8 @@ Free disk was about 3.5 GB at the last check, so a disk page may come soon after
 its job.
 
 **Telegram alerts must be configured** (`TELEGRAM_ALERT_BOT_TOKEN` / `TELEGRAM_ALERT_CHAT_ID`) in api.env for pages and
-digests, and in ops.env for the watchdog. If they are unset, every send is recorded as not sent and dropped.
+digests, and in ops.env for the watchdog. If they are unset, every send is recorded as not sent and dropped; the API logs one boot warning, pages are still
+stamped (no retry storm) and `ops_heartbeat.last_error` carries `telegramConfigured:false`.
 
 ## 6. Known gaps and first-day REDs (expected, not regressions)
 

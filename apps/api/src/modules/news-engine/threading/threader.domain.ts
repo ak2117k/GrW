@@ -3,17 +3,24 @@
  *
  * An article joins a thread when (1) its claim key equals the thread's, else (2) its title is trigram-similar
  * (pg_trgm similarity ≥ 0.45) to the thread's title and the kinds match — in both cases only while the thread is
- * open: up to its linked event + settle window, else 21 days after its last story. Otherwise it starts a new thread.
+ * open: up to its linked event + settle window (domain/settle.ts), else 21 days after its last story. Otherwise it
+ * starts a new thread.
  *
- * Claim key = SUBJECT|EVENT|STANCE (e.g. RBI|RBI_MPC-20261204|HIKE). The model's free-text EVENT label is replaced by
- * the linked market_events row (kind + IST date) when one is found, and STANCE synonyms fold to one word, so the same
- * claim keyed on different days by the model ("DEC-MPC", "DECEMBER-POLICY"; "RAISE", "50BPS-HIKE") lands together.
+ * Claim key = SUBJECT|EVENT|STANCE (e.g. RBI|RBI_MPC-20261204|HIKE). When the claim is linked to a market_events row:
+ *  - a POLICY-RATE claim (topic repo / policy rate / MPC / FOMC) has its EVENT replaced by the event (kind + IST
+ *    date): SUBJECT|EVENTREF|STANCE — so "DEC-MPC" / "DECEMBER-POLICY" worded on different days land together;
+ *  - any other topic keeps it: SUBJECT|EVENTREF|TOPIC|STANCE (an RBI inflation-forecast raise or a CRR step linked to
+ *    the same MPC is NOT the repo-hike claim).
+ * STANCE folds only when it is one synonym token or `<n>BPS-<token>` (RAISE, 50BPS-HIKE → HIKE); a compound with a
+ * negation or HOLD/PAUSE (NO-HIKE, HIKE-UNLIKELY, HAWKISH-HOLD) is kept as-is. SUBJECT aliases fold (RESERVE-BANK → RBI).
  */
+import type { SessionClock } from '../../market-hub/session-clock';
 import type { NewsKind, NewsSourceType, NewsThreadRow } from '../domain/news-engine.types';
+import { settleEndOf } from '../domain/settle';
 
 // ─── Constants ────────────────────────────────────────────────────────────────────────────────────────────────
 
-/** Articles enter threading only with news_ai_reads.importance ≥ this (or a regulator/exchange source). */
+/** Articles enter threading only with news_ai_reads.importance ≥ this — every source type, regulators included. */
 export const THREAD_MIN_IMPORTANCE = 40;
 /** Trigram title similarity needed to join a thread without the same claim key. */
 export const THREAD_TITLE_SIMILARITY = 0.45;
@@ -34,8 +41,6 @@ export const FALLBACK_KEY_PREFIX = 'FALLBACK';
 
 const SEGMENT_MAX = 40;
 const IST_OFFSET_MS = 330 * 60_000;
-/** NSE session close, minutes after IST midnight. */
-const SESSION_CLOSE_MIN = 15 * 60 + 30;
 
 /** Event kinds the claim may name (market_events.kind values + budget). */
 export const CLAIM_EVENT_KINDS = [
@@ -52,8 +57,6 @@ export const CLAIM_EVENT_KINDS = [
   'board_meeting',
   'us_election',
 ] as const;
-/** Settle = +2 h after these; every other kind settles at the close of the next trading day. */
-const HOUR_SETTLE_KINDS = new Set(['india_cpi', 'us_cpi', 'us_nfp', 'eia_petroleum', 'eia_natgas']);
 /** market_events.key of these is the company symbol: link only when the claim's SUBJECT is that symbol. */
 const COMPANY_EVENT_KINDS = new Set(['results', 'board_meeting', 'split', 'bonus', 'dividend']);
 
@@ -71,11 +74,27 @@ const STANCE_SYNONYMS: Record<string, string> = {
   LOWER: 'CUT',
   REDUCE: 'CUT',
   DOVISH: 'CUT',
+  EASE: 'CUT',
+  EASING: 'CUT',
   HOLD: 'HOLD',
   PAUSE: 'HOLD',
   UNCHANGED: 'HOLD',
   STEADY: 'HOLD',
 };
+
+const SUBJECT_ALIASES: Record<string, string> = {
+  'RESERVE-BANK': 'RBI',
+  'RESERVE-BANK-OF-INDIA': 'RBI',
+  'THE-RBI': 'RBI',
+  'FEDERAL-RESERVE': 'FED',
+  'US-FED': 'FED',
+  'US-FEDERAL-RESERVE': 'FED',
+};
+
+/** A topic about the policy rate itself. */
+const POLICY_TOPICS = new Set(['POLICY-RATE', 'POLICY-RATES', 'RATE', 'RATES', 'INTEREST-RATE', 'INTEREST-RATES', 'MONETARY-POLICY', 'POLICY', 'FED-FUNDS', 'FED-FUNDS-RATE']);
+const POLICY_TOKENS = new Set(['REPO', 'MPC', 'FOMC']);
+const EVENT_REF_RE = /^[A-Z_]+-\d{8}$/;
 
 // ─── Shapes ───────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -95,12 +114,14 @@ export interface ThreadArticle {
   sourceType: NewsSourceType | null;
 }
 
-/** The claim of one article. key = SUBJECT|EVENT|STANCE. */
+/** The claim of one article. key = SUBJECT|EVENT|STANCE (or SUBJECT|EVENTREF|TOPIC|STANCE once canonical). */
 export interface ClaimKey {
   key: string;
   kind: NewsKind;
   /** The market_events kind the claim is about, or null. */
   eventKind: string | null;
+  /** What about the subject (POLICY-RATE, INFLATION-FORECAST, CRR, …); absent = the EVENT label is the topic. */
+  topic?: string | null;
 }
 
 /** A market_events row threading can link to. */
@@ -136,8 +157,8 @@ export function trigramSimilarity(a: string, b: string): number {
 
 // ─── Claim keys ───────────────────────────────────────────────────────────────────────────────────────────────
 
-const segment = (s: string): string =>
-  s
+export const segment = (s: string): string =>
+  String(s ?? '')
     .trim()
     .toUpperCase()
     .replace(/[^A-Z0-9_]+/g, '-')
@@ -145,10 +166,10 @@ const segment = (s: string): string =>
     .replace(/^-|-$/g, '')
     .slice(0, SEGMENT_MAX);
 
-/** SUBJECT|EVENT|STANCE upper-cased with safe characters; null unless exactly three non-empty segments. */
+/** 3 or 4 '|'-separated segments, upper-cased with safe characters; null for any other shape or an empty segment. */
 export function normalizeClaimKey(raw: string): string | null {
   const parts = String(raw ?? '').split('|');
-  if (parts.length !== 3) return null;
+  if (parts.length !== 3 && parts.length !== 4) return null;
   const segs = parts.map(segment);
   return segs.every((s) => s.length > 0) ? segs.join('|') : null;
 }
@@ -164,20 +185,41 @@ export function eventRef(e: Pick<LinkableEvent, 'kind' | 'startsAt'>): string {
   return `${segment(e.kind)}-${istDate(e.startsAt)}`;
 }
 
-function canonicalStance(stance: string): string {
-  for (const tok of stance.split('-')) {
-    const s = STANCE_SYNONYMS[tok];
-    if (s) return s;
-  }
+/** One synonym token, or `<n>BPS-<token>`, folds; every compound (NO-HIKE, HIKE-UNLIKELY, HAWKISH-HOLD) is kept. */
+export function canonicalStance(stance: string): string {
+  const single = STANCE_SYNONYMS[stance];
+  if (single) return single;
+  const m = /^\d+(?:-\d+)?BPS-([A-Z]+)$/.exec(stance);
+  if (m && STANCE_SYNONYMS[m[1]]) return STANCE_SYNONYMS[m[1]];
   return stance;
 }
 
-/** Normalized key with stance synonyms folded and, when an event is linked, its EVENT segment = eventRef. */
-export function canonicalClaimKey(raw: string, event: Pick<LinkableEvent, 'kind' | 'startsAt'> | null): string | null {
+export function canonicalSubject(subject: string): string {
+  return SUBJECT_ALIASES[subject] ?? subject;
+}
+
+/** A topic about the policy rate itself (repo / policy rate / MPC / FOMC). */
+export function isPolicyRateTopic(topic: string): boolean {
+  const t = segment(topic);
+  return POLICY_TOPICS.has(t) || t.split('-').some((tok) => POLICY_TOKENS.has(tok));
+}
+
+/**
+ * The canonical key. Subject aliases and stance synonyms fold. With a linked event: a policy-rate topic →
+ * SUBJECT|EVENTREF|STANCE, any other topic → SUBJECT|EVENTREF|TOPIC|STANCE. The topic is `topic`, else the key's own
+ * TOPIC segment, else its EVENT label; a key already carrying an EVENTREF in 3 segments is a policy-rate key.
+ */
+export function canonicalClaimKey(raw: string, event: Pick<LinkableEvent, 'kind' | 'startsAt'> | null, topic?: string | null): string | null {
   const k = normalizeClaimKey(raw);
   if (!k || isFallbackKey(k)) return k;
-  const [subject, ev, stance] = k.split('|');
-  return [subject, event ? eventRef(event) : ev, canonicalStance(stance)].join('|');
+  const segs = k.split('|');
+  const subject = canonicalSubject(segs[0]);
+  const stance = canonicalStance(segs[segs.length - 1]);
+  const ev = segs[1];
+  const ownTopic = segs.length === 4 ? segs[2] : EVENT_REF_RE.test(ev) ? 'POLICY-RATE' : ev;
+  const t = topic && segment(topic) ? segment(topic) : ownTopic;
+  if (!event) return segs.length === 4 ? [subject, ev, segs[2], stance].join('|') : [subject, ev, stance].join('|');
+  return isPolicyRateTopic(t) ? [subject, eventRef(event), stance].join('|') : [subject, eventRef(event), t, stance].join('|');
 }
 
 const KIND_RULES: Array<[NewsKind, RegExp]> = [
@@ -204,8 +246,8 @@ export function fallbackClaim(a: Pick<ThreadArticle, 'id' | 'title'>): ClaimKey 
 
 // ─── Eligibility, windows, events ─────────────────────────────────────────────────────────────────────────────
 
-export function eligibleForThreading(a: Pick<ThreadArticle, 'importance' | 'sourceType'>): boolean {
-  if (a.sourceType === 'regulator' || a.sourceType === 'exchange') return true;
+/** importance ≥ 40 (owner ruling 2026-11-29: regulator/exchange sources need it too). */
+export function eligibleForThreading(a: Pick<ThreadArticle, 'importance'>): boolean {
   return a.importance !== null && a.importance >= THREAD_MIN_IMPORTANCE;
 }
 
@@ -217,32 +259,18 @@ export function threadOpenAt(t: Pick<NewsThreadRow, 'status' | 'horizonEnd' | 'l
 }
 
 /**
- * End of an event's settle window: CPI / NFP / EIA +2 h; everything else (MPC, FOMC, budget, results, …) the session
- * close (15:30 IST) of the next weekday after the event. Exchange holidays are not skipped here — that only makes the
- * joining window a day short around a holiday; grading uses the trading calendar (Task 6).
+ * The event the claim is about: the earliest event of claim.eventKind that starts AFTER the article was published and
+ * within 90 days. A post-event report — published at/after an event of that kind and before its settle end — links to
+ * nothing (never to the meeting it reports on, never to the next one). Company events (results, board meetings, …)
+ * also need key = the claim's SUBJECT. `events` should include the recent past (a week back) for that check.
  */
-export function settleEndOf(eventKind: string, startsAt: Date): Date {
-  if (HOUR_SETTLE_KINDS.has(eventKind)) return new Date(startsAt.getTime() + 2 * 3_600_000);
-  const ist = new Date(startsAt.getTime() + IST_OFFSET_MS);
-  const day = new Date(Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate()));
-  do day.setUTCDate(day.getUTCDate() + 1);
-  while (day.getUTCDay() === 0 || day.getUTCDay() === 6);
-  return new Date(day.getTime() + SESSION_CLOSE_MIN * 60_000 - IST_OFFSET_MS);
-}
-
-/**
- * The event the claim is about: the earliest event of claim.eventKind whose settle window has not ended at `at` and
- * that starts within 90 days. Company events (results, board meetings, …) also need key = the claim's SUBJECT.
- */
-export function pickEvent(c: ClaimKey, events: LinkableEvent[], at: Date): LinkableEvent | null {
+export function pickEvent(c: ClaimKey, events: LinkableEvent[], at: Date, clock?: SessionClock): LinkableEvent | null {
   if (!c.eventKind) return null;
-  const subject = c.key.split('|')[0];
+  const subject = canonicalSubject(c.key.split('|')[0]);
   const t = at.getTime();
-  const ok = events
-    .filter((e) => e.kind === c.eventKind)
-    .filter((e) => !COMPANY_EVENT_KINDS.has(e.kind) || segment(e.key) === subject)
-    .filter((e) => settleEndOf(e.kind, e.startsAt).getTime() >= t && e.startsAt.getTime() - t <= EVENT_LOOKAHEAD_MS)
-    .sort((a, b) => a.startsAt.getTime() - b.startsAt.getTime());
+  const mine = events.filter((e) => e.kind === c.eventKind).filter((e) => !COMPANY_EVENT_KINDS.has(e.kind) || segment(e.key) === subject);
+  if (mine.some((e) => e.startsAt.getTime() <= t && settleEndOf(e.kind, e.startsAt, clock).getTime() >= t)) return null;
+  const ok = mine.filter((e) => e.startsAt.getTime() > t && e.startsAt.getTime() - t <= EVENT_LOOKAHEAD_MS).sort((a, b) => a.startsAt.getTime() - b.startsAt.getTime());
   return ok[0] ?? null;
 }
 

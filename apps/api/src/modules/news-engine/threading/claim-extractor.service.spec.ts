@@ -19,7 +19,7 @@ jest.mock('../../ai-gateway/audit/recorded-transport', () => ({
 }));
 
 const okReply = (o: Record<string, unknown> = {}) => ({
-  content: [{ type: 'text', text: JSON.stringify({ existingKey: null, subject: 'RBI', event: 'DEC-MPC', stance: 'HIKE', kind: 'rates', eventKind: 'rbi_mpc', ...o }) }],
+  content: [{ type: 'text', text: JSON.stringify({ existingKey: null, subject: 'RBI', event: 'DEC-MPC', topic: 'POLICY-RATE', stance: 'HIKE', kind: 'rates', eventKind: 'rbi_mpc', ...o }) }],
   stop_reason: 'end_turn',
 });
 
@@ -54,7 +54,7 @@ describe('ClaimExtractorService (fake transport, no real AI)', () => {
   it('job news.claim, Haiku, effort low, json_schema output; returns the claim key', async () => {
     create.mockResolvedValue(okReply());
     const { s, count } = svc();
-    await expect(s.claimKey(article)).resolves.toEqual({ key: 'RBI|DEC-MPC|HIKE', kind: 'rates', eventKind: 'rbi_mpc' });
+    await expect(s.claimKey(article)).resolves.toEqual({ key: 'RBI|DEC-MPC|HIKE', kind: 'rates', eventKind: 'rbi_mpc', topic: 'POLICY-RATE' });
     const req = create.mock.calls[0][0];
     expect(req.model).toBe('claude-haiku-5-5');
     expect(req.output_config).toEqual({ effort: 'low', format: { type: 'json_schema', schema: NEWS_CLAIM_SCHEMA } });

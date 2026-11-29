@@ -16,6 +16,11 @@ function fakeRepo(sources: NewsSourceRow[] = []) {
   const repo = {
     listSources: async () => sources,
     sourceByName: async (name: string) => sources.find((s) => s.name === name) ?? null,
+    upsertSource: async (i: { name: string; host?: string | null; type: NewsSourceRow['type'] }) => {
+      const s: NewsSourceRow = { id: `src-${sources.length + 1}`, name: i.name, host: i.host ?? null, type: i.type, reliability: 0.5, graded: 0, updatedAt: new Date(0) };
+      sources.push(s);
+      return s;
+    },
     listThreads: async (f: { status?: string; limit?: number } = {}) =>
       threads
         .filter((t) => !f.status || t.status === f.status)
@@ -65,10 +70,9 @@ function fakeStore(articles: FixtureArticle[], members: NewsThreadMemberRow[]): 
   }));
   const unthreaded = (since: Date) => rows.filter((r) => r.fetchedAt >= since && r.fetchedAt <= clock.now && !members.some((m) => m.articleId === r.id));
   return {
-    unthreadedSources: async (since) => [...new Set(unthreaded(since).map((r) => r.source))],
-    candidates: async (since, min, official, limit) =>
+    candidates: async (since, min, limit) =>
       unthreaded(since)
-        .filter((r) => (r.importance ?? -1) >= min || official.includes(r.source))
+        .filter((r) => r.importance !== null && r.importance >= min)
         .sort((a, b) => a.publishedAt.getTime() - b.publishedAt.getTime())
         .slice(0, limit),
     articleTexts: async (ids) => rows.filter((r) => ids.includes(r.id)).map((r) => ({ id: r.id, title: r.title, summary: r.summary })),
@@ -81,16 +85,18 @@ function fakeStore(articles: FixtureArticle[], members: NewsThreadMemberRow[]): 
 
 /** The claims a model plausibly returns: the same claim worded differently on different days. */
 const HIKE_CLAIMS: Record<string, ClaimKey> = {
-  cmvj62ikm019tut01ggcfftnm: { key: 'RBI|DEC-MPC|HIKE', kind: 'rates', eventKind: 'rbi_mpc' },
-  cmvjiqzti08pyob011p7iwkev: { key: 'RBI|MPC-MINUTES|RATE-HIKE', kind: 'rates', eventKind: 'rbi_mpc' },
-  cmvq2illj0ed5la01zzc4us5y: { key: 'RBI|DECEMBER-POLICY|50BPS-HIKE', kind: 'rates', eventKind: 'rbi_mpc' },
-  cmwx4bw363z2xlp01l1t764n2: { key: 'RBI|FOOD-INFLATION|HAWKISH', kind: 'inflation', eventKind: 'rbi_mpc' },
+  cmvj62ikm019tut01ggcfftnm: { key: 'RBI|DEC-MPC|HIKE', kind: 'rates', eventKind: 'rbi_mpc', topic: 'POLICY-RATE' },
+  cmvjiqzti08pyob011p7iwkev: { key: 'RBI|MPC-MINUTES|HIKE', kind: 'rates', eventKind: 'rbi_mpc', topic: 'REPO-RATE' },
+  cmvq2illj0ed5la01zzc4us5y: { key: 'RESERVE-BANK|DECEMBER-POLICY|50BPS-HIKE', kind: 'rates', eventKind: 'rbi_mpc', topic: 'POLICY-RATE' },
+  // bonds tumble on RBI's food-inflation warning: the claim is still the hike (kind differs, the key decides)
+  cmwx4bw363z2xlp01l1t764n2: { key: 'RBI|FOOD-INFLATION|HAWKISH', kind: 'inflation', eventKind: 'rbi_mpc', topic: 'POLICY-RATE' },
   // the model reused the key it was offered
-  cmwx4v6lv44jilp01nolp7ic7: { key: 'RBI|RBI_MPC-20261204|HIKE', kind: 'rates', eventKind: 'rbi_mpc' },
-  cmwyy254y030gn401qo5rnvhp: { key: 'RBI|DEC-MPC|HIKE-BETS', kind: 'rates', eventKind: 'rbi_mpc' },
-  cmwzto90i1ocgn401phgay4k2: { key: 'RBI|DEC-POLICY|RAISE', kind: 'rates', eventKind: 'rbi_mpc' },
-  cmx1o487p1rl3tf01rnnfxk3l: { key: 'RBI|DEC-MPC|HIKE', kind: 'rates', eventKind: 'rbi_mpc' },
-  cmwyzb5sr07qtn401ps5b08xw: { key: 'RBI|CRR|EASE', kind: 'rates', eventKind: null },
+  cmwx4v6lv44jilp01nolp7ic7: { key: 'RBI|RBI_MPC-20261204|HIKE', kind: 'rates', eventKind: 'rbi_mpc', topic: null },
+  cmwyy254y030gn401qo5rnvhp: { key: 'RBI|DEC-MPC|HIKE', kind: 'rates', eventKind: 'rbi_mpc', topic: 'MPC' },
+  cmwzto90i1ocgn401phgay4k2: { key: 'RBI|DEC-POLICY|RAISE', kind: 'rates', eventKind: 'rbi_mpc', topic: 'POLICY-RATE' },
+  cmx1o487p1rl3tf01rnnfxk3l: { key: 'RBI|DEC-MPC|HIKE', kind: 'rates', eventKind: 'rbi_mpc', topic: 'POLICY-RATE' },
+  // the CRR step, even when the model ties it to the same MPC, keeps its own topic
+  cmwyzb5sr07qtn401ps5b08xw: { key: 'RBI|CRR|EASE', kind: 'rates', eventKind: 'rbi_mpc', topic: 'CRR' },
 };
 
 function fakeClaims(impl?: (a: ThreadArticle, known: readonly KnownThreadKey[]) => Promise<ClaimKey>) {
@@ -138,7 +144,7 @@ describe('ThreaderService.tick', () => {
     const crr = threadOf(RBI_LIQUIDITY_ARTICLE.id);
     expect(crr).toBeDefined();
     expect(crr).not.toBe(hike.id);
-    expect(threads.find((t) => t.id === crr)!.claimKey).toBe('RBI|CRR|EASE');
+    expect(threads.find((t) => t.id === crr)!.claimKey).toBe('RBI|RBI_MPC-20261204|CRR|CUT');
 
     // importance 20 (stored read): never keyed, never threaded
     expect(claimKey.mock.calls.map((c) => c[0].id)).not.toContain(LOW_IMPORTANCE_ARTICLE.id);
@@ -148,8 +154,59 @@ describe('ThreaderService.tick', () => {
     const offered = claimKey.mock.calls.find((c) => c[0].id === 'cmwx4v6lv44jilp01nolp7ic7')![1];
     expect(offered.map((k) => k.key)).toContain('RBI|RBI_MPC-20261204|HIKE');
 
-    // source registry id on the member
+    // source registry id on the member; unregistered sources are registered (sourceIdFor), never null
     expect(members.find((m) => m.articleId === hikeIds[0])!.sourceId).toBe('src-et');
+    expect(members.every((m) => !!m.sourceId)).toBe(true);
+  });
+
+  it('negated / doubted stances on the same meeting stay out of the hike thread', async () => {
+    const extra: FixtureArticle[] = [
+      { id: 'x-nohike', publishedAt: '2026-11-29T11:00:00Z', source: 'Economic Times', title: 'RBI unlikely to hike in December as growth slows', importance: 60 },
+      { id: 'x-hold', publishedAt: '2026-11-29T11:10:00Z', source: 'Economic Times', title: 'RBI seen holding with a hawkish tone in December', importance: 60 },
+    ];
+    const keyed: Record<string, ClaimKey> = {
+      ...HIKE_CLAIMS,
+      'x-nohike': { key: 'RBI|DEC-MPC|HIKE-UNLIKELY', kind: 'rates', eventKind: 'rbi_mpc', topic: 'POLICY-RATE' },
+      'x-hold': { key: 'RBI|DEC-MPC|HAWKISH-HOLD', kind: 'rates', eventKind: 'rbi_mpc', topic: 'POLICY-RATE' },
+    };
+    const { repo, members } = fakeRepo();
+    const { claims } = fakeClaims(async (a) => keyed[a.id]);
+    const arts = [...RBI_HIKE_ARTICLES, ...extra];
+    await replay(new ThreaderService(repo, claims, fakeStore(arts, members), 'shadow'), arts);
+    const threadOf = (id: string) => members.find((m) => m.articleId === id)?.threadId;
+    const hike = threadOf(RBI_HIKE_ARTICLES[0].id);
+    expect(threadOf('x-nohike')).not.toBe(hike);
+    expect(threadOf('x-hold')).not.toBe(hike);
+    expect(threadOf('x-nohike')).not.toBe(threadOf('x-hold'));
+  });
+
+  it('AI busy: the article waits — no fallback key, even past CLAIM_WAIT_MS', async () => {
+    const one = [RBI_HIKE_ARTICLES[5]];
+    const { repo, members } = fakeRepo();
+    const { claims, claimKey } = fakeClaims(async () => {
+      throw Object.assign(new Error('agent busy'), { name: 'AgentBusyError' });
+    });
+    const r = await replay(new ThreaderService(repo, claims, fakeStore(one, members), 'shadow'), one, 3_600_000);
+    expect(claimKey).toHaveBeenCalledTimes(1);
+    expect(r[0]).toMatchObject({ waiting: 1, fallback: 0 });
+    expect(r[0].providerError).toBeUndefined();
+    expect(members).toHaveLength(0);
+  });
+
+  it('an article published longer ago than a window: no AI call, no thread', async () => {
+    const old: FixtureArticle = { ...RBI_HIKE_ARTICLES[0], id: 'old1' };
+    const { repo, members, threads } = fakeRepo();
+    const { claims, claimKey } = fakeClaims();
+    const store = fakeStore([{ ...old }], members);
+    // fetched late: make it visible now, 30 days after publication
+    clock.now = new Date('2026-11-21T06:17:30Z');
+    const rows = await store.candidates(new Date(0), 40, 20);
+    rows[0].fetchedAt = clock.now;
+    const svc = new ThreaderService(repo, claims, { ...store, candidates: async () => rows }, 'shadow');
+    const r = await svc.tick(clock.now);
+    expect(r).toMatchObject({ stale: 1, created: 0 });
+    expect(claimKey).not.toHaveBeenCalled();
+    expect(threads).toHaveLength(0);
   });
 
   it('without the event link the 31-day gap (26 Oct → 26 Nov) is past the 21-day window: a new thread, the old one closed', async () => {
@@ -195,17 +252,24 @@ describe('ThreaderService.tick', () => {
   it('NEWS_ENGINE=off: nothing runs', async () => {
     const { repo, members } = fakeRepo();
     const { claims, claimKey } = fakeClaims();
-    const r = await new ThreaderService(repo, claims, fakeStore(ALL, members), 'off').tick(new Date('2026-11-29T10:00:00Z'));
+    clock.now = new Date('2026-11-29T10:00:00Z');
+    const r = await new ThreaderService(repo, claims, fakeStore(ALL, members), 'off').tick(clock.now);
     expect(r).toEqual({ ran: false, reason: 'NEWS_ENGINE off' });
     expect(claimKey).not.toHaveBeenCalled();
     expect(members).toHaveLength(0);
   });
 
-  it('a regulator/exchange source is threaded without a read', async () => {
-    const filing: FixtureArticle = { id: 'nse1', publishedAt: '2026-11-27T12:00:00Z', source: 'NSE Announcements', title: 'RELIANCE: Board meeting intimation for fund raising', importance: null as unknown as number };
+  it('regulator/exchange sources need importance >= 40 too (unread or low filings are not threaded)', async () => {
+    const base = { publishedAt: '2026-11-27T12:00:00Z', source: 'NSE Announcements', title: 'RELIANCE: Board meeting intimation for fund raising' };
+    const filings: FixtureArticle[] = [
+      { ...base, id: 'nse-unread', importance: null as unknown as number },
+      { ...base, id: 'nse-low', importance: 25 },
+      { ...base, id: 'nse-ok', importance: 50, title: 'RELIANCE: Board approves Rs 20,000 crore QIP' },
+    ];
     const { repo, members } = fakeRepo();
-    const { claims } = fakeClaims(async () => ({ key: 'RELIANCE|FUND-RAISE|NEUTRAL', kind: 'corporate-action', eventKind: null }));
-    await replay(new ThreaderService(repo, claims, fakeStore([filing], members), 'shadow'), [filing]);
-    expect(members.map((m) => m.articleId)).toEqual(['nse1']);
+    const { claims, claimKey } = fakeClaims(async () => ({ key: 'RELIANCE|FUND-RAISE|NEUTRAL', kind: 'corporate-action', eventKind: null }));
+    await replay(new ThreaderService(repo, claims, fakeStore(filings, members), 'shadow'), [filings[0]]);
+    expect(members.map((m) => m.articleId)).toEqual(['nse-ok']);
+    expect(claimKey.mock.calls.map((c) => c[0].id)).toEqual(['nse-ok']);
   });
 });

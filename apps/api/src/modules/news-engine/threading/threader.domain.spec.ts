@@ -2,12 +2,13 @@ import type { NewsThreadRow } from '../domain/news-engine.types';
 import {
   assignThread,
   canonicalClaimKey,
+  canonicalStance,
   eligibleForThreading,
   fallbackClaim,
   isFallbackKey,
+  isPolicyRateTopic,
   normalizeClaimKey,
   pickEvent,
-  settleEndOf,
   threadOpenAt,
   THREAD_TITLE_SIMILARITY,
   THREAD_WINDOW_MS,
@@ -17,9 +18,12 @@ import {
 } from './threader.domain';
 import { RBI_HIKE_ARTICLES, RBI_LIQUIDITY_ARTICLE, RBI_MPC_EVENTS } from './threader.fixture';
 
+const HIKE_KEY = 'RBI|RBI_MPC-20261204|HIKE';
+const MPC = { id: 'cmvauexmu000aqo01c0fpeuqq', kind: 'rbi_mpc', key: 'IN', startsAt: new Date('2026-12-04T04:30:00Z') };
+
 const thread = (o: Partial<NewsThreadRow> = {}): NewsThreadRow => ({
   id: 't1',
-  claimKey: 'RBI|RBI_MPC-20261204|HIKE',
+  claimKey: HIKE_KEY,
   kind: 'rates',
   title: 'Indian bonds steady after RBI minutes signal more rate hikes',
   status: 'OPEN',
@@ -47,7 +51,7 @@ const claim = (key: string, kind: ClaimKey['kind'] = 'rates', eventKind: string 
 describe('trigramSimilarity (pg_trgm similarity())', () => {
   it('matches pg_trgm on known values', () => {
     expect(trigramSimilarity('word', 'word')).toBe(1);
-    // pg_trgm: similarity('word','two words') = 0.363636 (4 shared of 11)
+    // pg_trgm docs: similarity('word','two words') = 0.363636 (4 shared of 11)
     expect(trigramSimilarity('word', 'two words')).toBeCloseTo(4 / 11, 5);
     expect(trigramSimilarity('', 'x')).toBe(0);
     expect(trigramSimilarity('RBI, hike!', 'rbi hike')).toBe(1);
@@ -60,20 +64,56 @@ describe('trigramSimilarity (pg_trgm similarity())', () => {
 });
 
 describe('claim keys', () => {
-  it('normalizes to SUBJECT|EVENT|STANCE, uppercase, safe characters; rejects other shapes', () => {
+  it('normalizes 3 or 4 segments, uppercase, safe characters; rejects other shapes', () => {
     expect(normalizeClaimKey(' rbi | dec mpc | hike ')).toBe('RBI|DEC-MPC|HIKE');
+    expect(normalizeClaimKey('RBI|RBI_MPC-20261204|CRR|CUT')).toBe('RBI|RBI_MPC-20261204|CRR|CUT');
     expect(normalizeClaimKey('RBI|DEC-MPC')).toBeNull();
     expect(normalizeClaimKey('RBI||HIKE')).toBeNull();
-    expect(normalizeClaimKey('A|B|C|D')).toBeNull();
+    expect(normalizeClaimKey('A|B|C|D|E')).toBeNull();
   });
 
-  it('stance synonyms fold to one word; a linked event replaces the free-text event label', () => {
-    const ev = { id: 'e', kind: 'rbi_mpc', key: 'IN', startsAt: new Date('2026-12-04T04:30:00Z') };
-    expect(canonicalClaimKey('RBI|DEC-MPC|50BPS-HIKE', ev)).toBe('RBI|RBI_MPC-20261204|HIKE');
-    expect(canonicalClaimKey('RBI|DECEMBER-POLICY|RAISE', ev)).toBe('RBI|RBI_MPC-20261204|HIKE');
-    expect(canonicalClaimKey('RBI|MPC-MINUTES|HAWKISH', ev)).toBe('RBI|RBI_MPC-20261204|HIKE');
-    expect(canonicalClaimKey('RBI|CRR|EASE', null)).toBe('RBI|CRR|EASE');
+  it('stance folds only a single synonym token or <n>BPS-<token>', () => {
+    expect(canonicalStance('RAISE')).toBe('HIKE');
+    expect(canonicalStance('50BPS-HIKE')).toBe('HIKE');
+    expect(canonicalStance('25-50BPS-HIKE')).toBe('HIKE');
+    expect(canonicalStance('EASE')).toBe('CUT');
+    expect(canonicalStance('PAUSE')).toBe('HOLD');
+    expect(canonicalStance('NO-HIKE')).toBe('NO-HIKE');
+    expect(canonicalStance('HIKE-UNLIKELY')).toBe('HIKE-UNLIKELY');
+    expect(canonicalStance('HAWKISH-HOLD')).toBe('HAWKISH-HOLD');
+    expect(canonicalStance('LESS-HAWKISH')).toBe('LESS-HAWKISH');
+    expect(canonicalStance('HIKE-RULED-OUT')).toBe('HIKE-RULED-OUT');
+  });
+
+  it('negated stances stay apart from the HIKE key', () => {
+    for (const s of ['NO-HIKE', 'HIKE-UNLIKELY', 'HAWKISH-HOLD']) {
+      expect(canonicalClaimKey(`RBI|DEC-MPC|${s}`, MPC, 'POLICY-RATE')).not.toBe(HIKE_KEY);
+    }
+  });
+
+  it('a policy-rate claim linked to the event: EVENT → event ref; subject aliases fold', () => {
+    expect(canonicalClaimKey('RBI|DEC-MPC|50BPS-HIKE', MPC, 'POLICY-RATE')).toBe(HIKE_KEY);
+    expect(canonicalClaimKey('Reserve Bank|DECEMBER-POLICY|RAISE', MPC, 'REPO-RATE')).toBe(HIKE_KEY);
+    // no topic given: the EVENT label is the topic (MPC → policy rate)
+    expect(canonicalClaimKey('RBI|MPC-MINUTES|HAWKISH', MPC)).toBe(HIKE_KEY);
+    // an already-canonical key stays itself
+    expect(canonicalClaimKey(HIKE_KEY, MPC)).toBe(HIKE_KEY);
     expect(canonicalClaimKey('FED|DEC-FOMC|PAUSE', null)).toBe('FED|DEC-FOMC|HOLD');
+  });
+
+  it('other topics linked to the same MPC keep their topic: inflation-forecast raise, GDP-forecast cut, CRR step', () => {
+    const inflation = canonicalClaimKey('RBI|DEC-MPC|RAISE', MPC, 'INFLATION-FORECAST');
+    const gdp = canonicalClaimKey('RBI|DEC-MPC|CUT', MPC, 'GDP-FORECAST');
+    const crr = canonicalClaimKey('RBI|CRR|EASE', MPC, 'CRR');
+    expect(inflation).toBe('RBI|RBI_MPC-20261204|INFLATION-FORECAST|HIKE');
+    expect(gdp).toBe('RBI|RBI_MPC-20261204|GDP-FORECAST|CUT');
+    expect(crr).toBe('RBI|RBI_MPC-20261204|CRR|CUT');
+    for (const k of [inflation!, gdp!, crr!]) expect(assignThread(article(), claim(k), [thread()])).toBeNull();
+  });
+
+  it('policy-rate topics', () => {
+    for (const t of ['POLICY-RATE', 'REPO', 'REPO-RATE', 'DEC-MPC', 'FOMC', 'RATES', 'fed funds']) expect(isPolicyRateTopic(t)).toBe(true);
+    for (const t of ['INFLATION-FORECAST', 'GDP-FORECAST', 'CRR', 'LIQUIDITY', 'BOND-YIELDS']) expect(isPolicyRateTopic(t)).toBe(false);
   });
 
   it('fallback claims never match by key', () => {
@@ -93,13 +133,13 @@ describe('claim keys', () => {
 });
 
 describe('eligibility', () => {
-  it('importance >= 40, or a regulator/exchange source; < 40 skipped', () => {
+  it('importance >= 40 for every source type (regulator/exchange too); < 40 or unread skipped', () => {
     expect(eligibleForThreading(article({ importance: 40 }))).toBe(true);
     expect(eligibleForThreading(article({ importance: 39 }))).toBe(false);
     expect(eligibleForThreading(article({ importance: null }))).toBe(false);
-    expect(eligibleForThreading(article({ importance: 10, sourceType: 'regulator' }))).toBe(true);
-    expect(eligibleForThreading(article({ importance: null, sourceType: 'exchange' }))).toBe(true);
-    expect(eligibleForThreading(article({ importance: 10, sourceType: 'wire' }))).toBe(false);
+    expect(eligibleForThreading(article({ importance: 10, sourceType: 'regulator' }))).toBe(false);
+    expect(eligibleForThreading(article({ importance: null, sourceType: 'exchange' }))).toBe(false);
+    expect(eligibleForThreading(article({ importance: 55, sourceType: 'exchange' }))).toBe(true);
   });
 });
 
@@ -114,18 +154,21 @@ describe('windows and events', () => {
     expect(threadOpenAt(thread({ status: 'CLOSED' }), new Date('2026-11-20T00:00:00Z'))).toBe(false);
   });
 
-  it('settle: MPC +1 trading day (to that session close, weekend skipped); CPI +2 h', () => {
-    // MPC Fri 2026-12-04 10:00 IST → Mon 2026-12-07 15:30 IST
-    expect(settleEndOf('rbi_mpc', new Date('2026-12-04T04:30:00Z')).toISOString()).toBe('2026-12-07T10:00:00.000Z');
-    expect(settleEndOf('us_cpi', new Date('2026-12-10T13:30:00Z')).toISOString()).toBe('2026-12-10T15:30:00.000Z');
-  });
-
-  it('pickEvent: the next event of the claimed kind still inside its settle window, within 90 days', () => {
+  it('pickEvent: the next event of the claimed kind starting after publication, within 90 days', () => {
     const events = RBI_MPC_EVENTS.map((e) => ({ ...e, startsAt: new Date(e.startsAt) }));
     expect(pickEvent(claim('RBI|X|HIKE'), events, new Date('2026-10-22T06:17:30Z'))?.id).toBe('cmvauexmu000aqo01c0fpeuqq');
-    expect(pickEvent(claim('RBI|X|HIKE'), events, new Date('2026-12-08T00:00:00Z'))?.id).toBe('cmvauexzy000jqo01np992z3g');
     expect(pickEvent(claim('RBI|X|HIKE', 'rates', null), events, new Date('2026-10-22T06:17:30Z'))).toBeNull();
     expect(pickEvent(claim('RBI|X|HIKE'), events, new Date('2026-08-01T00:00:00Z'))).toBeNull();
+  });
+
+  it('a post-event report (inside the last meeting settle window) links to no meeting — not December, not the next', () => {
+    const events = RBI_MPC_EVENTS.map((e) => ({ ...e, startsAt: new Date(e.startsAt) }));
+    // "RBI hikes 50 bps", Fri 4 Dec 10:30 IST (decision 10:00; settle Mon 7 Dec 15:30 IST)
+    expect(pickEvent(claim('RBI|DEC-MPC|HIKE'), events, new Date('2026-12-04T05:00:00Z'))).toBeNull();
+    expect(pickEvent(claim('RBI|DEC-MPC|HIKE'), events, new Date('2026-12-04T04:30:00Z'))).toBeNull();
+    expect(pickEvent(claim('RBI|DEC-MPC|HIKE'), events, new Date('2026-12-07T09:00:00Z'))).toBeNull();
+    // after the settle window, talk of the next meeting links to February
+    expect(pickEvent(claim('RBI|FEB-MPC|HIKE'), events, new Date('2026-12-08T00:00:00Z'))?.id).toBe('cmvauexzy000jqo01np992z3g');
   });
 
   it('company events need the subject to be the company', () => {
@@ -139,7 +182,7 @@ describe('assignThread', () => {
   const at = new Date('2026-11-29T09:34:44Z');
 
   it('same claim key → that thread (even of another kind)', () => {
-    expect(assignThread(article(), claim('RBI|RBI_MPC-20261204|HIKE', 'inflation'), [thread()])).toBe('t1');
+    expect(assignThread(article(), claim(HIKE_KEY, 'inflation'), [thread()])).toBe('t1');
   });
 
   it('else trigram title similarity >= 0.45 within the window and same kind → the most similar', () => {
@@ -152,13 +195,13 @@ describe('assignThread', () => {
 
   it('out-of-window or closed candidates are ignored; otherwise a new thread (null)', () => {
     const stale = thread({ lastSeen: new Date(at.getTime() - THREAD_WINDOW_MS - 1) });
-    expect(assignThread(article(), claim('RBI|RBI_MPC-20261204|HIKE'), [stale])).toBeNull();
-    expect(assignThread(article(), claim('RBI|RBI_MPC-20261204|HIKE'), [thread({ status: 'CLOSED' })])).toBeNull();
-    expect(assignThread(article(), claim('RBI|RBI_MPC-20261204|HIKE'), [])).toBeNull();
+    expect(assignThread(article(), claim(HIKE_KEY), [stale])).toBeNull();
+    expect(assignThread(article(), claim(HIKE_KEY), [thread({ status: 'CLOSED' })])).toBeNull();
+    expect(assignThread(article(), claim(HIKE_KEY), [])).toBeNull();
   });
 
   it('the CRR liquidity story does not join the hike thread', () => {
     const a = article({ id: RBI_LIQUIDITY_ARTICLE.id, title: RBI_LIQUIDITY_ARTICLE.title, publishedAt: new Date(RBI_LIQUIDITY_ARTICLE.publishedAt) });
-    expect(assignThread(a, claim('RBI|CRR|EASE', 'rates', null), [thread()])).toBeNull();
+    expect(assignThread(a, claim('RBI|CRR|CUT', 'rates', null), [thread()])).toBeNull();
   });
 });

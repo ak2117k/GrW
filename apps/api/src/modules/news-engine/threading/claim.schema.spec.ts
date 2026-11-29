@@ -3,7 +3,7 @@ import { buildClaimMessage } from './claim.prompt';
 import { NEWS_CLAIM_SCHEMA, validateClaimReply } from './claim.schema';
 import type { ThreadArticle } from './threader.domain';
 
-const reply = (o: Record<string, unknown> = {}) => ({ existingKey: null, subject: 'RBI', event: 'Dec MPC', stance: 'hike', kind: 'rates', eventKind: 'rbi_mpc', ...o });
+const reply = (o: Record<string, unknown> = {}) => ({ existingKey: null, subject: 'RBI', event: 'Dec MPC', topic: 'policy rate', stance: 'hike', kind: 'rates', eventKind: 'rbi_mpc', ...o });
 
 describe('news.claim schema', () => {
   it('is Vertex-clean (no type-array + enum)', () => {
@@ -11,12 +11,13 @@ describe('news.claim schema', () => {
   });
 
   it('builds SUBJECT|EVENT|STANCE from the parts', () => {
-    expect(validateClaimReply(reply(), [])).toEqual({ ok: true, reused: false, value: { key: 'RBI|DEC-MPC|HIKE', kind: 'rates', eventKind: 'rbi_mpc' } });
+    expect(validateClaimReply(reply(), [])).toEqual({ ok: true, reused: false, value: { key: 'RBI|DEC-MPC|HIKE', kind: 'rates', eventKind: 'rbi_mpc', topic: 'POLICY-RATE' } });
+    expect(validateClaimReply(reply({ topic: 'A|B' }), []).ok).toBe(false);
   });
 
   it('reuses an offered key; ignores one the model made up', () => {
     const offered = ['RBI|RBI_MPC-20261204|HIKE'];
-    expect(validateClaimReply(reply({ existingKey: 'rbi|rbi_mpc-20261204|hike' }), offered)).toMatchObject({ ok: true, reused: true, value: { key: offered[0] } });
+    expect(validateClaimReply(reply({ existingKey: 'rbi|rbi_mpc-20261204|hike' }), offered)).toMatchObject({ ok: true, reused: true, value: { key: offered[0], topic: null } });
     expect(validateClaimReply(reply({ existingKey: 'RBI|INVENTED|HIKE' }), offered)).toMatchObject({ ok: true, reused: false, value: { key: 'RBI|DEC-MPC|HIKE' } });
   });
 

@@ -95,7 +95,7 @@ export class JobRunRepository {
    * error alike — not merely the duration. The run stays visible as a stale
    * RUNNING, which is the correct reading of a row nobody could close.
    */
-  async recordEnd(id: string | null, outcome: JobOutcome, error?: unknown): Promise<void> {
+  async recordEnd(id: string | null, outcome: JobOutcome, error?: unknown, outputCount?: number): Promise<void> {
     if (!id) return;
     try {
       const finishedAt = new Date();
@@ -110,10 +110,42 @@ export class JobRunRepository {
           outcome,
           error: error === undefined ? null : describe(error),
           durationMs: row ? finishedAt.getTime() - row.startedAt.getTime() : null,
+          // Written only when the job reported a count (reportOutput), so a run that does not report
+          // writes exactly the columns it wrote before the column existed.
+          ...(outputCount === undefined ? {} : { outputCount }),
         },
       });
     } catch (err) {
       this.logger.warn(`job_runs end not recorded for row ${id}: ${describe(err)}`);
+    }
+  }
+
+  /**
+   * One already-finished run in a single insert (the cron recorder's sampled high-frequency ticks,
+   * which write no RUNNING row). Swallows its failure like every other write here.
+   */
+  async recordCompleted(
+    jobName: string,
+    startedAt: Date,
+    finishedAt: Date,
+    outcome: 'SUCCESS' | 'FAILED',
+    error?: unknown,
+    outputCount?: number,
+  ): Promise<void> {
+    try {
+      await this.prisma.jobRun.create({
+        data: {
+          jobName,
+          startedAt,
+          finishedAt,
+          outcome,
+          error: error === undefined ? null : describe(error),
+          durationMs: finishedAt.getTime() - startedAt.getTime(),
+          ...(outputCount === undefined ? {} : { outputCount }),
+        },
+      });
+    } catch (err) {
+      this.logger.warn(`job_runs completed run not recorded for "${jobName}": ${describe(err)}`);
     }
   }
 

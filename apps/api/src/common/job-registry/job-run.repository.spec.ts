@@ -106,6 +106,41 @@ describe('JobRunRepository', () => {
       // recordEnd runs in a finally; a throw here would abort the job it observes.
       await expect(repo.recordEnd('row-1', 'SUCCESS')).resolves.toBeUndefined();
     });
+
+    it('writes outputCount only when the job reported one', async () => {
+      const prisma = makePrisma();
+      const repo = new JobRunRepository(prisma as never);
+      await repo.recordEnd('row-1', 'SUCCESS', undefined, 7);
+      await repo.recordEnd('row-1', 'SUCCESS');
+      expect(prisma.jobRun.update.mock.calls[0][0].data.outputCount).toBe(7);
+      expect('outputCount' in prisma.jobRun.update.mock.calls[1][0].data).toBe(false);
+    });
+  });
+
+  describe('recordCompleted', () => {
+    it('inserts one finished row with duration, error and count', async () => {
+      const prisma = makePrisma();
+      const repo = new JobRunRepository(prisma as never);
+      await repo.recordCompleted('Pollers.poll', ROW_STARTED_AT, FROZEN_NOW, 'FAILED', new Error('boom'), 2);
+      expect(prisma.jobRun.create).toHaveBeenCalledWith({
+        data: {
+          jobName: 'Pollers.poll',
+          startedAt: ROW_STARTED_AT,
+          finishedAt: FROZEN_NOW,
+          outcome: 'FAILED',
+          error: 'boom',
+          durationMs: 60_000,
+          outputCount: 2,
+        },
+      });
+    });
+
+    it('never throws when the database write fails', async () => {
+      const prisma = makePrisma();
+      prisma.jobRun.create.mockRejectedValue(new Error('db down'));
+      const repo = new JobRunRepository(prisma as never);
+      await expect(repo.recordCompleted('x', FROZEN_NOW, FROZEN_NOW, 'SUCCESS')).resolves.toBeUndefined();
+    });
   });
 
   describe('recordSkipped', () => {

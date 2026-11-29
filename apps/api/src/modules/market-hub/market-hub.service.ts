@@ -2,7 +2,7 @@ import { Injectable, Logger, type OnModuleDestroy, type OnModuleInit } from '@ne
 import { ConfigService } from '@nestjs/config';
 import { Cron } from '@nestjs/schedule';
 import { INDICES } from '@td/shared/constants';
-import { JobRunnerService } from '../../common/job-registry';
+import { JobRunnerService, reportOutput } from '../../common/job-registry';
 import { retentionCutoff, retentionDaysFromEnv } from '../../common/utils/retention';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { MarketDataRepository } from '../market-data/repositories/market-data.repository';
@@ -340,6 +340,7 @@ export class MarketHubService implements OnModuleInit, OnModuleDestroy, HubCandl
       const silent = r.instruments > 0 && r.written['1d'] === 0;
       const log = r.failures > 0 || silent ? this.logger.warn.bind(this.logger) : this.logger.log.bind(this.logger);
       log(`Candle fix-up ${day}: ${fixupLine(r)}${silent ? ' — NO daily bar written' : ''}`);
+      reportOutput(Object.values(r.written).reduce((a, b) => a + b, 0)); // bars written, all tables (job_runs.outputCount)
       return r;
     });
   }

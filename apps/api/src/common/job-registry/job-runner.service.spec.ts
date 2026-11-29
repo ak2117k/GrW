@@ -1,4 +1,5 @@
 import { JobRunnerService } from './job-runner.service';
+import { reportOutput, runInOutputScope, type RunScope } from './output-count';
 
 function makeDeps(leaseAcquired = true) {
   const lease = {
@@ -210,5 +211,33 @@ describe('JobRunnerService', () => {
       expect.any(Function),
       'run-anyway',
     );
+  });
+
+  it('writes the count the job reported (reportOutput) on its own row, also when it fails', async () => {
+    const { lease, repo } = makeDeps();
+    const runner = new JobRunnerService(lease as never, repo as never);
+    await runner.run('fixup', { ttlMs: 1000, onRedisError: 'skip' }, async () => {
+      await Promise.resolve();
+      reportOutput(12);
+    });
+    expect(repo.recordEnd).toHaveBeenLastCalledWith('row-1', 'SUCCESS', undefined, 12);
+    const boom = new Error('boom');
+    await expect(
+      runner.run('fixup', { ttlMs: 1000, onRedisError: 'skip' }, async () => {
+        reportOutput(4);
+        throw boom;
+      }),
+    ).rejects.toBe(boom);
+    expect(repo.recordEnd).toHaveBeenLastCalledWith('row-1', 'FAILED', boom, 4);
+  });
+
+  it('exposes the job names it runs and marks an enclosing recorder scope synchronously', () => {
+    const { lease, repo } = makeDeps();
+    const runner = new JobRunnerService(lease as never, repo as never);
+    const scope: RunScope = {};
+    const p = runInOutputScope(scope, () => runner.run('fixup', { ttlMs: 1000, onRedisError: 'skip' }, async () => 1));
+    expect(scope.runnerEntered).toBe(true); // before any await
+    expect(runner.jobNames().has('fixup')).toBe(true);
+    return p;
   });
 });

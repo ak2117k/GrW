@@ -1,6 +1,7 @@
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { CronLeaseService } from '../../../common/cron-lease/cron-lease.service';
+import { reportOutput } from '../../../common/job-registry/output-count';
 import { BOOT_JOBS_DISABLED, bootJobsEnabled } from '../../../common/utils/boot-jobs';
 import type { SessionClock } from '../../market-hub/session-clock';
 import { isReviewDay, reviewDay } from '../../night-report/domain/night-report.logic';
@@ -54,6 +55,7 @@ export class SelfReviewCron {
       const job = () => this.runner.run(now, trigger);
       const out = this.lease ? await this.lease.runExclusiveFailClosed('self-review', LEASE_TTL_MS, job) : await job();
       if (out && !out.started) this.logger.log(`[self-review] ${trigger} skipped: ${out.reason}`);
+      if (out?.started && out.results !== undefined) reportOutput(out.results); // rows scored (job_runs.outputCount)
     } catch (e) {
       this.logger.warn(`[self-review] ${trigger} failed: ${e instanceof Error ? e.message : String(e)}`);
     }

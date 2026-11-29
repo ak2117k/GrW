@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { CronLeaseService, type LeaseFailureMode } from '../cron-lease';
 import { JobRunRepository } from './job-run.repository';
+import { markRunnerEntered, runInOutputScope, type RunScope } from './output-count';
 
 export interface JobRunOptions {
   /**
@@ -28,7 +29,18 @@ export class JobRunnerService {
     private readonly runs: JobRunRepository,
   ) {}
 
+  /** Job names this runner has been asked to run (it records them itself — the cron recorder skips them). */
+  private readonly names = new Set<string>();
+
+  jobNames(): ReadonlySet<string> {
+    return this.names;
+  }
+
   async run<T>(jobName: string, opts: JobRunOptions, fn: () => Promise<T>): Promise<T | null> {
+    // Synchronous, before any await: a cron recorder wrapping the caller sees it straight after the
+    // caller's synchronous prefix and writes no second row for this run.
+    markRunnerEntered();
+    this.names.add(jobName);
     let entered = false;
 
     try {
@@ -38,15 +50,17 @@ export class JobRunnerService {
         async () => {
           entered = true;
           const id = await this.runs.recordStart(jobName);
+          // Own scope, so `reportOutput(n)` inside `fn` lands on THIS row.
+          const scope: RunScope = {};
           try {
-            const value = await fn();
-            await this.runs.recordEnd(id, 'SUCCESS', undefined);
+            const value = await runInOutputScope(scope, fn);
+            await this.recordEnd(id, 'SUCCESS', undefined, scope.outputCount);
             return value;
           } catch (err) {
             // Recorded, then rethrown. Swallowing here would convert a failing job
             // into a silently-succeeding one, which is the failure this codebase
             // already specialises in.
-            await this.runs.recordEnd(id, 'FAILED', err);
+            await this.recordEnd(id, 'FAILED', err, scope.outputCount);
             throw err;
           }
         },
@@ -84,5 +98,12 @@ export class JobRunnerService {
       //     duplication.
       void this.runs.maybePrune(new Date()).catch(() => undefined);
     }
+  }
+
+  /** The count is passed only when the job reported one, so an unreported run writes exactly what it did before. */
+  private recordEnd(id: string | null, outcome: 'SUCCESS' | 'FAILED', error: unknown, outputCount: number | undefined): Promise<void> {
+    return outputCount === undefined
+      ? this.runs.recordEnd(id, outcome, error)
+      : this.runs.recordEnd(id, outcome, error, outputCount);
   }
 }

@@ -2,6 +2,7 @@
 import { Inject, Injectable, Logger, type OnModuleInit, Optional } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { CronLeaseService } from '../../../common/cron-lease/cron-lease.service';
+import { reportOutput } from '../../../common/job-registry/output-count';
 import { BOOT_JOBS_DISABLED, bootJobsEnabled } from '../../../common/utils/boot-jobs';
 import { runInBootLane } from '../../../common/utils/boot-lane';
 import { sendOpsAlert } from '../../../common/utils/ops-alert';
@@ -180,6 +181,7 @@ export class OiHistoryBackfillService implements OnModuleInit {
     try {
       const job = () => this.backfill(trigger);
       const out = this.lease ? await this.lease.runExclusiveFailClosed('oi-history-backfill', LEASE_TTL_MS, job) : await job();
+      if (out) reportOutput(out.rows);
       return out ?? { ran: false, stopped: 'lease', calls: 0, rows: 0 };
     } catch (e) {
       this.logger.warn(`[oi-history] trigger=${trigger} failed: ${errText(e)}`);

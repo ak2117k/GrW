@@ -401,6 +401,44 @@ describe('CandleStore', () => {
     expect(await t.repo.coveredDays('1m', REF, ['2026-10-07'])).toEqual(new Set(['2026-10-07']));
   });
 
+  it('the daily fix-up window asks ONE_DAY for [day−7 00:00, day+1 00:00) IST and samples the exact request it sent', async () => {
+    const t = setup();
+    t.setNow(ist('2026-10-08T00:15:00'));
+    t.respond(() => []);
+    const report = await t.store.fixup('2026-10-07', [{ exchange: 'NSE', token: '99926000', symbol: 'NIFTY' }]);
+    expect(t.calls[2]).toEqual({ interval: 'ONE_DAY', from: new Date(ist('2026-09-30T00:00:00')), to: new Date(ist('2026-10-08T00:00:00')) });
+    expect(report.samples.find((s) => s.table === '1d')).toEqual({
+      ref: 'NSE:99926000',
+      table: '1d',
+      interval: 'ONE_DAY',
+      // Angel's fromdate / todate (IST "YYYY-MM-DD HH:mm"), exactly as getCandleData is sent them.
+      fromdate: '2026-09-30 00:00',
+      todate: '2026-10-08 00:00',
+      from: new Date(ist('2026-09-30T00:00:00')).toISOString(),
+      to: new Date(ist('2026-10-08T00:00:00')).toISOString(),
+      fetched: 0,
+      kept: 0,
+      firstTs: null,
+      lastTs: null,
+    });
+  });
+
+  it('a window the broker call failed on is sampled with why, so a silent night shows its cause', async () => {
+    const t = setup({ result: (req) => (req.key?.includes(':ONE_DAY:') ? { kind: 'error', error: new Error('Angel One getCandleData failed: status false Invalid Token errorcode=AG8001') } : null) });
+    t.setNow(ist('2026-10-08T00:15:00'));
+    t.respond(() => []);
+    const report = await t.store.fixup('2026-10-07', [REF]);
+    expect(report.failures).toBe(1);
+    expect(report.samples.find((s) => s.table === '1d')).toMatchObject({
+      interval: 'ONE_DAY',
+      fromdate: '2026-09-30 00:00',
+      todate: '2026-10-08 00:00',
+      fetched: 0,
+      kept: 0,
+      error: expect.stringContaining('AG8001'),
+    });
+  });
+
   it('a daily window marks only the days that got a bar', async () => {
     const t = setup();
     t.setNow(ist('2026-10-08T00:15:00'));

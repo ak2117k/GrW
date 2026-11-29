@@ -430,6 +430,20 @@ it('getCandleWindow makes exactly ONE getCandleData call for the window', async 
   expect(candles).toHaveLength(2);
 });
 
+it('getCandleWindow sends the hub fix-up daily window field-for-field like the legacy ONE_DAY call (index token)', async () => {
+  // The fix-up's 1d window for day 2026-11-27: [11-20 00:00, 11-28 00:00) IST. The legacy DailyCandleBackfillCron
+  // call that does return bars sends the same five fields in the same format (e.g. "2026-11-27 00:00").
+  const { s, d } = makeSession();
+  await s.getCandleWindow('99926000', 'NSE', 'ONE_DAY', new Date('2026-11-19T18:30:00.000Z'), new Date('2026-11-27T18:30:00.000Z'));
+  expect(d.smartApi.getCandleData).toHaveBeenCalledWith({
+    exchange: 'NSE',
+    symboltoken: '99926000',
+    interval: 'ONE_DAY',
+    fromdate: '2026-11-20 00:00',
+    todate: '2026-11-28 00:00',
+  });
+});
+
 it('getCandleWindow rejects a throttle with AngelThrottleError and never retries', async () => {
   const d = makeDeps();
   d.smartApi.getCandleData.mockResolvedValue({ data: null, message: 'Access denied because of exceeding access rate' });

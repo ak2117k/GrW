@@ -1,7 +1,7 @@
 // Run: node --test "scripts/ops-fix/__tests__/*.test.mjs"
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -229,7 +229,7 @@ test('notify: token goes only in the URL and is masked in every failure message'
 });
 
 test('pr body: marker the merge workflow reads (tolerant of spaces) and the alternatives table', () => {
-  const body = buildPrBody({ item: { id: 'ticket:K1', contractId: 'hub-candles', severity: 'DATA' }, review: goodReview(), draft: true, trading: true });
+  const body = buildPrBody({ item: { id: 'ticket:K1', contractId: 'hub-candles', severity: 'DATA' }, review: goodReview(), draft: true, trading: true, publicSafe: false });
   assert.equal(parseItemMarker(body), 'ticket:K1');
   assert.equal(parseItemMarker('x <!--ops-fix-item:abc--> y'), 'abc');
   assert.equal(parseItemMarker('<!--   ops-fix-item:   ticket:K 2   -->'), 'ticket:K 2');
@@ -237,6 +237,30 @@ test('pr body: marker the merge workflow reads (tolerant of spaces) and the alte
   assert.match(body, /\| fix the key at the writer \|/);
   assert.match(body, /Draft/);
   assert.match(body, /trading-code/);
+});
+
+test('pr body: marker comes from the picked id; public-safe body carries no numbers, logs or evidence', () => {
+  const item = {
+    id: 'artifact-id', contractId: 'hub-candles', severity: 'DATA', diagnosis: { cause: 'session key wrong' },
+    numbers: { lagMin: 98765 }, logLines: ['SECRETLOGLINE 42'], evidence: ['EVIDENCE-ROW-7'],
+  };
+  const safe = buildPrBody({ item, review: goodReview(), summary: 'SUMMARY-WITH-98765', proof: 'tail\nPROOF=OK', id: 'picked-id' });
+  assert.equal(parseItemMarker(safe), 'picked-id');
+  for (const s of ['98765', 'SECRETLOGLINE', 'EVIDENCE-ROW-7', 'SUMMARY-WITH', 'tail']) assert.ok(!safe.includes(s), s);
+  assert.match(safe, /session key wrong/);
+  assert.match(safe, /PROOF=OK/);
+  assert.match(safe, /fix the key at the writer/);
+  const full = buildPrBody({ item, review: goodReview(), summary: 'SUMMARY-WITH-98765', proof: 'PROOF=OK', id: 'picked-id', publicSafe: false });
+  assert.ok(full.includes('EVIDENCE-ROW-7') && full.includes('SUMMARY-WITH'));
+  const tg = buildMessage({ kind: 'PR_READY', item, review: goodReview(), prUrl: 'u' });
+  for (const s of ['98765', 'SECRETLOGLINE', 'EVIDENCE-ROW-7']) assert.ok(!tg.includes(s), `telegram: ${s}`);
+});
+
+test('forbidden paths: any CLAUDE*.md, any .claude/ directory, any .mcp.json', () => {
+  for (const p of ['CLAUDE.local.md', 'apps/api/CLAUDE.md', 'apps/web/claude.local.md', '.mcp.json', 'apps/api/.mcp.json',
+    'apps/api/.claude/settings.json', 'packages/shared/.claude/x']) {
+    assert.equal(refusedPaths([p]).length, 1, p);
+  }
 });
 
 // ---------- queue client / merge gate ----------
@@ -358,7 +382,7 @@ test('workflows: every script is written from the pinned base by `bin` in the sa
 });
 
 test('workflows: git in run steps only through the hardened `g` wrapper', () => {
-  const G = 'g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }';
+  const G = 'g() { env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_EXEC_PATH -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }';
   for (const w of all) {
     for (const { s } of steps(w)) {
       for (const line of (s.run ?? '').split('\n')) {
@@ -392,18 +416,60 @@ test('workflows: the reviewer may write only ./OPS_FIX_REVIEW.json and is checke
   const claude = job.steps.find((s) => s.uses?.startsWith('anthropics/claude-code-action@'));
   const args = claude.with.claude_args;
   const allowed = /--allowedTools "([^"]*)"/.exec(args)[1].split(',');
-  assert.ok(allowed.includes('Write(./OPS_FIX_REVIEW.json)'));
-  assert.ok(!allowed.some((t) => /^(Write|Edit|NotebookEdit)$/.test(t)), 'no unrestricted Write/Edit');
-  assert.ok(!allowed.some((t) => /^Bash\((npx|node|cd|rm|cp|mv)/.test(t)), 'no code execution');
+  assert.deepEqual(allowed.sort(), ['Glob', 'Grep', 'Read', 'Write(./OPS_FIX_REVIEW.json)'], 'reviewer: no shell, no git, one writable file');
   const denied = /--disallowedTools "([^"]*)"/.exec(args)[1];
-  for (const d of ['Edit', 'Write(./.git/**)', 'Write(~/**)']) assert.ok(denied.split(',').includes(d), d);
+  for (const d of ['Bash', 'Edit', 'Write(./.git/**)', 'Write(~/**)']) assert.ok(denied.split(',').includes(d), d);
+  const render = job.steps.find((s) => /diff\.patch/.test(s.run ?? '')).run;
+  assert.match(render, /g diff --no-renames "\$BASE" HEAD/);
+  assert.match(render, /\.ops-fix\/log\.txt/);
+  assert.ok(job.steps.indexOf(job.steps.find((s) => /diff\.patch/.test(s.run ?? ''))) < job.steps.indexOf(claude));
   const check = job.steps.find((s) => s.id === 'check').run;
   assert.match(check, /g status --porcelain/);
   assert.match(check, /gitcfg\.before/);
-  assert.match(check, /\.git\/config/);
+  assert.match(check, /sha256sum \.git\/config \.git\/info\/exclude/);
   assert.match(check, /~\/\.gitconfig/);
   const impl = round.doc.jobs.implement.steps.find((s) => s.uses?.startsWith('anthropics/claude-code-action@')).with.claude_args;
   for (const d of ['Write(./.git/**)', 'Edit(./.git/**)', 'Write(~/**)']) assert.ok(impl.includes(d), `implement denies ${d}`);
+});
+
+test('all workflows: no GitHub Actions cache anywhere (type=gha or actions/cache); api-image uses a GHCR cache', () => {
+  const dir = join(root, '.github', 'workflows');
+  for (const f of readdirSync(dir).filter((n) => /\.ya?ml$/.test(n))) {
+    const text = readFileSync(join(dir, f), 'utf8');
+    const live = text.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+    assert.doesNotMatch(live, /type=gha|actions\/cache/, `${f} uses the Actions cache`);
+  }
+  const api = yaml.load(readFileSync(join(dir, 'api-image.yml'), 'utf8'));
+  const bp = api.jobs.build.steps.find((s) => s.uses?.startsWith('docker/build-push-action'));
+  assert.match(bp.with['cache-from'], /^type=registry,ref=.*:buildcache$/);
+  assert.match(bp.with['cache-to'], /^type=registry,ref=.*:buildcache,mode=max$/);
+  assert.equal(api.permissions.packages, 'write');
+  for (const w of all) {
+    assert.ok(!JSON.stringify(w.doc.permissions ?? {}).includes('packages'));
+    for (const job of Object.values(w.doc.jobs)) assert.ok(!JSON.stringify(job.permissions ?? {}).includes('packages'));
+  }
+});
+
+test('workflows: merge re-checks the approval on the head right before gh pr merge; select skips forks', () => {
+  const run = merge.doc.jobs.merge.steps.find((s) => s.id === 'merge').run;
+  assert.ok(run.indexOf('pulls/$N/reviews') > -1 && run.indexOf('pulls/$N/reviews') < run.indexOf('gh pr merge'));
+  assert.match(run, /"APPROVED \$HEAD_SHA"/);
+  assert.match(merge.doc.jobs.select.steps.find((s) => s.id === 'find').run, /isCrossRepository == false/);
+  const faults = fix.doc.jobs.pick.steps.find((s) => /ops-fix-fault/.test(s.run ?? '')).run;
+  assert.match(faults, /workflows\/ops-fix\.yml\/runs\?branch=main/);
+  assert.match(faults, /head_branch == "main"/);
+  const verify = fix.doc.jobs.publish.steps.find((s) => s.id === 'verify').run;
+  assert.match(verify, /item_id" != "\$ITEM_ID"/);
+  assert.match(fix.doc.jobs.publish.steps.find((s) => s.id === 'pr').run, /--id "\$ITEM_ID"/);
+});
+
+test('workflows: public-safe by default - item-bearing artifacts kept 1 day unless OPS_FIX_PUBLIC_SAFE=false', () => {
+  for (const w of [fix, round]) {
+    for (const { s } of steps(w)) {
+      if (!s.uses?.startsWith('actions/upload-artifact@') || s.with.name === 'ops-fix-fault') continue;
+      assert.equal(s.with['retention-days'], "${{ vars.OPS_FIX_PUBLIC_SAFE == 'false' && 14 || 1 }}", s.with.name);
+    }
+  }
 });
 
 test('workflows: merge job re-checks the live gate before merging and before the deploy build', () => {

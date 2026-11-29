@@ -53,8 +53,9 @@ export function refusedReason(path) {
   if (raw !== raw.trim()) return 'leading or trailing space in the path';
   const p = norm(raw);
   const base = p.split('/').pop() ?? '';
-  if (/^(\.github|\.claude|scripts\/ops-fix)(\/|$)/.test(p)) return 'worker rails (.github/.claude/scripts/ops-fix)';
-  if (/(^|\/)CLAUDE\.md$/.test(p)) return 'repo instructions (CLAUDE.md)';
+  if (/^(\.github|scripts\/ops-fix)(\/|$)/.test(p) || /(^|\/)\.claude(\/|$)/.test(p)) return 'worker rails (.github/.claude/scripts/ops-fix)';
+  if (/^CLAUDE.*\.md$/i.test(base)) return 'Claude instructions (CLAUDE*.md)';
+  if (/^\.mcp\.json$/i.test(base)) return 'MCP server config (.mcp.json)';
   if (/^gha-creds/i.test(base)) return 'cloud credentials file';
   if (/\.(pem|p12|pfx|key|keystore|jks)$/i.test(base)) return 'key material';
   if (/(credential|secret|service[-_]?account|private[-_]?key)/i.test(base)) return 'credential-like file name';

@@ -86,7 +86,7 @@ jobs:
         id: base
         if: steps.guard.outputs.enabled == 'true'
         run: |
-          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          g() { env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_EXEC_PATH -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
           echo "sha=$(g rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           mkdir -p "$RUNNER_TEMP/data"
 
@@ -101,8 +101,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           : > "$RUNNER_TEMP/data/faults.ndjson"
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=ops-fix-fault&per_page=100" \
-            --jq '.artifacts[] | select(.expired | not) | .id' | head -n 100 | while read -r id; do
+          # Only artifacts from runs of THIS workflow file on main count (any other workflow could upload one).
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ops-fix.yml/runs?branch=main&per_page=100" \
+            --jq '[.workflow_runs[] | select(.head_branch == "main" and .path == ".github/workflows/ops-fix.yml") | .id]' > "$RUNNER_TEMP/data/runs.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=ops-fix-fault&per_page=100" > "$RUNNER_TEMP/data/artifacts.json"
+          jq -r --slurpfile runs "$RUNNER_TEMP/data/runs.json" '.artifacts[]
+            | select((.expired | not) and .workflow_run.head_branch == "main" and ((.workflow_run.id) as $r | $runs[0] | index($r)))
+            | .id' "$RUNNER_TEMP/data/artifacts.json" | head -n 100 | while read -r id; do
             case "$id" in *[!0-9]*|'') continue ;; esac
             gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/data/f.zip" 2>/dev/null || continue
             unzip -p "$RUNNER_TEMP/data/f.zip" fault.json 2>/dev/null | head -c 4096 | tr -d '\n' >> "$RUNNER_TEMP/data/faults.ndjson" || true
@@ -117,7 +122,7 @@ jobs:
           OPS_FIX_TOKEN: ${{ secrets.OPS_FIX_TOKEN }}
           BASE: ${{ steps.base.outputs.sha }}
         run: |
-          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          g() { env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_EXEC_PATH -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
           bin() { mkdir -p "$RUNNER_TEMP/bin"; for f in "$@"; do g show "$BASE:scripts/ops-fix/$f" > "$RUNNER_TEMP/bin/$f"; done; }
           bin queue-client.mjs
           node "$RUNNER_TEMP/bin/queue-client.mjs" get "$RUNNER_TEMP/data/queue.json"
@@ -128,7 +133,7 @@ jobs:
         env:
           BASE: ${{ steps.base.outputs.sha }}
         run: |
-          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          g() { env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_EXEC_PATH -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
           bin() { mkdir -p "$RUNNER_TEMP/bin"; for f in "$@"; do g show "$BASE:scripts/ops-fix/$f" > "$RUNNER_TEMP/bin/$f"; done; }
           bin pick-item.mjs
           mkdir -p "$RUNNER_TEMP/item"
@@ -144,7 +149,7 @@ jobs:
           ITEM_ID: ${{ steps.pick.outputs.id }}
           BASE: ${{ steps.base.outputs.sha }}
         run: |
-          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          g() { env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_EXEC_PATH -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
           bin() { mkdir -p "$RUNNER_TEMP/bin"; for f in "$@"; do g show "$BASE:scripts/ops-fix/$f" > "$RUNNER_TEMP/bin/$f"; done; }
           bin queue-client.mjs
           pr="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --state open --json url,isDraft --jq '.[0] // empty')"
@@ -162,7 +167,7 @@ jobs:
         with:
           name: ops-fix-item
           path: ${{ runner.temp }}/item/item.json
-          retention-days: 7
+          retention-days: ${{ vars.OPS_FIX_PUBLIC_SAFE == 'false' && 14 || 1 }} # public repo: 1 day unless OPS_FIX_PUBLIC_SAFE=false
 
   round1:
     needs: pick
@@ -258,14 +263,17 @@ jobs:
       - name: Re-check the patch's own file list
         id: verify
         run: |
-          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          g() { env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_EXEC_PATH -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
           bin() { mkdir -p "$RUNNER_TEMP/bin"; for f in "$@"; do g show "$BASE:scripts/ops-fix/$f" > "$RUNNER_TEMP/bin/$f"; done; }
           bin pick-item.mjs
           P="$RUNNER_TEMP/bin/pick-item.mjs"
           a="$ACTION"; v="$VERDICT"; r="$REASON"; rep="$REPORT"
+          # The item artifact must be the item pick chose (the PR marker is built from ITEM_ID, not from it).
+          item_id="$(node -e 'try { const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); process.stdout.write(typeof v.id === "string" ? v.id : "") } catch {}' "$OUT/item.json")"
           case "$a" in
             PR_READY|PR_DRAFT)
-              if [ ! -s "$OUT/fix.patch" ]; then a=ERROR; v=ERROR; r="final patch artifact missing"; rep=""
+              if [ "$item_id" != "$ITEM_ID" ]; then a=ERROR; v=ERROR; r="item artifact id does not match the picked item"; rep=""
+              elif [ ! -s "$OUT/fix.patch" ]; then a=ERROR; v=ERROR; r="final patch artifact missing"; rep=""
               elif ! g apply --numstat -z "$OUT/fix.patch" > "$RUNNER_TEMP/numstat.z"; then a=ERROR; v=ERROR; r="final patch does not parse"; rep=""
               else
                 node "$P" numstat "$RUNNER_TEMP/numstat.z" "$RUNNER_TEMP/changed.json" > /dev/null
@@ -285,8 +293,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           A: ${{ steps.verify.outputs.action }}
           TRADING_FINAL: ${{ steps.verify.outputs.trading || env.TRADING }}
+          PUBLIC_SAFE: ${{ vars.OPS_FIX_PUBLIC_SAFE || 'true' }}
         run: |
-          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          g() { env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_EXEC_PATH -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
           bin() { mkdir -p "$RUNNER_TEMP/bin"; for f in "$@"; do g show "$BASE:scripts/ops-fix/$f" > "$RUNNER_TEMP/bin/$f"; done; }
           bin notify.mjs
           case "$BRANCH" in ops-fix/*) ;; *) echo "::error::refusing to push $BRANCH"; exit 1 ;; esac
@@ -305,11 +314,16 @@ jobs:
           else
             ga push origin "HEAD:refs/heads/$BRANCH"
           fi
-          flags=(); [ "$A" = "PR_DRAFT" ] && flags+=(--draft); [ "$TRADING_FINAL" = "true" ] && flags+=(--trading)
+          flags=(--id "$ITEM_ID"); [ "$A" = "PR_DRAFT" ] && flags+=(--draft); [ "$TRADING_FINAL" = "true" ] && flags+=(--trading)
+          [ "$PUBLIC_SAFE" = "false" ] || flags+=(--public-safe)
           node "$RUNNER_TEMP/bin/notify.mjs" body --item "$OUT/item.json" --review "$OUT/review.json" \
             --summary "$OUT/summary.md" --proof "$OUT/proof.txt" "${flags[@]}" > "$RUNNER_TEMP/body.md"
           if [ "$A" = "PR_DRAFT" ] && [ -f "$RUNNER_TEMP/round1/review.json" ] && [ "$ROUND" = "2" ]; then
-            { echo; echo "## Round-1 review (the other option)"; echo '```json'; head -c 20000 "$RUNNER_TEMP/round1/review.json"; echo; echo '```'; } >> "$RUNNER_TEMP/body.md"
+            if [ "$PUBLIC_SAFE" = "false" ]; then
+              { echo; echo "## Round-1 review (the other option)"; echo '```json'; head -c 20000 "$RUNNER_TEMP/round1/review.json"; echo; echo '```'; } >> "$RUNNER_TEMP/body.md"
+            else
+              { echo; echo "## Round-1 review (the other option)"; jq -r '"Verdict: \(.verdict // "?")\n\nChosen: \(.chosen // "-" | .[0:600])"' "$RUNNER_TEMP/round1/review.json" 2>/dev/null; } >> "$RUNNER_TEMP/body.md"
+            fi
           fi
           args=(--repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" --title "$title" --body-file "$RUNNER_TEMP/body.md")
           [ "$A" = "PR_DRAFT" ] && args+=(--draft)
@@ -330,7 +344,7 @@ jobs:
           A: ${{ steps.verify.outputs.action }}
           REP: ${{ steps.verify.outputs.report }}
         run: |
-          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          g() { env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_EXEC_PATH -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
           bin() { mkdir -p "$RUNNER_TEMP/bin"; for f in "$@"; do g show "$BASE:scripts/ops-fix/$f" > "$RUNNER_TEMP/bin/$f"; done; }
           bin queue-client.mjs
           if [ -n "$PR_URL" ]; then
@@ -348,7 +362,7 @@ jobs:
         env:
           V: ${{ steps.verify.outputs.verdict || 'ERROR' }}
         run: |
-          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          g() { env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_EXEC_PATH -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
           bin() { mkdir -p "$RUNNER_TEMP/bin"; for f in "$@"; do g show "$BASE:scripts/ops-fix/$f" > "$RUNNER_TEMP/bin/$f"; done; }
           bin pick-item.mjs
           mkdir -p "$RUNNER_TEMP/fault"
@@ -372,7 +386,7 @@ jobs:
           PR_OUTCOME: ${{ steps.pr.outcome }}
           REPORT_OUTCOME: ${{ steps.report.outcome }}
         run: |
-          g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
+          g() { env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_EXEC_PATH -u GIT_CONFIG -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -c core.fsmonitor= -c core.hooksPath=/dev/null -c core.pager=cat -c diff.external= "$@"; }
           bin() { mkdir -p "$RUNNER_TEMP/bin"; for f in "$@"; do g show "$BASE:scripts/ops-fix/$f" > "$RUNNER_TEMP/bin/$f"; done; }
           bin notify.mjs
           kind="$A"

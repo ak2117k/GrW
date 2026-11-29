@@ -85,11 +85,36 @@ function cell(s) {
   return String(s ?? '').replace(/\|/g, '\\|').replace(/\s+/g, ' ').trim();
 }
 
-/** PR body: fixer summary + the review in its fixed schema + proof + the evidence the item carried. */
-export function buildPrBody({ item, review, summary = '', proof = '', draft = false, trading = false }) {
+/**
+ * PR body. `id` (the item pick chose) builds the marker, never the artifact's own id.
+ * publicSafe (default; the repo is public): only the incident id, contract, a clipped cause summary, the
+ * verdict, the chosen option, the option names and the PROOF line. No fixer summary, review prose, proof
+ * output, numbers, logs or evidence.
+ */
+export function buildPrBody({ item, review, summary = '', proof = '', draft = false, trading = false, id, publicSafe = true }) {
   const alts = Array.isArray(review?.alternatives) ? review.alternatives : [];
+  const itemId = id ?? item?.id;
+  const head = [
+    ITEM_MARKER(itemId),
+    draft
+      ? '> **Draft:** the review did not settle after 2 rounds, or no spec could prove it. Pick an option or close it.'
+      : '> Reviewed by the ops-fix-review skill. Approve on GitHub to merge in the next all-venues-closed window.',
+    trading ? '> **trading-code:** touches trading/exit/order/risk code. No numeric limit, size, threshold or hold-list change is allowed.' : '',
+    `**Queue item:** \`${clip(itemId, 120)}\` · contract \`${clip(item?.contractId ?? '-', 120)}\` · severity ${clip(item?.severity ?? '-', 20)}`,
+  ];
+  if (publicSafe) {
+    const proofLine = String(proof).split('\n').reverse().find((l) => /^PROOF=/.test(l.trim())) ?? 'PROOF=?';
+    return [
+      ...head,
+      `**Cause (summary):** ${clip(item?.diagnosis?.cause ?? item?.purpose ?? '-', 300)}`,
+      `**Review verdict:** \`${clip(review?.verdict ?? '?', 20)}\` · cause proven: ${review?.causeProven === true ? 'yes' : 'no'} · ${clip(proofLine, 80)}`,
+      `**Chosen:** ${clip(review?.chosen ?? '-', 600)}`,
+      `**Options considered:** ${alts.map((a) => clip(a?.option, 120)).join(' / ') || '-'}`,
+      '_Public repo: numbers, logs, evidence, the fixer summary and the full review are kept out of this PR. They are in the app incident and the Telegram note._',
+    ].filter(Boolean).join('\n\n').slice(0, 20000);
+  }
   const parts = [
-    ITEM_MARKER(item?.id),
+    ...head.slice(0, 1),
     draft
       ? '> **Draft:** the review did not settle after 2 rounds. Both options are laid out below; pick one.'
       : '> Reviewed by the ops-fix-review skill. Approve on GitHub to merge in the next all-venues-closed window.',
@@ -175,6 +200,8 @@ async function main(argv) {
         proof: readText(argValue(args, '--proof')),
         draft: args.includes('--draft'),
         trading: args.includes('--trading'),
+        id: argValue(args, '--id'),
+        publicSafe: args.includes('--public-safe'),
       }),
     );
     return;

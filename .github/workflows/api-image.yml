@@ -49,5 +49,8 @@ jobs:
           tags: |
             ${{ steps.img.outputs.repo }}:${{ github.sha }}
             ${{ steps.img.outputs.repo }}:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # Registry cache, not type=gha: the Actions cache is writable by any workflow run on main
+          # (e.g. the ops-fix jobs), so a poisoned layer there would land in the prod image. Only this
+          # job (packages: write) can write the GHCR buildcache tag.
+          cache-from: type=registry,ref=${{ steps.img.outputs.repo }}:buildcache
+          cache-to: type=registry,ref=${{ steps.img.outputs.repo }}:buildcache,mode=max

@@ -23,7 +23,9 @@ workflow whatever your verdict).
 
 - `.ops-fix/item.json` - the queue item: `contractId`, `severity`, `purpose`, `files`, `numbers`, `diagnosis`,
   `evidence`, `logLines` (and `ticketKey` for a self-review ticket). This is the evidence.
-- `git diff <base>...HEAD` - the fix. `git log`, `git show`, `git blame` for history.
+- `.ops-fix/diff.patch` - the fix (the working tree already contains it). `.ops-fix/log.txt` - git history,
+  recent patches and base-commit blame of the touched files, rendered by the workflow. You have no shell and no
+  git: use Read, Grep and Glob on the tree and these files.
 - `.ops-fix/proof.txt` - what the workflow measured: touched specs on the fix (must pass) and on the old code
   with the new tests kept (must fail), plus type-check lines for the touched files.
 - `OPS_FIX_SUMMARY.md` - the fixer's own account. Read it last, and only to see what it claims.
@@ -77,8 +79,8 @@ step 1, `REJECT` in steps 3 and 7); still fill every field of the output.
    numbers were off and by how much, since when. Then ask: do the evidence and log lines prove the cause the
    diagnosis names? A plausible story is not proof. Unproven → `causeProven: false`, verdict `CAUSE_UNPROVEN`, and
    put the question the next check pass must answer (what number or log line would prove it) in `reason`.
-2. **Context.** Read the changed code, its callers (grep) and its tests. `git log -L` / `git log -S` / `git blame`
-   the same lines: was this fixed or reverted before? Read related notes under `docs/reviews/` and
+2. **Context.** Read the changed code, its callers (Grep) and its tests. Use `.ops-fix/log.txt` (history, patches
+   and blame of the same lines): was this fixed or reverted before? Read related notes under `docs/reviews/` and
    `docs/superpowers/specs/`. Look for earlier ops incidents on the same contract in `item.json` history fields if
    present. Name the blast radius: which trading paths read this code and whether it runs in market hours.
 3. **Root vs symptom.** Does the diff remove the cause or hide the symptom? Widening a check, catch-and-ignore,

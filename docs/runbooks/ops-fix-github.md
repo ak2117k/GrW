@@ -16,6 +16,24 @@ exists so that nothing Claude writes, and no code in an ops-fix PR, can reach a 
 
 Until the steps below are done, both workflows do **nothing**: each run ends with a notice naming what is missing.
 
+## 0. Before enabling: this repo is public
+
+On a public repo anyone can read the PR bodies and workflow logs, and any GitHub user can download the artifacts.
+The queue items carry production evidence: numbers, log lines, the diagnosis, the files involved. Pick one of
+these before you turn ops-fix on:
+
+1. **Make the repo private** (Settings → General → Danger zone → Change visibility), then set the variable
+   `OPS_FIX_PUBLIC_SAFE` = `false` to get full PR bodies and 14-day artifacts.
+2. **Keep it public, with evidence out of GitHub.** This is the default: `OPS_FIX_PUBLIC_SAFE` unset or `true`.
+   - The PR body carries only the incident id, the contract, a clipped cause summary, the verdict, the chosen
+     option, the option names and the PROOF line.
+   - It carries no numbers, logs, evidence, fixer summary or full review. The Telegram note never carries raw
+     numbers, logs or evidence either.
+   - Every artifact holding item data (the item, the patch, the review, the proof) is kept for 1 day.
+   - Some things still become public: the code diff itself (including any prod-shaped values the fixer wrote into
+     a test), the PR title (which holds the cause summary), and the Claude step logs. The action does not print
+     full output by default.
+
 ## 1. Before anything else: Cloudflare must build only `main`
 
 Today Cloudflare Pages publishes every pushed branch as the live web app, so an `ops-fix/*` branch would replace
@@ -65,6 +83,7 @@ GitHub → repo → Settings → Secrets and variables → Actions.
 | `OPS_API_HOST` | `157-10-98-70.sslip.io` | API host (https). It is also the only queue host the egress firewall allows |
 | `OPS_FIX_VERTEX_HOST` | `aiplatform.googleapis.com` | Vertex endpoint host for the egress firewall. For a regional `VERTEX_REGION`, use `<region>-aiplatform.googleapis.com` |
 | `OPS_FIX_MODEL` | `claude-opus-5-5` | Vertex model id for the fixer and the reviewer |
+| `OPS_FIX_PUBLIC_SAFE` | unset (= `true`) | See section 0. Set to `false` only once the repo is private |
 
 Every action is pinned to a commit SHA: claude-code-action `4411a9e9…` (v1 = v1.0.290), checkout v4.2.2,
 setup-node v4.4.0, upload-artifact v4.6.2, download-artifact v4.3.0, google auth v2.1.10, and
@@ -107,7 +126,8 @@ segment containing `risk`. Such a PR may never change a number, limit, size, thr
    - rebases the PR on main in a read-only job;
    - refuses forbidden paths;
    - re-runs the touched specs;
-   - re-checks the window right before the merge;
+   - re-checks the window, and that your latest review is still APPROVED on the current head, right before
+     the merge;
    - checks main has not moved since the test, then squash-merges.
 
    It re-checks the window once more before it starts the API image build, and the merge to main is the deploy.
@@ -165,22 +185,32 @@ If this cannot be expressed in your plan's ruleset options, skip it. The rails i
 - In every step that runs an ops-fix script, the script is first written fresh from the pinned base commit with
   `git show <base>:scripts/ops-fix/<file>` (`main` for merges). Artifacts are only data (JSON, patch, text) and
   are downloaded before that. A fix cannot change the rules that judge it.
-- No job uses `actions/cache`, so no cache can be poisoned. Worker-fault records are small JSON artifacts. The
-  next run reads each one with `unzip -p` and `JSON.parse`, and never extracts it to disk.
+- No workflow in this repo reads or writes the GitHub Actions cache (`actions/cache` or docker `type=gha`). This
+  matters because not restoring a cache is not enough: any job on `main` can still write a cache entry that a
+  later job restores. That includes the ops-fix jobs where Claude-written code runs. The API image
+  (`api-image.yml`) therefore uses a GHCR registry cache (`grw-api:buildcache`), which only that job can write: it
+  is the only one with `packages: write`. A test fails if `type=gha` or `actions/cache` appears in any workflow.
+- Worker-fault records are small JSON artifacts. A record counts only if it comes from a run of `ops-fix.yml` on
+  `main`. The next run reads each one with `unzip -p` and `JSON.parse`, and never extracts it to disk.
 - Every git command in the workflows runs hardened, both after Claude or PR code has run and everywhere else:
   - no hooks and no fsmonitor;
   - no pager and no external diff;
-  - no global or system git config, and no replace refs.
-- The reviewer may write only `./OPS_FIX_REVIEW.json`; `.git/**` and `~/**` are denied to both Claudes. After the
-  review the workflow checks that:
+  - no global or system git config, and no replace refs;
+  - `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_CONFIG*` and the object-directory variables are removed
+    from the environment.
+- The reviewer has **no shell and no git**: its tools are Read, Glob, Grep, and Write for `./OPS_FIX_REVIEW.json`
+  only. Before the reviewer starts, a trusted step renders the diff (`.ops-fix/diff.patch`) and the history,
+  patches and blame of the touched files (`.ops-fix/log.txt`). `.git/**` and `~/**` are denied to both Claudes.
+  After the review the workflow checks that:
   - the tree and HEAD are unchanged;
-  - `.git/config` and `~/.gitconfig` hash the same as before.
+  - `.git/config`, `.git/info/exclude` and `~/.gitconfig` hash the same as before.
 
   Any difference discards the review.
 - `sudo` is disabled (harden-runner) wherever Claude or PR code runs.
 - The patch is built from an explicit list of changed files, always from NUL-separated git output (`-z`). A fix is
   rejected whatever the review says if it touches any of these paths:
-  - `.github/`, `.claude/`, `scripts/ops-fix/`, any `CLAUDE.md`;
+  - `.github/`, any `.claude/` directory, `scripts/ops-fix/`, any `CLAUDE*.md` (including `CLAUDE.local.md`),
+    any `.mcp.json`;
   - env files, key or credential files, `gha-creds*`;
   - `.json` outside `apps/`;
   - any path with non-ASCII or control characters, a backslash, edge spaces, or a leading `"`.

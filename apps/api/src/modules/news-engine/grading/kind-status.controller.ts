@@ -21,14 +21,16 @@ import type { EvaluateResult, PromotionService } from './promotion';
 
 type ReqUser = { userId?: string; role?: string };
 
-/** Owner only (same rule as the other owner features): HUB_OWNER_USER_ID when set, else an ADMIN. */
+/**
+ * Owner only: the JWT user must be HUB_OWNER_USER_ID. Fails CLOSED (M7): with HUB_OWNER_USER_ID unset nobody may
+ * approve a kind for live — unlike the softer owner features, this one moves real money, so "any ADMIN" is not enough.
+ */
 export function isNewsEngineOwner(user: ReqUser | undefined, ownerUserId: string): boolean {
-  if (!user?.userId) return false;
-  if (ownerUserId) return user.userId === ownerUserId;
-  return user.role === 'ADMIN';
+  if (!user?.userId || !ownerUserId) return false;
+  return user.userId === ownerUserId;
 }
 
-/** Runs after the global JwtAuthGuard (req.user populated from the JWT) and RolesGuard. */
+/** Runs after the global JwtAuthGuard (req.user populated from the JWT). */
 @Injectable()
 export class NewsEngineOwnerGuard implements CanActivate {
   constructor(private readonly config: ConfigService) {}
@@ -42,9 +44,10 @@ export class NewsEngineOwnerGuard implements CanActivate {
 }
 
 /**
- * POST /api/news-engine/kinds/:kind/approve-live — the owner's OK for a kind in `paper` to go live (Task 6). Stamps
- * owner_ok_at and re-evaluates at once: the kind goes live only if its rolling record also clears the live bar
- * (else it waits, and the OK stands until a demotion clears it). Owner JWT only (global JwtAuthGuard, then NewsEngineOwnerGuard — the TelegramOwnerGuard rule); a kind not in `paper` → 409.
+ * POST /api/news-engine/kinds/:kind/approve-live — the owner's OK for a kind in `paper` to go live (Task 6), valid
+ * only after the live-bar question went out on Telegram (the "awaiting owner OK" note). Stamps owner_ok_at and the
+ * approver, then re-evaluates at once: the kind goes live only if its rolling record still clears the live bar.
+ * Owner JWT only (global JwtAuthGuard, then NewsEngineOwnerGuard); a kind not awaiting an OK → 409.
  */
 @Controller('api/news-engine/kinds')
 @UseGuards(NewsEngineOwnerGuard)
@@ -56,7 +59,7 @@ export class KindStatusController {
   async approveLive(@Param('kind') kind: string, @Req() req: { user?: ReqUser }): Promise<{ status: NewsKindStatusRow; result: EvaluateResult }> {
     if (!isNewsKind(kind)) throw new BadRequestException(`unknown kind "${kind}" (one of ${NEWS_KINDS.join(', ')})`);
     const out = await this.promotion.approveLive(kind, new Date(), req.user?.userId ?? 'owner');
-    if (!out) throw new ConflictException(`kind "${kind}" is not in paper; only a paper kind can be approved for live`);
+    if (!out) throw new ConflictException(`kind "${kind}" is not awaiting an owner OK (only a paper kind whose live-bar question went out can be approved)`);
     return out;
   }
 }

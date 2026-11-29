@@ -33,6 +33,8 @@ export interface NewsEngineKindTrack {
   buckets: CalibrationBucket[];
   paperPnl: number;
   ownerOkAt: string | null;
+  /** Promotion note: "awaiting owner OK since …", who approved, why it was demoted (null = none). */
+  note: string | null;
   /** false = no status row yet (the `context` default). */
   stored: boolean;
 }
@@ -132,6 +134,7 @@ function kindTrack(s: NewsKindStatusRow): NewsEngineKindTrack {
     buckets: s.buckets,
     paperPnl: s.paperPnl,
     ownerOkAt: iso(s.ownerOkAt),
+    note: s.note,
     stored: s.stored,
   };
 }

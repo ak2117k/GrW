@@ -342,7 +342,9 @@ export class NewsEngineRepository {
             views,
             raw: json(input.raw),
             firstDueAt,
-            gradesComplete: input.views.length === 0,
+            // No views: nothing to grade. Views but no parseable horizon: viewsDue could never return it (Task 6 I5).
+            gradesComplete: input.views.length === 0 || firstDueAt === null,
+            ...(input.views.length > 0 && firstDueAt === null ? { gradesNote: 'bad-horizon' } : {}),
           },
         });
         return toView(r);
@@ -414,6 +416,17 @@ export class NewsEngineRepository {
    * Closes a view for grading without a full grade set (superseded revision, unparseable horizon, …): it leaves
    * viewsDue for good. `reason` is stored on the row (grades_note).
    */
+  /**
+   * Moves an open view's due time to `until` (never earlier than it already is), so a view the grader is holding
+   * (event + settle, data lag, missing data) leaves viewsDue until then instead of filling its page (Task 6 I4).
+   */
+  async deferView(viewId: string, until: Date): Promise<void> {
+    await this.db.newsThreadView.updateMany({
+      where: { id: viewId, gradesComplete: false, OR: [{ firstDueAt: null }, { firstDueAt: { lt: until } }] },
+      data: { firstDueAt: until },
+    });
+  }
+
   async markGradesComplete(viewId: string, reason: string): Promise<void> {
     await this.db.newsThreadView.update({ where: { id: viewId }, data: { gradesComplete: true, gradesNote: String(reason).slice(0, 500) } });
   }
@@ -502,6 +515,35 @@ export class NewsEngineRepository {
       update: data,
     });
     return toKindStatus(r);
+  }
+
+  /**
+   * Compare-and-set on news_kind_status (Task 6 I1): applies `patch` only if the row still has the state, owner OK
+   * and note the caller read in `expected` (a row not stored yet is created; a concurrent creator wins). Returns the
+   * new row, or null when someone else wrote first — the caller re-reads and decides again.
+   */
+  async casKindStatus(
+    kind: NewsKind,
+    expected: Pick<NewsKindStatusRow, 'stored' | 'state' | 'ownerOkAt' | 'note'>,
+    patch: NewsKindStatusPatch,
+    now: Date,
+  ): Promise<NewsKindStatusRow | null> {
+    const data = dropUndefined({ ...patch, buckets: patch.buckets === undefined ? undefined : requiredJson('buckets', patch.buckets) });
+    if (!expected.stored) {
+      try {
+        return toKindStatus(await this.db.newsKindStatus.create({ data: { kind, state: 'context', since: now, buckets: json([]), ...data } }));
+      } catch (err) {
+        if (isUnique(err)) return null;
+        throw err;
+      }
+    }
+    const res = await this.db.newsKindStatus.updateMany({
+      where: { kind, state: expected.state, ownerOkAt: expected.ownerOkAt, note: expected.note },
+      data,
+    });
+    if (!res?.count) return null;
+    const r = await this.db.newsKindStatus.findUnique({ where: { kind } });
+    return r ? toKindStatus(r) : null;
   }
 
   async deleteKindStatus(kind: NewsKind): Promise<void> {

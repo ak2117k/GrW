@@ -295,6 +295,8 @@ export interface CalibrationBucket {
   hi: number;
   n: number;
   hitRate: number;
+  /** Mean stated probability of the bucket's views (Task 6 M4: calibration is judged against it). */
+  meanP?: number;
 }
 
 export interface NewsKindStatusRow {

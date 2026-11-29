@@ -185,6 +185,8 @@ describe('GET /api/news-engine/kinds', () => {
     expect(res.kinds.map((k) => k.kind)).toEqual([...NEWS_KINDS]);
     expect(res.kinds.find((k) => k.kind === 'flows')).toMatchObject({ state: 'context', graded: 0, brier: null, hitRate: null, stored: false, since: new Date(0).toISOString() });
     expect(res.kinds.find((k) => k.kind === 'rates')?.buckets).toHaveLength(2);
+    // Task 6 I7: the promotion note (awaiting owner OK / who approved / why demoted) is exposed
+    expect(res.kinds.find((k) => k.kind === 'flows')).toHaveProperty('note', null);
   });
 });
 

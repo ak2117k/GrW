@@ -7,6 +7,7 @@ import {
   GraderService,
   gradeMove,
   nextBarCloseAfter,
+  oneSessionBefore,
   settleEndFor,
   type GradeEvent,
   type GradeMarket,
@@ -16,6 +17,10 @@ import {
 /** IST wall time → Date. */
 const ist = (s: string) => new Date(`${s}+05:30`);
 const clock = makeSentinelClock('');
+const withMondayHoliday = () =>
+  new SessionClock({
+    holidays: { ...MARKET_HOLIDAYS, 2026: [...(MARKET_HOLIDAYS[2026] ?? []), { date: '2026-12-07', name: 'test holiday', exchanges: ['NSE', 'BSE', 'NFO'] }] },
+  });
 
 describe('calendar helpers', () => {
   it('exchange of an underlying', () => {
@@ -25,48 +30,46 @@ describe('calendar helpers', () => {
     expect(exchangeOfUnderlying('SBIN')).toBe('NSE');
   });
 
-  it('next 15m bar close: inside the session, before the open, after the close / weekend', () => {
+  it('next 15m bar close (M1: always a bar ending after the view, never before)', () => {
     expect(nextBarCloseAfter(clock, 'NSE', ist('2026-12-01T10:07:00'))).toEqual(ist('2026-12-01T10:15:00'));
     expect(nextBarCloseAfter(clock, 'NSE', ist('2026-12-01T10:15:00'))).toEqual(ist('2026-12-01T10:30:00'));
     expect(nextBarCloseAfter(clock, 'NSE', ist('2026-12-01T08:00:00'))).toEqual(ist('2026-12-01T09:30:00'));
-    // Sunday 29 Nov 15:04 (the SBI Research story) → Monday's first bar
     expect(nextBarCloseAfter(clock, 'NSE', ist('2026-11-29T15:04:00'))).toEqual(ist('2026-11-30T09:30:00'));
-    // last bar of the day ends at the close (15:15 → 15:30)
     expect(nextBarCloseAfter(clock, 'NSE', ist('2026-12-01T15:20:00'))).toEqual(ist('2026-12-01T15:30:00'));
   });
 
-  it('+1 trading day settle: same IST time on the next trading day', () => {
-    const mpc: GradeEvent = { kind: 'rbi_mpc', startsAt: ist('2026-12-04T10:00:00'), allDay: false };
-    expect(settleEndFor(clock, 'NSE', mpc)).toEqual(ist('2026-12-07T10:00:00')); // Fri → Mon
+  it('one trading session before, in session time', () => {
+    expect(oneSessionBefore(clock, 'NSE', ist('2026-12-02T15:30:00'))).toEqual(ist('2026-12-02T09:15:00'));
+    expect(oneSessionBefore(clock, 'NSE', ist('2026-12-02T09:45:00'))).toEqual(ist('2026-12-01T09:45:00'));
+    expect(oneSessionBefore(clock, 'NSE', ist('2026-12-05T12:00:00'))).toEqual(ist('2026-12-04T09:15:00')); // Saturday → Fri open
+    expect(oneSessionBefore(clock, 'NSE', ist('2026-12-28T10:15:00'))).toEqual(ist('2026-12-24T10:15:00')); // over Christmas + weekend
+  });
+
+  it('settle (shared settleEndOf): the close of the next trading session after the event', () => {
+    expect(settleEndFor(clock, 'NSE', { kind: 'rbi_mpc', startsAt: ist('2026-12-04T10:00:00'), allDay: false })).toEqual(ist('2026-12-07T15:30:00'));
   });
 
   it('Review Focus 4: a Friday event before a Monday holiday settles on Tuesday', () => {
-    const withHoliday = new SessionClock({
-      holidays: { ...MARKET_HOLIDAYS, 2026: [...(MARKET_HOLIDAYS[2026] ?? []), { date: '2026-12-07', name: 'test holiday', exchanges: ['NSE', 'BSE', 'NFO'] }] },
-    });
-    const mpc: GradeEvent = { kind: 'rbi_mpc', startsAt: ist('2026-12-04T10:00:00'), allDay: false };
-    expect(settleEndFor(withHoliday, 'NSE', mpc)).toEqual(ist('2026-12-08T10:00:00'));
+    expect(settleEndFor(withMondayHoliday(), 'NSE', { kind: 'rbi_mpc', startsAt: ist('2026-12-04T10:00:00'), allDay: false })).toEqual(ist('2026-12-08T15:30:00'));
   });
 
-  it('results on the day before Christmas (Fri holiday) settle at Monday close; all-day row → the close', () => {
-    const res: GradeEvent = { kind: 'results', startsAt: ist('2026-12-24T00:00:00'), allDay: true };
-    expect(settleEndFor(clock, 'NSE', res)).toEqual(ist('2026-12-28T15:30:00'));
+  it('results dated Christmas (Fri holiday) settle at Monday close', () => {
+    expect(settleEndFor(clock, 'NSE', { kind: 'results', startsAt: ist('2026-12-25T00:00:00'), allDay: true })).toEqual(ist('2026-12-28T15:30:00'));
   });
 
-  it('+2 h settle outside the NSE session moves to the next session first bar; on MCX it stays', () => {
+  it('+2 h settle outside the NSE session moves to the next session close; on MCX it stays', () => {
     const cpi: GradeEvent = { kind: 'us_cpi', startsAt: ist('2026-12-11T19:00:00'), allDay: false };
-    expect(settleEndFor(clock, 'NSE', cpi)).toEqual(ist('2026-12-14T09:30:00'));
+    expect(settleEndFor(clock, 'NSE', cpi)).toEqual(ist('2026-12-14T15:30:00'));
     expect(settleEndFor(clock, 'MCX', cpi)).toEqual(ist('2026-12-11T21:00:00'));
   });
 
-  it('a timed +1-day settle after the close clamps to that day close', () => {
-    const r: GradeEvent = { kind: 'results', startsAt: ist('2026-12-01T17:00:00'), allDay: false };
-    expect(settleEndFor(clock, 'NSE', r)).toEqual(ist('2026-12-02T15:30:00'));
+  it('an event after the close settles at the next day close', () => {
+    expect(settleEndFor(clock, 'NSE', { kind: 'results', startsAt: ist('2026-12-01T17:00:00'), allDay: false })).toEqual(ist('2026-12-02T15:30:00'));
   });
 });
 
 describe('gradeMove', () => {
-  it('±0.3 ATR band; hit by sign', () => {
+  it('±0.3 daily-ATR band; hit by sign', () => {
     expect(gradeMove('UP', 100, 103, 5)).toEqual({ moveAtr: 0.6, inBand: false, directionHit: true });
     expect(gradeMove('UP', 100, 101, 5)).toEqual({ moveAtr: 0.2, inBand: true, directionHit: null });
     expect(gradeMove('UP', 100, 98.5, 5)).toEqual({ moveAtr: -0.3, inBand: true, directionHit: null });
@@ -77,18 +80,20 @@ describe('gradeMove', () => {
 
 // ─── GraderService with an in-memory repository ─────────────────────────────────────────────────────────────
 
-const tv = (underlying: string, horizonEnd: string, o: Partial<ThreadView> = {}): ThreadView => ({
+const tv = (underlying: string, horizonEnd: Date | string, o: Partial<ThreadView> = {}): ThreadView => ({
   underlying,
   direction: 'UP',
   probability: 0.7,
   moveBand: 'MEDIUM',
-  horizonEnd,
+  horizonEnd: typeof horizonEnd === 'string' ? horizonEnd : horizonEnd.toISOString(),
   pricedIn: 0.2,
   reasons: ['r'],
   ...o,
 });
 
-function harness(opts: { threads: NewsThreadRow[]; views: Array<Partial<NewsThreadViewRow> & { id: string; threadId: string; madeAt: Date; views: ThreadView[] }>; clock?: SessionClock; mode?: 'off' | 'shadow' | 'on' }) {
+type ViewSeed = Partial<NewsThreadViewRow> & { id: string; threadId: string; madeAt: Date; views: ThreadView[] };
+
+function harness(opts: { threads: NewsThreadRow[]; views: ViewSeed[]; clock?: SessionClock; mode?: 'off' | 'shadow' | 'on'; events?: Record<string, GradeEvent> }) {
   const views: NewsThreadViewRow[] = opts.views.map((v, i) => ({
     revision: i + 1,
     trigger: 'test',
@@ -104,20 +109,25 @@ function harness(opts: { threads: NewsThreadRow[]; views: Array<Partial<NewsThre
     ...v,
   }));
   const grades: NewsViewGradeRow[] = [];
+  const dueAt = new Map<string, number>();
   const repo = {
     getThread: jest.fn(async (id: string) => opts.threads.find((t) => t.id === id) ?? null),
     viewsOf: jest.fn(async (threadId: string) => views.filter((v) => v.threadId === threadId).sort((a, b) => b.revision - a.revision)),
+    gradesOf: jest.fn(async (viewId: string) => grades.filter((g) => g.viewId === viewId)),
     viewsDue: jest.fn(async (now: Date) =>
       views
-        .filter((v) => !v.gradesComplete)
+        .filter((v) => !v.gradesComplete && (dueAt.get(v.id) ?? -Infinity) <= now.getTime())
         .map((view) => ({
           view,
           due: view.views.filter((x) => Date.parse(x.horizonEnd) <= now.getTime() && !grades.some((g) => g.viewId === view.id && g.underlying === x.underlying)),
         }))
         .filter((d) => d.due.length > 0),
     ),
+    deferView: jest.fn(async (viewId: string, until: Date) => {
+      dueAt.set(viewId, Math.max(dueAt.get(viewId) ?? -Infinity, until.getTime()));
+    }),
     createGrade: jest.fn(async (input: NewsViewGradeInput) => {
-      const row: NewsViewGradeRow = { id: `g${grades.length + 1}`, tradePnl: null, paperTradeId: null, backfilled: false, ...input } as NewsViewGradeRow;
+      const row = { id: `g${grades.length + 1}`, tradePnl: null, paperTradeId: null, backfilled: false, ...input } as NewsViewGradeRow;
       grades.push(row);
       const v = views.find((x) => x.id === input.viewId)!;
       if (v.views.every((x) => grades.some((g) => g.viewId === v.id && g.underlying === x.underlying))) v.gradesComplete = true;
@@ -132,16 +142,14 @@ function harness(opts: { threads: NewsThreadRow[]; views: Array<Partial<NewsThre
     updateGrade: jest.fn(async (id: string, patch: Partial<NewsViewGradeRow>) => Object.assign(grades.find((g) => g.id === id)!, patch)),
   };
   const market = {
-    close15mAt: jest.fn<Promise<number | null>, [string, Date]>(async (_u, at) => (at.getTime() < Date.parse('2026-12-02T00:00:00Z') ? 50_000 : 50_600)),
+    close15mAt: jest.fn<Promise<number | null>, [string, Date, Date]>(async (_u, at) => (at.getTime() < Date.parse('2026-12-02T00:00:00Z') ? 50_000 : 50_600)),
     dailyAtr: jest.fn<Promise<number | null>, [string, Date]>(async () => 500),
   } satisfies GradeMarket;
-  const events: Record<string, GradeEvent> = {
-    mpc: { kind: 'rbi_mpc', startsAt: ist('2026-12-04T10:00:00'), allDay: false },
-  };
+  const events: Record<string, GradeEvent> = opts.events ?? { mpc: { kind: 'rbi_mpc', startsAt: ist('2026-12-04T10:00:00'), allDay: false } };
   const sources = {
-    eventById: jest.fn(async (id: string) => events[id] ?? null),
-    newsLeadTrade: jest.fn<ReturnType<GradeSources['newsLeadTrade']>, Parameters<GradeSources['newsLeadTrade']>>(async () => null),
-    tradeById: jest.fn<ReturnType<GradeSources['tradeById']>, Parameters<GradeSources['tradeById']>>(async () => null),
+    eventById: jest.fn<ReturnType<GradeSources['eventById']>, Parameters<GradeSources['eventById']>>(async (id) => events[id] ?? null),
+    newsLeadTrades: jest.fn<ReturnType<GradeSources['newsLeadTrades']>, Parameters<GradeSources['newsLeadTrades']>>(async () => null),
+    tradesByIds: jest.fn<ReturnType<GradeSources['tradesByIds']>, Parameters<GradeSources['tradesByIds']>>(async () => null),
   };
   const promotion = { evaluate: jest.fn(async () => ({})) };
   const svc = new GraderService(repo as never, opts.mode ?? 'shadow', market, sources, promotion as never, opts.clock ?? clock);
@@ -165,82 +173,101 @@ const thread = (o: Partial<NewsThreadRow> = {}): NewsThreadRow => ({
 describe('GraderService.tick', () => {
   it('Review Focus 2: a DAYS view linked to the MPC 4 days out is not graded before event + settle (SBI/RBI case)', async () => {
     const h = harness({
-      threads: [thread({ eventId: 'mpc', horizonEnd: ist('2026-12-07T10:00:00') })],
-      views: [{ id: 'v1', threadId: 't1', madeAt: ist('2026-11-29T15:20:00'), views: [tv('BANKNIFTY', ist('2026-12-01T15:30:00').toISOString())] }],
+      threads: [thread({ eventId: 'mpc', horizonEnd: ist('2026-12-07T15:30:00') })],
+      views: [{ id: 'v1', threadId: 't1', madeAt: ist('2026-11-29T15:20:00'), views: [tv('BANKNIFTY', ist('2026-12-01T15:30:00'))] }],
     });
-    for (const at of ['2026-12-01T16:00:00', '2026-12-04T10:30:00', '2026-12-05T12:00:00', '2026-12-07T10:15:00']) {
-      const r = await h.svc.tick(ist(at));
-      expect(r.graded).toBe(0);
-      expect(r.held).toBe(1);
+    for (const at of ['2026-12-01T16:00:00', '2026-12-04T10:30:00', '2026-12-05T12:00:00', '2026-12-07T15:40:00']) {
+      expect((await h.svc.tick(ist(at))).graded).toBe(0);
     }
     expect(h.repo.createGrade).not.toHaveBeenCalled();
+    // I4: the held view is pushed out of the due page until it can be graded
+    expect(h.repo.deferView).toHaveBeenCalledWith('v1', ist('2026-12-07T15:50:00'));
 
-    const r = await h.svc.tick(ist('2026-12-07T10:30:00'));
+    const r = await h.svc.tick(ist('2026-12-07T16:00:00'));
     expect(r.graded).toBe(1);
-    expect(h.grades[0]).toMatchObject({
-      viewId: 'v1',
-      underlying: 'BANKNIFTY',
-      kind: 'rates',
-      horizonEnd: ist('2026-12-07T10:00:00'),
-      moveAtr: 1.2,
-      inBand: false,
-      directionHit: true,
-      backfilled: false,
-    });
-    // graded_at = when the row is written, never the horizon end
-    expect(h.grades[0].gradedAt).toEqual(ist('2026-12-07T10:30:00'));
-    // reference = the first 15m bar after the Sunday view: Monday 09:30; daily ATR from sessions before the story's day
-    expect(h.market.close15mAt).toHaveBeenCalledWith('BANKNIFTY', ist('2026-11-30T09:30:00'));
+    expect(h.grades[0]).toMatchObject({ viewId: 'v1', underlying: 'BANKNIFTY', kind: 'rates', horizonEnd: ist('2026-12-07T15:30:00'), moveAtr: 1.2, directionHit: true, backfilled: false });
+    expect(h.grades[0].gradedAt).toEqual(ist('2026-12-07T16:00:00')); // graded_at = write time
+    // M1: the reference bar is the first one closing after the view, and may not be older than the view
+    expect(h.market.close15mAt).toHaveBeenCalledWith('BANKNIFTY', ist('2026-11-30T09:30:00'), ist('2026-11-29T15:20:00'));
+    // daily ATR from the sessions before the story's IST day
     expect(h.market.dailyAtr).toHaveBeenCalledWith('BANKNIFTY', ist('2026-11-29T00:00:00'));
-    expect(h.market.close15mAt).toHaveBeenCalledWith('BANKNIFTY', ist('2026-12-07T10:00:00'));
   });
 
   it('Review Focus 4: the event settle on a Friday before a Monday holiday holds through Tuesday', async () => {
-    const withHoliday = new SessionClock({
-      holidays: { ...MARKET_HOLIDAYS, 2026: [...(MARKET_HOLIDAYS[2026] ?? []), { date: '2026-12-07', name: 'test holiday', exchanges: ['NSE', 'BSE', 'NFO'] }] },
-    });
     const h = harness({
-      clock: withHoliday,
-      threads: [thread({ eventId: 'mpc', horizonEnd: null })],
-      views: [{ id: 'v1', threadId: 't1', madeAt: ist('2026-12-02T11:00:00'), views: [tv('BANKNIFTY', ist('2026-12-04T15:30:00').toISOString())] }],
+      clock: withMondayHoliday(),
+      threads: [thread({ eventId: 'mpc' })],
+      views: [{ id: 'v1', threadId: 't1', madeAt: ist('2026-12-02T11:00:00'), views: [tv('BANKNIFTY', ist('2026-12-04T15:30:00'))] }],
     });
     expect((await h.svc.tick(ist('2026-12-07T12:00:00'))).graded).toBe(0);
-    expect((await h.svc.tick(ist('2026-12-08T10:10:00'))).graded).toBe(0); // data lag
-    expect((await h.svc.tick(ist('2026-12-08T10:30:00'))).graded).toBe(1);
-    expect(h.grades[0].horizonEnd).toEqual(ist('2026-12-08T10:00:00'));
+    expect((await h.svc.tick(ist('2026-12-08T15:40:00'))).graded).toBe(0);
+    expect((await h.svc.tick(ist('2026-12-08T16:00:00'))).graded).toBe(1);
+    expect(h.grades[0].horizonEnd).toEqual(ist('2026-12-08T15:30:00'));
   });
 
   it('a horizon over the weekend with no session after the view rolls to the first bar after the reference', async () => {
     const h = harness({
       threads: [thread()],
-      views: [{ id: 'v1', threadId: 't1', madeAt: ist('2026-12-04T16:00:00'), views: [tv('NIFTY', ist('2026-12-05T12:00:00').toISOString())] }],
+      views: [{ id: 'v1', threadId: 't1', madeAt: ist('2026-12-04T16:00:00'), views: [tv('NIFTY', ist('2026-12-05T12:00:00'))] }],
     });
     expect((await h.svc.tick(ist('2026-12-05T13:00:00'))).graded).toBe(0);
     expect((await h.svc.tick(ist('2026-12-07T10:10:00'))).graded).toBe(1);
     expect(h.grades[0].horizonEnd).toEqual(ist('2026-12-07T09:45:00'));
-    expect(h.market.close15mAt).toHaveBeenCalledWith('NIFTY', ist('2026-12-07T09:30:00'));
   });
 
-  it('only the revision in force at gradeAt is graded; the superseded one is closed', async () => {
+  it('C1: daily pre-session revisions + a post-move revision → the pre-move call (newest ≥ 1 session before gradeAt) is graded', async () => {
+    const horizon = ist('2026-12-02T15:30:00');
     const h = harness({
       threads: [thread()],
       views: [
-        { id: 'v1', threadId: 't1', madeAt: ist('2026-12-01T10:00:00'), views: [tv('BANKNIFTY', ist('2026-12-02T15:30:00').toISOString())] },
-        { id: 'v2', threadId: 't1', madeAt: ist('2026-12-02T11:00:00'), views: [tv('BANKNIFTY', ist('2026-12-03T15:30:00').toISOString(), { probability: 0.8 })] },
+        { id: 'mon', threadId: 't1', madeAt: ist('2026-11-30T08:45:00'), views: [tv('BANKNIFTY', horizon, { probability: 0.6 })] },
+        { id: 'tue', threadId: 't1', madeAt: ist('2026-12-01T08:45:00'), views: [tv('BANKNIFTY', horizon, { probability: 0.62 })] },
+        { id: 'wed', threadId: 't1', madeAt: ist('2026-12-02T08:45:00'), views: [tv('BANKNIFTY', horizon, { probability: 0.65 })] },
+        // the market moved at 11:00; the agent re-read it at 12:00
+        { id: 'post', threadId: 't1', madeAt: ist('2026-12-02T12:00:00'), views: [tv('BANKNIFTY', horizon, { probability: 0.9 })] },
       ],
     });
-    const r = await h.svc.tick(ist('2026-12-03T16:00:00'));
-    expect(r.graded).toBe(1);
-    expect(h.grades.map((g) => [g.viewId, g.probability])).toEqual([['v2', 0.8]]);
+    await h.svc.tick(ist('2026-12-02T16:00:00'));
+    expect(h.grades.map((g) => [g.viewId, g.probability])).toEqual([['wed', 0.65]]);
+    for (const id of ['mon', 'tue', 'post']) expect(h.repo.markGradesComplete).toHaveBeenCalledWith(id, 'superseded');
+  });
+
+  it('C1: event-linked — the newest revision made before the event is graded; one made after the event start is closed post-event', async () => {
+    const settleHorizon = ist('2026-12-07T15:30:00');
+    const h = harness({
+      threads: [thread({ eventId: 'mpc', horizonEnd: settleHorizon })],
+      views: [
+        { id: 'r1', threadId: 't1', madeAt: ist('2026-11-30T08:45:00'), views: [tv('BANKNIFTY', settleHorizon)] },
+        { id: 'r2', threadId: 't1', madeAt: ist('2026-12-03T08:45:00'), views: [tv('BANKNIFTY', settleHorizon, { probability: 0.75 })] },
+        { id: 'r3', threadId: 't1', madeAt: ist('2026-12-04T11:00:00'), views: [tv('BANKNIFTY', settleHorizon, { probability: 0.93 })] },
+      ],
+    });
+    await h.svc.tick(ist('2026-12-07T16:00:00'));
+    expect(h.grades.map((g) => [g.viewId, g.probability])).toEqual([['r2', 0.75]]);
+    expect(h.repo.markGradesComplete).toHaveBeenCalledWith('r1', 'superseded');
+    expect(h.repo.markGradesComplete).toHaveBeenCalledWith('r3', 'post-event');
+  });
+
+  it('I4: a superseded revision is closed as soon as that is certain, before its event hold ends', async () => {
+    const h = harness({
+      threads: [thread({ eventId: 'mpc', horizonEnd: ist('2026-12-07T15:30:00') })],
+      views: [
+        { id: 'v1', threadId: 't1', madeAt: ist('2026-11-30T10:00:00'), views: [tv('BANKNIFTY', ist('2026-12-01T15:30:00'))] },
+        { id: 'v2', threadId: 't1', madeAt: ist('2026-12-01T10:00:00'), views: [tv('BANKNIFTY', ist('2026-12-01T15:30:00'))] },
+      ],
+    });
+    await h.svc.tick(ist('2026-12-01T16:00:00'));
     expect(h.repo.markGradesComplete).toHaveBeenCalledWith('v1', 'superseded');
+    expect(h.repo.markGradesComplete).not.toHaveBeenCalledWith('v2', expect.anything());
+    expect(h.repo.deferView).toHaveBeenCalledWith('v2', ist('2026-12-07T15:50:00'));
   });
 
   it('a revision made after the older one’s gradeAt does not supersede it', async () => {
     const h = harness({
       threads: [thread()],
       views: [
-        { id: 'v1', threadId: 't1', madeAt: ist('2026-12-01T10:00:00'), views: [tv('BANKNIFTY', ist('2026-12-02T11:00:00').toISOString())] },
-        { id: 'v2', threadId: 't1', madeAt: ist('2026-12-02T14:00:00'), views: [tv('BANKNIFTY', ist('2026-12-03T15:30:00').toISOString())] },
+        { id: 'v1', threadId: 't1', madeAt: ist('2026-12-01T10:00:00'), views: [tv('BANKNIFTY', ist('2026-12-02T11:00:00'))] },
+        { id: 'v2', threadId: 't1', madeAt: ist('2026-12-02T14:00:00'), views: [tv('BANKNIFTY', ist('2026-12-03T15:30:00'))] },
       ],
     });
     await h.svc.tick(ist('2026-12-02T12:00:00'));
@@ -248,10 +275,23 @@ describe('GraderService.tick', () => {
     expect(h.repo.markGradesComplete).not.toHaveBeenCalled();
   });
 
+  it('I2: an event-linked thread whose event cannot be read is held, then closed no-event after 5 days', async () => {
+    const h = harness({
+      threads: [thread({ eventId: 'gone' })],
+      views: [{ id: 'v1', threadId: 't1', madeAt: ist('2026-12-01T10:00:00'), views: [tv('NIFTY', ist('2026-12-02T15:30:00'))] }],
+    });
+    h.sources.eventById.mockRejectedValueOnce(new Error('db down'));
+    expect(await h.svc.tick(ist('2026-12-02T16:00:00'))).toMatchObject({ graded: 0, held: 1 });
+    expect(await h.svc.tick(ist('2026-12-03T16:00:00'))).toMatchObject({ graded: 0, held: 1 }); // missing row
+    expect(h.repo.createGrade).not.toHaveBeenCalled();
+    expect(await h.svc.tick(ist('2026-12-08T16:00:00'))).toMatchObject({ closed: 1 });
+    expect(h.repo.markGradesComplete).toHaveBeenCalledWith('v1', 'no-event');
+  });
+
   it('an unparseable horizonEnd is closed bad-horizon once the rest is graded', async () => {
     const h = harness({
       threads: [thread()],
-      views: [{ id: 'v1', threadId: 't1', madeAt: ist('2026-12-01T10:00:00'), views: [tv('NIFTY', ist('2026-12-02T15:30:00').toISOString()), tv('BANKNIFTY', 'next week')] }],
+      views: [{ id: 'v1', threadId: 't1', madeAt: ist('2026-12-01T10:00:00'), views: [tv('NIFTY', ist('2026-12-02T15:30:00')), tv('BANKNIFTY', 'next week')] }],
     });
     await h.svc.tick(ist('2026-12-02T16:00:00'));
     expect(h.grades.map((g) => g.underlying)).toEqual(['NIFTY']);
@@ -261,43 +301,57 @@ describe('GraderService.tick', () => {
   it('missing prices hold the grade, then close it no-data after 5 days', async () => {
     const h = harness({
       threads: [thread()],
-      views: [{ id: 'v1', threadId: 't1', madeAt: ist('2026-12-01T10:00:00'), views: [tv('NIFTY', ist('2026-12-02T15:30:00').toISOString())] }],
+      views: [{ id: 'v1', threadId: 't1', madeAt: ist('2026-12-01T10:00:00'), views: [tv('NIFTY', ist('2026-12-02T15:30:00'))] }],
     });
     h.market.dailyAtr.mockResolvedValue(null);
     expect(await h.svc.tick(ist('2026-12-02T16:00:00'))).toMatchObject({ graded: 0, held: 1, closed: 0 });
-    expect(h.repo.markGradesComplete).not.toHaveBeenCalled();
     expect(await h.svc.tick(ist('2026-12-08T16:00:00'))).toMatchObject({ graded: 0, closed: 1 });
     expect(h.repo.markGradesComplete).toHaveBeenCalledWith('v1', 'no-data');
   });
 
-  it('trade P&L from the linked NEWS_LEAD paper trade; an open trade is filled in on a later tick', async () => {
+  it('M5: no trading session found (calendar gap) holds, then closes calendar-gap after 10 days', async () => {
+    const shut = { tradingWindow: () => null, isOpen: () => false, isTradingDay: () => false } as unknown as SessionClock;
+    const h = harness({
+      clock: shut,
+      threads: [thread()],
+      views: [{ id: 'v1', threadId: 't1', madeAt: ist('2026-12-01T10:00:00'), views: [tv('NIFTY', ist('2026-12-02T15:30:00'))] }],
+    });
+    expect(await h.svc.tick(ist('2026-12-03T16:00:00'))).toMatchObject({ held: 1, closed: 0 });
+    expect(await h.svc.tick(ist('2026-12-13T16:00:00'))).toMatchObject({ closed: 1 });
+    expect(h.repo.markGradesComplete).toHaveBeenCalledWith('v1', 'calendar-gap');
+  });
+
+  it('I3: NEWS_LEAD trades over the whole thread, each attributed once; ids stored; open ones filled in later', async () => {
     const h = harness({
       threads: [thread()],
       views: [
-        { id: 'v1', threadId: 't1', madeAt: ist('2026-12-01T10:00:00'), views: [tv('NIFTY', ist('2026-12-02T15:30:00').toISOString())] },
-        { id: 'v2', threadId: 't2', madeAt: ist('2026-12-01T10:00:00'), views: [tv('BANKNIFTY', ist('2026-12-02T15:30:00').toISOString())] },
+        { id: 'v1', threadId: 't1', madeAt: ist('2026-11-30T10:00:00'), views: [tv('NIFTY', ist('2026-12-01T15:30:00'))] },
+        { id: 'v2', threadId: 't1', madeAt: ist('2026-12-02T10:00:00'), views: [tv('NIFTY', ist('2026-12-03T15:30:00'))] },
       ],
-      // second thread for the open trade
     });
-    (h.repo.getThread as jest.Mock).mockImplementation(async (id: string) => thread({ id }));
-    h.sources.newsLeadTrade.mockImplementation(async (threadId) =>
-      threadId === 't1' ? { id: 'tr1', netPnl: 1234.5, closed: true } : { id: 'tr2', netPnl: null, closed: false },
-    );
-    await h.svc.tick(ist('2026-12-02T16:00:00'));
-    expect(h.sources.newsLeadTrade).toHaveBeenCalledWith('t1', 'NIFTY', ist('2026-12-01T10:00:00'), ist('2026-12-02T15:30:00'));
-    expect(h.grades.find((g) => g.viewId === 'v1')).toMatchObject({ tradePnl: 1234.5, paperTradeId: 'tr1' });
-    expect(h.grades.find((g) => g.viewId === 'v2')).toMatchObject({ tradePnl: null, paperTradeId: 'tr2' });
+    h.sources.newsLeadTrades.mockResolvedValueOnce({ ids: ['a', 'b'], netPnl: 900, closed: true });
+    await h.svc.tick(ist('2026-12-01T16:00:00'));
+    // from the thread's first sighting (whole thread), not from the view
+    expect(h.sources.newsLeadTrades).toHaveBeenLastCalledWith('t1', 'NIFTY', new Date(thread().firstSeen.getTime() - 1), ist('2026-12-01T15:30:00'), []);
+    expect(h.grades[0]).toMatchObject({ viewId: 'v1', paperTradeId: 'a,b', tradePnl: 900 });
 
-    h.sources.tradeById.mockResolvedValue({ id: 'tr2', netPnl: -800, closed: true });
-    const r = await h.svc.tick(ist('2026-12-03T10:00:00'));
+    h.sources.newsLeadTrades.mockResolvedValueOnce({ ids: ['c'], netPnl: null, closed: false });
+    await h.svc.tick(ist('2026-12-03T16:00:00'));
+    // the next grade starts where the previous one ended and never re-counts its trades
+    expect(h.sources.newsLeadTrades).toHaveBeenLastCalledWith('t1', 'NIFTY', ist('2026-12-01T15:30:00'), ist('2026-12-03T15:30:00'), ['a', 'b']);
+    expect(h.grades[1]).toMatchObject({ viewId: 'v2', paperTradeId: 'c', tradePnl: null });
+
+    h.sources.tradesByIds.mockResolvedValueOnce({ ids: ['c'], netPnl: -800, closed: true });
+    const r = await h.svc.tick(ist('2026-12-04T10:00:00'));
+    expect(h.sources.tradesByIds).toHaveBeenCalledWith(['c']);
     expect(r.tradesRefreshed).toBe(1);
-    expect(h.grades.find((g) => g.viewId === 'v2')?.tradePnl).toBe(-800);
+    expect(h.grades[1].tradePnl).toBe(-800);
   });
 
   it('a backfilled view is graded as backfilled (never counted by promotion)', async () => {
     const h = harness({
       threads: [thread()],
-      views: [{ id: 'v1', threadId: 't1', madeAt: ist('2026-12-01T10:00:00'), backfilled: true, views: [tv('NIFTY', ist('2026-12-02T15:30:00').toISOString())] }],
+      views: [{ id: 'v1', threadId: 't1', madeAt: ist('2026-12-01T10:00:00'), backfilled: true, views: [tv('NIFTY', ist('2026-12-02T15:30:00'))] }],
     });
     await h.svc.tick(ist('2026-12-02T16:00:00'));
     expect(h.grades[0].backfilled).toBe(true);
@@ -317,7 +371,7 @@ describe('GraderService.tick', () => {
   it('a view of a deleted thread is closed', async () => {
     const h = harness({
       threads: [],
-      views: [{ id: 'v1', threadId: 'gone', madeAt: ist('2026-12-01T10:00:00'), views: [tv('NIFTY', ist('2026-12-02T15:30:00').toISOString())] }],
+      views: [{ id: 'v1', threadId: 'gone', madeAt: ist('2026-12-01T10:00:00'), views: [tv('NIFTY', ist('2026-12-02T15:30:00'))] }],
     });
     await h.svc.tick(ist('2026-12-02T16:00:00'));
     expect(h.repo.markGradesComplete).toHaveBeenCalledWith('v1', 'no-thread');

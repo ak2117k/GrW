@@ -15,19 +15,19 @@ describe('KindStatusController', () => {
     expect(Reflect.getMetadata(GUARDS_METADATA, KindStatusController)).toEqual([NewsEngineOwnerGuard]);
   });
 
-  it('owner guard: HUB_OWNER_USER_ID when set, else ADMIN; no JWT user → 403', () => {
+  it('owner guard: only HUB_OWNER_USER_ID; M7 fails closed when it is unset (no ADMIN fallback); no JWT user → 403', () => {
     expect(isNewsEngineOwner({ userId: 'u1', role: 'USER' }, 'u1')).toBe(true);
     expect(isNewsEngineOwner({ userId: 'u2', role: 'ADMIN' }, 'u1')).toBe(false);
-    expect(isNewsEngineOwner({ userId: 'u2', role: 'ADMIN' }, '')).toBe(true);
-    expect(isNewsEngineOwner({ userId: 'u2', role: 'USER' }, '')).toBe(false);
+    expect(isNewsEngineOwner({ userId: 'u2', role: 'ADMIN' }, '')).toBe(false);
     expect(isNewsEngineOwner(undefined, '')).toBe(false);
     const guard = new NewsEngineOwnerGuard(config('u1'));
     expect(guard.canActivate(ctxOf({ userId: 'u1' }))).toBe(true);
     expect(() => guard.canActivate(ctxOf({ userId: 'u9', role: 'ADMIN' }))).toThrow(ForbiddenException);
     expect(() => guard.canActivate(ctxOf(undefined))).toThrow(ForbiddenException);
+    expect(() => new NewsEngineOwnerGuard(config('')).canActivate(ctxOf({ userId: 'u1', role: 'ADMIN' }))).toThrow(ForbiddenException);
   });
 
-  it('unknown kind → 400; kind not in paper → 409; paper → approve and return the status', async () => {
+  it('unknown kind → 400; kind not awaiting an OK → 409; awaiting → approve and return the status', async () => {
     const promotion = { approveLive: jest.fn() };
     const c = new KindStatusController(promotion as never);
     await expect(c.approveLive('nonsense', { user: { userId: 'u1' } })).rejects.toBeInstanceOf(BadRequestException);

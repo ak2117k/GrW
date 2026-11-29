@@ -1,4 +1,4 @@
-import { calibration, outcomeOf, CALIBRATION_BUCKETS } from './calibration';
+import { calibration, outcomeOf, primaryPerView, CALIBRATION_BUCKETS } from './calibration';
 
 const g = (probability: number, directionHit: boolean | null) => ({ probability, directionHit });
 
@@ -22,11 +22,30 @@ describe('calibration', () => {
 
   it('buckets are 10-point wide, lo inclusive, the top one includes 1.0; only non-empty ones are returned', () => {
     const r = calibration([g(0.5, true), g(0.59, false), g(0.6, true), g(0.95, true), g(1, false)]);
-    expect(r.buckets).toEqual([
+    expect(r.buckets.map(({ meanP: _m, ...b }) => b)).toEqual([
       { lo: 0.5, hi: 0.6, n: 2, hitRate: 0.5 },
       { lo: 0.6, hi: 0.7, n: 1, hitRate: 1 },
       { lo: 0.9, hi: 1, n: 2, hitRate: 0.5 },
     ]);
+  });
+
+  it('M4: each bucket carries the mean stated probability of its views', () => {
+    const r = calibration([g(0.6, true), g(0.68, false)]);
+    expect(r.buckets[0].meanP).toBeCloseTo(0.64, 10);
+  });
+
+  it('I6: one outcome per view — the primary underlying is the one with the largest |p − 0.5|', () => {
+    const rows = [
+      { viewId: 'v1', underlying: 'NIFTY', probability: 0.6, directionHit: false },
+      { viewId: 'v1', underlying: 'BANKNIFTY', probability: 0.8, directionHit: true },
+      { viewId: 'v2', underlying: 'NIFTY', probability: 0.7, directionHit: null },
+    ];
+    const per = primaryPerView(rows);
+    expect(per.map((x) => [x.viewId, x.underlying])).toEqual([
+      ['v1', 'BANKNIFTY'],
+      ['v2', 'NIFTY'],
+    ]);
+    expect(calibration(per).n).toBe(2);
   });
 
   it('a probability out of [0,1] or not a number is clamped / skipped', () => {

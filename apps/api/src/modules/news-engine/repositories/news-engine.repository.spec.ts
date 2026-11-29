@@ -69,6 +69,11 @@ function fakePrisma() {
         rows.push(fresh);
         return fresh;
       }),
+      updateMany: jest.fn(async ({ where, data }: Row) => {
+        const hit = rows.filter((r) => matches(r, where));
+        hit.forEach((r) => Object.assign(r, data));
+        return { count: hit.length };
+      }),
       delete: jest.fn(async ({ where }: Row) => {
         const i = rows.findIndex((r) => matches(r, where));
         return i >= 0 ? rows.splice(i, 1)[0] : null;
@@ -225,6 +230,28 @@ describe('NewsEngineRepository', () => {
       expect((await repo.viewsOf(t.id)).map((v) => v.revision)).toEqual([2, 1]);
     });
 
+    it('createView whose every horizonEnd fails to parse is closed bad-horizon at once (Task 6 I5)', async () => {
+      const { repo } = setup();
+      const t = await repo.createThread(threadInput());
+      const v = await repo.createView(viewInput(t.id, [{ ...view('NIFTY', NOW), horizonEnd: 'next week' }]));
+      expect(v.firstDueAt).toBeNull();
+      expect(v.gradesComplete).toBe(true);
+      expect(v.gradesNote).toBe('bad-horizon');
+    });
+
+    it('deferView pushes an open view past now so it leaves viewsDue until then (Task 6 I4)', async () => {
+      const { repo } = setup();
+      const t = await repo.createThread(threadInput());
+      const v = await repo.createView(viewInput(t.id, [view('NIFTY', new Date(NOW.getTime() - H))]));
+      expect(await repo.viewsDue(NOW)).toHaveLength(1);
+      await repo.deferView(v.id, new Date(NOW.getTime() + 5 * H));
+      expect(await repo.viewsDue(NOW)).toHaveLength(0);
+      expect(await repo.viewsDue(new Date(NOW.getTime() + 5 * H))).toHaveLength(1);
+      // never pulls a due time earlier
+      await repo.deferView(v.id, new Date(NOW.getTime() + H));
+      expect((await repo.getView(v.id))?.firstDueAt?.toISOString()).toBe(new Date(NOW.getTime() + 5 * H).toISOString());
+    });
+
     it('createView with no views has no due time', async () => {
       const { repo } = setup();
       const t = await repo.createThread(threadInput());
@@ -368,6 +395,22 @@ describe('NewsEngineRepository', () => {
       const s = await repo.kindStatus('rates');
       expect(s).toMatchObject({ state: 'paper', graded: 12, brier: 0.21, paperPnl: 1500, stored: true });
       expect(await repo.listKindStatus()).toHaveLength(1);
+    });
+
+    it('casKindStatus writes only when the row still matches what the caller read (Task 6 I1)', async () => {
+      const { repo } = setup();
+      const fresh = await repo.kindStatus('rates');
+      // no row yet: creates it
+      const created = await repo.casKindStatus('rates', fresh, { state: 'paper', since: NOW, graded: 10 }, NOW);
+      expect(created).toMatchObject({ state: 'paper', graded: 10, stored: true });
+      // a second creator loses
+      expect(await repo.casKindStatus('rates', fresh, { state: 'paper' }, NOW)).toBeNull();
+      const read = await repo.kindStatus('rates');
+      // someone else writes in between (owner OK)
+      await repo.upsertKindStatus('rates', { ownerOkAt: NOW }, NOW);
+      expect(await repo.casKindStatus('rates', read, { graded: 11 }, NOW)).toBeNull();
+      const again = await repo.kindStatus('rates');
+      expect(await repo.casKindStatus('rates', again, { graded: 11 }, NOW)).toMatchObject({ graded: 11, ownerOkAt: NOW });
     });
   });
 

@@ -94,6 +94,7 @@ describe('agent registry', () => {
       'backtest.*',
       'news.brief',
       'news.ideas',
+      'ops.diagnose',
       'self-review.diagnose',
       'sentinel.overnight',
       'strategy.review',
@@ -115,7 +116,8 @@ describe('agent registry', () => {
     expect(r.profile('self-review.diagnose')).toMatchObject({ agent: 'background', concurrency: 2, timeoutMs: 300000 });
     // AI setups (2026-11-25): one Opus call per verified claim, 2 at once, 120 s bound.
     expect(r.profile('setup.build')).toMatchObject({ agent: 'reading', concurrency: 2, timeoutMs: 120000 });
-    const ownProfile = ['news.sentiment', 'news.brief', 'signal.read'];
+    const ownProfile = ['news.sentiment', 'news.brief', 'signal.read', 'ops.diagnose'];
+    expect(r.profile('ops.diagnose')).toMatchObject({ agent: 'background', concurrency: 1, timeoutMs: 300000 });
     for (const job of [...r.jobsOf('reading'), ...r.jobsOf('background')].filter((j) => !ownProfile.includes(j))) expect(r.profile(job).concurrency).toBe(2);
     for (const g of AGENT_GROUPS) {
       for (const job of r.jobsOf(g)) {

@@ -14,6 +14,7 @@ import { EnforceHttpsMiddleware } from './common/http/enforce-https.middleware';
 import { validateBootConfig } from './common/config/validate-boot-config';
 import { exitOnBootFailure } from './boot-failure';
 import { configureBrokerErrorLog } from './common/utils/broker-error-log';
+import { RecordingConsoleLogger } from './common/logging/recent-log-buffer';
 
 /**
  * Transport-layer hardening (TDA-004), exported so tests exercise the real code.
@@ -89,7 +90,9 @@ async function bootstrap(): Promise<void> {
   // rawBody:true (Nest built-in) buffers the exact request bytes onto
   // req.rawBody so the Razorpay webhook (TDA-015) can HMAC-verify the raw
   // payload. Additive: normal parsed-body routes are unaffected.
-  const app = await NestFactory.create(AppModule, { rawBody: true });
+  // logger: Nest's own ConsoleLogger (same output) that also keeps the last 2,000 warn/error lines, redacted, in
+  // memory for the ops manager's AI diagnosis (container logs are wiped on each deploy). Never throws.
+  const app = await NestFactory.create(AppModule, { rawBody: true, logger: new RecordingConsoleLogger() });
 
   // Host-agnostic port binding: PaaS hosts (Render/Railway/Fly) inject PORT and
   // require binding all interfaces (0.0.0.0). Fall back to API_PORT (local dev),

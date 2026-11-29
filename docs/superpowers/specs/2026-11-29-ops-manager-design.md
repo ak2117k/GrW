@@ -173,7 +173,7 @@ A GitHub Actions workflow in the repo (`.github/workflows/ops-fix.yml`), so the 
 - **Approval = the owner approves the PR on GitHub (phone app).** The workflow sends the owner a Telegram (alert bot
   token as a GitHub secret) with what broke, the cause and the PR link.
 - **When it goes live:** a scheduled workflow merges approved `ops-fix/*` PRs only when every venue is closed
-  (00:00–08:30 IST on trading days, any time on weekends/holidays), after rebasing and re-running the touched specs.
+  (00:15–08:00 IST on trading days, any time on weekends/holidays), after rebasing and re-running the touched specs.
   The merge to `main` is the deploy (existing timer).
 - **Prerequisite (owner action):** Cloudflare must build only `main` as the live web app; today any pushed branch
   becomes the live site, so `ops-fix/*` branches must not exist until that is changed (or the branches are excluded

@@ -22,7 +22,7 @@
 - Cadence: check pass every **5 min** while `isAnyVenueOpen(now)` (`modules/trade-sentinel/overnight/overnight-calendar`), else every **30 min**. Incident closes after **2** consecutive green passes. One open incident per contract.
 - Owner messages: TRADING severity at once (respect `realertMin`); digest at **08:15** and **21:00 IST**. All sends via `sendOpsAlert` (records to telegram_outbox).
 - AI diagnosis job name `ops.diagnose`, agent `background`, timeout 300000, at most **40** diagnosis calls per IST day.
-- Merge window for `ops-fix/*` PRs: every venue closed — **00:00–08:30 IST** on trading days, any time on non-trading days — computed by the app and served on the queue endpoint (`mergeWindowOpen`). Fix-review rounds: at most **2**.
+- Merge window for `ops-fix/*` PRs: every venue closed — **00:15–08:00 IST** on trading days, any time on non-trading days — computed by the app and served on the queue endpoint (`mergeWindowOpen`). Fix-review rounds: at most **2**.
 - Heartbeat stale after **15 min** → host watchdog pages.
 - 15 m is the smallest analysis unit; never decide on 1 m bars (reading last-bar time from candles_1m is fine).
 - Nothing new runs on the VPS for building/testing; the VPS holds no GitHub credential.

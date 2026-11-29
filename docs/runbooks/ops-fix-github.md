@@ -121,7 +121,7 @@ segment containing `risk`. Such a PR may never change a number, limit, size, thr
 2. Read **Review - verdict**, the options table, and **Proof**.
 3. Files changed → Review → **Approve** → Submit, signed in as `OPS_FIX_APPROVER`. The approval counts only for
    the head commit you approved. If the branch changes afterwards, approve again.
-4. Do not press Merge. `ops-fix-merge` merges in the next window the app reports: 00:00-08:30 IST on trading days,
+4. Do not press Merge. `ops-fix-merge` merges in the next window the app reports: 00:15-08:00 IST on trading days,
    any time on non-trading days. Before merging it:
    - rebases the PR on main in a read-only job;
    - refuses forbidden paths;

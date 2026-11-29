@@ -21,7 +21,7 @@ import { redactSecretsInText } from '../../../common/utils/redact-secret-path';
 import type { SessionClock } from '../../market-hub/session-clock';
 import { sortQueue, type FixTicketRecord } from '../../self-review/tickets/fix-queue';
 import { isAnyVenueOpen, liveSessionClock } from '../../trade-sentinel/overnight/overnight-calendar';
-import { istMinutes, NIGHTLY_END_MIN } from '../contracts/window';
+import { istMinutes } from '../contracts/window';
 import type { HealthContract, IncidentStatus, OpsIncident, PrState, ProbeResult, Severity } from '../domain/ops.types';
 import { OpsFixTokenGuard } from '../guards/ops-fix-token.guard';
 import { OPS_CONTRACTS } from '../ops-manager.tokens';
@@ -44,6 +44,11 @@ export const OPS_FIX_REPO_ENV = 'OPS_FIX_REPO';
 export const DEFAULT_OPS_FIX_REPO = 'ak2117k/GrW';
 /** Merge window opens 15 min after IST midnight on a trading day (past MCX's latest 23:55 close). */
 export const MERGE_WINDOW_START_MIN = 15;
+/**
+ * …and closes at 08:00 IST: a merge is a deploy (~4 min build + restart), which must be over with margin before MCX
+ * opens at 09:00 and before the 08:15 digest / pre-open jobs.
+ */
+export const MERGE_WINDOW_END_MIN = 8 * 60;
 const MERGE_VENUES = ['NSE', 'BSE', 'MCX'] as const;
 const REASON_MAX = 500;
 const TICKETS_MAX = 200;
@@ -197,14 +202,14 @@ function redactNumbers(n: ProbeResult['numbers'] | null | undefined): ProbeResul
 
 /**
  * Merge window for ops-fix/* PRs: open only when NO venue (NSE/BSE/MCX, holiday- and late-close-aware) is open now,
- * AND either it is 00:15–08:30 IST on a day some venue trades, or no venue trades today at all (weekend, common
+ * AND either it is 00:15–08:00 IST on a day some venue trades, or no venue trades today at all (weekend, common
  * holiday). An NSE holiday with an MCX evening session is a trading day for MCX, so 18:00 is shut.
  */
 export function mergeWindowOpenAt(now: Date, clock: SessionClock = liveSessionClock()): boolean {
   if (isAnyVenueOpen(clock, now)) return false;
   if (!MERGE_VENUES.some((v) => clock.isTradingDay(v, now))) return true;
   const m = istMinutes(now);
-  return m >= MERGE_WINDOW_START_MIN && m < NIGHTLY_END_MIN;
+  return m >= MERGE_WINDOW_START_MIN && m < MERGE_WINDOW_END_MIN;
 }
 
 const uniq = (xs: unknown[]) => [...new Set(xs.filter((x): x is string => typeof x === 'string' && x.length > 0))];

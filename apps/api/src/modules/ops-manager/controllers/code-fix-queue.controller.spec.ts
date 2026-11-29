@@ -6,7 +6,7 @@ import { IS_PUBLIC_KEY } from '../../../common/decorators';
 import { SessionClock } from '../../market-hub/session-clock';
 import type { HealthContract, OpsIncident } from '../domain/ops.types';
 import { OpsFixTokenGuard } from '../guards/ops-fix-token.guard';
-import { CodeFixQueueController, CodeFixStatusDto, mergeWindowOpenAt, prUrlPattern, redactForWorker, ticketPrRepairId } from './code-fix-queue.controller';
+import { CodeFixQueueController, CodeFixStatusDto, MERGE_WINDOW_END_MIN, mergeWindowOpenAt, prUrlPattern, redactForWorker, ticketPrRepairId } from './code-fix-queue.controller';
 
 // 2026-11-30 01:30 IST, Monday (a trading day; inside 00:15–08:30, no venue open).
 const NOW = new Date('2026-11-29T20:00:00Z');
@@ -182,6 +182,12 @@ describe('CodeFixQueueController', () => {
     it('trading day 10:00 → false; 08:30 → false', () => {
       expect(mergeWindowOpenAt(ist('2026-11-30', '10:00'), CLOCK)).toBe(false);
       expect(mergeWindowOpenAt(ist('2026-11-30', '08:30'), CLOCK)).toBe(false);
+    });
+    it('M6: the trading-day window ends 08:00 IST (07:59 → true; 08:00, 08:15 → false)', () => {
+      expect(MERGE_WINDOW_END_MIN).toBe(8 * 60);
+      expect(mergeWindowOpenAt(ist('2026-11-30', '07:59'), CLOCK)).toBe(true);
+      expect(mergeWindowOpenAt(ist('2026-11-30', '08:00'), CLOCK)).toBe(false);
+      expect(mergeWindowOpenAt(ist('2026-11-30', '08:15'), CLOCK)).toBe(false);
     });
   });
 

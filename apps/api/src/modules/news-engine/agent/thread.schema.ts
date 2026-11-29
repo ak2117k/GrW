@@ -16,8 +16,9 @@ export const PROBABILITY_MIN = 0.5;
 export const PROBABILITY_MAX = 0.95;
 export const THREAD_VIEWS_MAX = 6;
 const REASONS_MAX = 5;
-const REASON_MAX = 300;
-const SUMMARY_MAX = 600;
+/** Free text the model writes (reasons, summary) is clipped and stored as data only. */
+export const REASON_MAX = 200;
+export const SUMMARY_MAX = 200;
 
 export const DIRECTIONS = ['UP', 'DOWN'] as const;
 export const MOVE_BANDS = ['SMALL', 'MEDIUM', 'LARGE'] as const;
@@ -73,6 +74,8 @@ export function normaliseUnderlying(raw: string): string {
 export interface ThreadReplyContext {
   /** Tradeable F&O / MCX underlying names (upper case). */
   tradeable: ReadonlySet<string>;
+  /** The thread's allowedUnderlyings (what the prompt offered); an underlying must be in both sets. */
+  allowed: ReadonlySet<string>;
   madeAt: Date;
   /** Thread window end: every horizonEnd is capped here. */
   windowEnd: Date;
@@ -125,11 +128,15 @@ export function validateThreadReply(raw: unknown, ctx: ThreadReplyContext): Thre
       drop('not a tradeable F&O/MCX underlying');
       continue;
     }
+    if (!ctx.allowed.has(underlying)) {
+      drop("not in this thread's allowed underlyings");
+      continue;
+    }
     if (seen.has(underlying)) {
       drop('duplicate underlying');
       continue;
     }
-    const direction = String(it.direction ?? '').toUpperCase();
+    let direction = String(it.direction ?? '').toUpperCase();
     if (!(DIRECTIONS as readonly string[]).includes(direction)) {
       drop('direction must be UP or DOWN');
       continue;
@@ -145,12 +152,18 @@ export function validateThreadReply(raw: unknown, ctx: ThreadReplyContext): Thre
       continue;
     }
     if (p > 1 && p <= 100) p = p / 100; // a percentage
+    if (p < 0.5) {
+      // "UP at 0.3" is "DOWN at 0.7": state the likelier direction.
+      direction = direction === 'UP' ? 'DOWN' : 'UP';
+      p = 1 - p;
+    }
     const probability = Math.round(clamp(p, PROBABILITY_MIN, PROBABILITY_MAX) * 1000) / 1000;
-    const pi = num(it.pricedIn);
+    let pi = num(it.pricedIn);
     if (!Number.isFinite(pi)) {
       drop('pricedIn not a number');
       continue;
     }
+    if (pi > 1 && pi <= 100) pi = pi / 100; // a percentage
     let horizon: number;
     if (ctx.eventHorizon) {
       horizon = ctx.eventHorizon.getTime();

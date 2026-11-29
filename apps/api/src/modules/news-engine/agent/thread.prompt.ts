@@ -121,9 +121,10 @@ export function tagSafeJson(v: unknown): string {
 
 /** The user turn: instructions first, then every input inside ONE tag-safe <data> block. */
 export function buildThreadUserMessage(input: ThreadPromptInput): string {
-  const stories = [...input.stories]
-    .sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt))
-    .slice(0, THREAD_STORIES_MAX)
+  // The first story (where the claim began) always goes in, then the newest ones.
+  const byNewest = [...input.stories].sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt));
+  const picked = byNewest.length > THREAD_STORIES_MAX ? [...byNewest.slice(0, THREAD_STORIES_MAX - 1), byNewest[byNewest.length - 1]] : byNewest;
+  const stories = picked
     .map((s) => ({
       ...s,
       title: cut(s.title, TITLE_MAX) ?? '',

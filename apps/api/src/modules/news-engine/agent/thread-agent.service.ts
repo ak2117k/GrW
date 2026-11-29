@@ -32,41 +32,61 @@ import {
 import { NEWS_ENGINE_MODE } from '../news-engine.tokens';
 import { NewsEngineRepository } from '../repositories/news-engine.repository';
 import { isTradingDayIst, linkEvent as linkEventPure, threadWindowEnd, type EventLink } from './event-link';
-import { buildThreadUserMessage, moveMeasured, NEWS_THREAD_MAX_TOKENS, NEWS_THREAD_PROMPT_VERSION, NEWS_THREAD_SYSTEM_PROMPT, type ThreadPromptInput, type ThreadStory } from './thread.prompt';
+import {
+  buildThreadUserMessage,
+  moveMeasured,
+  NEWS_THREAD_MAX_TOKENS,
+  NEWS_THREAD_PROMPT_VERSION,
+  NEWS_THREAD_SYSTEM_PROMPT,
+  type ThreadPromptInput,
+  type ThreadStory,
+} from './thread.prompt';
 import { extractJsonObject, normaliseUnderlying, THREAD_VIEW_SCHEMA, validateThreadReply } from './thread.schema';
 
 /**
- * Thread agent (news engine Task 5, spec §4): every 5 minutes, for each OPEN thread that needs one, one AI call that
- * states direction + probability per tradeable underlying, stored as a new `news_thread_views` revision.
+ * Thread agent (news engine Task 5, spec §4): one AI call per OPEN thread that needs a view, stating direction +
+ * probability per tradeable underlying, stored as a new `news_thread_views` revision.
  *
- * A thread runs when (priority order): it has no view yet (`new`); a member was added after its latest view
- * (`member`); its corroboration changed (`corroboration`); |moveAtr| of an underlying moved ≥ 0.5 ATR since the
- * latest view's market check (`market`); or pre-session — the 08:45 IST tick on an NSE trading day, with the
- * 08:55 tick catching any thread the 08:45 one could not reach — for every open thread whose latest view is older
- * than 08:45 IST today (`pre-session`; one per thread per morning).
+ * Two jobs share one runner (never overlapping):
+ *  - `news-engine-agent` every 5 min. A thread runs when (priority order) it has no view (`new`); its independent
+ *    source count or official flag changed, or its corroboration score moved ≥ 0.3 (`corroboration`); a member was
+ *    added after its latest view and that view is ≥ 30 min old (`member`, debounced — growth in independent sources
+ *    is not debounced); or a measured |moveAtr| moved ≥ 0.5 daily ATR since the latest view (`market`). It makes no
+ *    new call in the 10 min before a pre-session slot.
+ *  - `news-engine-agent-presession` at 08:45 and 08:55 IST on NSE trading days: every open thread whose latest view
+ *    is older than 08:45 today ranks first (`pre-session`; the 08:55 run catches the rest), then the normal triggers.
+ *
+ * Threads past their window (sticky event + settle, else 21 days after the last story — the threader's rule) are
+ * closed and never spend a run slot. Backoff: a rejected reply skips that thread 45 min; a provider failure stops the
+ * pass and pauses all dispatch 10 min. A market check the cold-fetch budget skipped (price / trend missing) defers the
+ * thread to a later tick (at most 3 times; a pre-session run never defers).
  *
  * Budget: ≤ 120 `news.thread` calls per IST day, reserved synchronously before any await on the call (ops-manager
- * diagnosis pattern) and given back when the call was never dispatched (not sent, AgentBusyError, AiQueueTimeout).
- * Only a reply that ended its turn (`end_turn` / `stop_sequence`) is parsed.
- *
- * FAIL-SOFT (Review Focus 3): AI down, cap spent, a cut-off / non-JSON / invalid reply → no view is written (never a
- * fake one), existing views are never touched, and the tick ends; threads still form (threader) and grading continues
- * (grader) — both are separate jobs. Never throws out of `tick`.
+ * diagnosis pattern) and given back when the call was never dispatched. Only `end_turn` / `stop_sequence` is parsed.
+ * FAIL-SOFT (Review Focus 3): AI down, cap spent or a bad reply → no view (never a fake one), existing views untouched.
  */
 
 export const NEWS_THREAD_JOB = 'news.thread';
 export const NEWS_THREAD_DAILY_CAP = 120;
 export const NEWS_THREAD_DEFAULT_MODEL = 'claude-opus-5-5';
-/** AI calls per tick at most (concurrency 1 on the background agent; the tick is every 5 min). */
+/** AI calls per 5-min pass / per pre-session slot. */
 export const NEWS_THREAD_RUNS_PER_TICK = 6;
-/** Open threads considered per tick. */
-export const NEWS_THREAD_SCAN_LIMIT = 50;
-/** |Δ moveAtr| since the latest view that re-runs a thread. */
+export const NEWS_THREAD_PRESESSION_RUNS = 10;
+/** Open threads read per pass (dead ones are closed first, so they cannot starve live ones). */
+export const NEWS_THREAD_SCAN_LIMIT = 500;
+/** Live threads whose triggers are evaluated per pass. */
+export const NEWS_THREAD_EVAL_LIMIT = 100;
 export const MARKET_RERUN_ATR = 0.5;
-/** Underlyings market-checked per thread (trigger + packet). */
+export const CORROBORATION_SCORE_DELTA = 0.3;
+export const MEMBER_DEBOUNCE_MS = 30 * 60_000;
+export const THREAD_BACKOFF_MS = 45 * 60_000;
+export const PROVIDER_BACKOFF_MS = 10 * 60_000;
+export const PRE_SESSION_QUIET_MS = 10 * 60_000;
+/** A thread whose market check the cold-fetch budget skipped waits at most this many passes. */
+export const MAX_MARKET_DEFERRALS = 3;
 export const MARKET_CHECKS_PER_THREAD = 4;
 export const HISTORY_PER_UNDERLYING = 8;
-/** Pre-session slots, IST minutes: 08:45 and 08:55 (the second catches what the first could not reach). */
+/** Pre-session slots, IST minutes: 08:45 and 08:55. */
 export const PRE_SESSION_SLOTS_MIN = [8 * 60 + 45, 8 * 60 + 55] as const;
 
 /** DI tokens. */
@@ -74,24 +94,27 @@ export const NEWS_THREAD_LLM = 'NEWS_THREAD_LLM';
 export const NEWS_THREAD_AGENT_DATA = 'NEWS_THREAD_AGENT_DATA';
 
 export type ThreadTrigger = 'new' | 'member' | 'corroboration' | 'market' | 'pre-session';
-const TRIGGER_RANK: Readonly<Record<ThreadTrigger, number>> = { new: 0, member: 1, corroboration: 2, market: 3, 'pre-session': 4 };
+const TRIGGER_RANK: Readonly<Record<ThreadTrigger, number>> = { 'pre-session': 0, new: 1, corroboration: 2, member: 3, market: 4 };
 
 const COMPLETE_STOPS: ReadonlySet<string> = new Set(['end_turn', 'stop_sequence']);
 type Effort = 'low' | 'medium' | 'high';
 const EFFORTS: readonly Effort[] = ['low', 'medium', 'high'];
 const IST_MS = 5.5 * 3_600_000;
+const EVENTS_BACK_MS = 7 * 86_400_000;
 
 // ─── Sibling ports (Tasks 3 and 4; wired by Task 10) ──────────────────────────────────────────────────────────
 
+/** Task 3 CorroborationDetail (stored as-is on the view; Task 9 reads nonDerivative). */
+export type CorroborationLike = Corroboration & { nonDerivative?: number };
 export interface ThreadCorroborator {
-  forThread(threadId: string): Promise<Corroboration>;
+  forThread(threadId: string): Promise<CorroborationLike>;
 }
 /** Task 4 MarketCheckResult: `missing` names inputs that could not be read (moveAtr 0 / trend FLAT are then NOT real). */
 export type MarketCheckLike = MarketCheck & { missing?: string[] };
 export interface ThreadMarketCheck {
   /** `since` is always the thread's first_seen (the first story), never a later member's publish time. */
   check(underlying: string, since: Date, now: Date): Promise<MarketCheckLike>;
-  /** Task 4's per-tick cold-fetch budget reset; called at the start of every agent tick when present. */
+  /** Task 4's per-tick cold-fetch budget reset; called at the start of every pass when present. */
   beginTick?(): void;
 }
 export interface ThreadHistory {
@@ -128,22 +151,36 @@ const istMinutes = (t: Date): number => {
   return d.getUTCHours() * 60 + d.getUTCMinutes();
 };
 const istYmd = (t: Date): string => new Date(t.getTime() + IST_MS).toISOString().slice(0, 10);
+const istAt = (ymd: string, min: number): Date => new Date(Date.parse(`${ymd}T00:00:00Z`) - IST_MS + min * 60_000);
 
-/** Start of the current pre-session window (08:45 IST today) when `now` is in an 08:45 / 08:55 slot of a trading day. */
+/** 08:45 IST today when `now` is on an NSE trading day at or after 08:45 IST, else null (the pre-session cut-off). */
 export function preSessionSince(now: Date): Date | null {
-  const m = istMinutes(now);
-  if (!PRE_SESSION_SLOTS_MIN.some((s) => m >= s && m < s + 5)) return null;
   const ymd = istYmd(now);
-  if (!isTradingDayIst(ymd)) return null;
-  return new Date(Date.parse(`${ymd}T00:00:00Z`) - IST_MS + PRE_SESSION_SLOTS_MIN[0] * 60_000);
+  if (!isTradingDayIst(ymd) || istMinutes(now) < PRE_SESSION_SLOTS_MIN[0]) return null;
+  return istAt(ymd, PRE_SESSION_SLOTS_MIN[0]);
 }
 
-const sameCorroboration = (a: Corroboration, b: Corroboration): boolean =>
-  a.independent === b.independent && a.official === b.official && Math.round(a.score * 100) === Math.round(b.score * 100);
+/** A thread due its pre-session view: no view, or the latest is older than 08:45 IST today (trading days only). */
+export function preSessionDue(latest: Pick<NewsThreadViewRow, 'madeAt'> | null, now: Date): boolean {
+  const since = preSessionSince(now);
+  if (!since) return false;
+  return !latest || latest.madeAt.getTime() < since.getTime();
+}
+
+/** True in the 10 min before a pre-session slot on a trading day: the 5-min pass makes no new call then. */
+export function inPreSessionQuiet(now: Date): boolean {
+  const ymd = istYmd(now);
+  if (!isTradingDayIst(ymd)) return false;
+  const t = now.getTime();
+  return PRE_SESSION_SLOTS_MIN.some((m) => {
+    const slot = istAt(ymd, m).getTime();
+    return t >= slot - PRE_SESSION_QUIET_MS && t < slot;
+  });
+}
 
 /**
- * The reason a thread needs a new view now, or null. `market` = the fresh market checks of the latest view's
- * underlyings (only consulted when nothing cheaper triggered).
+ * The reason a thread needs a new view now (5-min pass), or null. `market` = fresh checks of the latest view's
+ * underlyings (only consulted when nothing cheaper fired); an unmeasured move never counts.
  */
 export function triggerOf(args: {
   latest: NewsThreadViewRow | null;
@@ -152,18 +189,18 @@ export function triggerOf(args: {
   market?: readonly MarketCheckLike[];
   now: Date;
 }): ThreadTrigger | null {
-  const { latest, members } = args;
+  const { latest, members, corroboration: c } = args;
   if (!latest) return members.length > 0 ? 'new' : null;
-  if (members.some((m) => m.addedAt.getTime() > latest.madeAt.getTime())) return 'member';
-  if (!sameCorroboration(args.corroboration, latest.corroboration)) return 'corroboration';
+  const prev = latest.corroboration;
+  if (c.independent !== prev.independent || c.official !== prev.official) return 'corroboration';
+  const viewAge = args.now.getTime() - latest.madeAt.getTime();
+  if (viewAge >= MEMBER_DEBOUNCE_MS && members.some((m) => m.addedAt.getTime() > latest.madeAt.getTime())) return 'member';
+  if (Math.abs(c.score - prev.score) >= CORROBORATION_SCORE_DELTA - 1e-9) return 'corroboration';
   for (const m of args.market ?? []) {
-    const prev = latest.market.find((p) => p.underlying === m.underlying);
-    // An unmeasured move (missing price / atr) is not a move: never compare it.
-    if (!prev || !moveMeasured(m) || !moveMeasured(prev)) continue;
-    if (Number.isFinite(m.moveAtr) && Number.isFinite(prev.moveAtr) && Math.abs(m.moveAtr - prev.moveAtr) >= MARKET_RERUN_ATR - 1e-9) return 'market';
+    const p = latest.market.find((x) => x.underlying === m.underlying) as MarketCheckLike | undefined;
+    if (!p || !moveMeasured(m) || !moveMeasured(p)) continue;
+    if (Number.isFinite(m.moveAtr) && Number.isFinite(p.moveAtr) && Math.abs(m.moveAtr - p.moveAtr) >= MARKET_RERUN_ATR - 1e-9) return 'market';
   }
-  const since = preSessionSince(args.now);
-  if (since && latest.madeAt.getTime() < since.getTime()) return 'pre-session';
   return null;
 }
 
@@ -209,17 +246,21 @@ interface Candidate {
   trigger: ThreadTrigger;
   latest: NewsThreadViewRow | null;
   members: NewsThreadMemberRow[];
-  corroboration: Corroboration;
+  corroboration: CorroborationLike;
   market: Map<string, MarketCheckLike>;
+  link: EventLink | null;
+  windowEnd: Date;
 }
 
-export type RunOutcome = 'written' | 'cap' | 'failed' | 'rejected' | 'skipped';
+export type RunOutcome = 'written' | 'cap' | 'provider' | 'busy' | 'rejected' | 'deferred';
+type PassKind = 'tick' | 'pre-session';
 
 export interface TickResult {
   considered: number;
+  closed: number;
   due: number;
   written: number;
-  outcome: 'off' | 'busy' | 'cap' | 'done' | 'stopped' | 'error';
+  outcome: 'off' | 'busy' | 'backoff' | 'quiet' | 'cap' | 'done' | 'stopped' | 'error';
 }
 
 @Injectable()
@@ -228,6 +269,12 @@ export class ThreadAgentService {
   private running = false;
   private callsDay = '';
   private callsToday = 0;
+  /** threadId → no new call before this time (after a rejected reply). */
+  private readonly threadBackoff = new Map<string, number>();
+  /** threadId → passes deferred because the market check was budget-skipped. */
+  private readonly deferrals = new Map<string, number>();
+  /** No dispatch before this time (after a provider failure). */
+  private providerBackoffUntil = 0;
 
   constructor(
     private readonly repo: NewsEngineRepository,
@@ -246,12 +293,37 @@ export class ThreadAgentService {
     await this.tick(new Date());
   }
 
-  /** One pass. Never throws. */
-  async tick(now: Date): Promise<TickResult> {
-    const res: TickResult = { considered: 0, due: 0, written: 0, outcome: 'done' };
+  @Cron('0 45,55 8 * * 1-5', { name: 'news-engine-agent-presession', timeZone: 'Asia/Kolkata' })
+  async preSessionCron(): Promise<void> {
+    if (!bootJobsEnabled()) return;
+    await this.preSession(new Date());
+  }
+
+  /** The 5-min pass. Never throws. */
+  tick(now: Date): Promise<TickResult> {
+    return this.pass(now, 'tick');
+  }
+
+  /** The 08:45 / 08:55 IST pre-session pass. Never throws. */
+  preSession(now: Date): Promise<TickResult> {
+    return this.pass(now, 'pre-session');
+  }
+
+  /** The event a thread is about and its horizon (event + settle; sticky), from `market_events`; null when none. */
+  async linkEvent(thread: NewsThreadRow, now: Date = new Date(), eventKind?: string | null): Promise<EventLink | null> {
+    const events = await this.data.eventsFrom(new Date(now.getTime() - EVENTS_BACK_MS));
+    return linkEventPure(thread, events, { now, eventKind });
+  }
+
+  private async pass(now: Date, kind: PassKind): Promise<TickResult> {
+    const res: TickResult = { considered: 0, closed: 0, due: 0, written: 0, outcome: 'done' };
     if (this.mode === 'off') return { ...res, outcome: 'off' };
     if (this.running) return { ...res, outcome: 'busy' };
+    if (now.getTime() < this.providerBackoffUntil) return { ...res, outcome: 'backoff' };
+    if (kind === 'tick' && inPreSessionQuiet(now)) return { ...res, outcome: 'quiet' };
     this.running = true;
+    const started = Date.now();
+    const clock = () => new Date(now.getTime() + (Date.now() - started));
     try {
       if (typeof this.marketCheck.beginTick === 'function') {
         try {
@@ -266,46 +338,73 @@ export class ThreadAgentService {
         this.logger.warn(`[news-engine] thread agent: daily cap spent (${NEWS_THREAD_DAILY_CAP}) — existing views stay`);
         return { ...res, outcome: 'cap' };
       }
+      const events = await this.data.eventsFrom(new Date(now.getTime() - EVENTS_BACK_MS)).catch(() => [] as StoredMarketEvent[]);
       const threads = await this.repo.openThreads(NEWS_THREAD_SCAN_LIMIT);
       res.considered = threads.length;
-      const due: Candidate[] = [];
+
+      // Dead threads first: closed here (idempotent with the threader's closeStale), never ranked.
+      const alive: Array<{ thread: NewsThreadRow; link: EventLink | null; windowEnd: Date }> = [];
       for (const thread of threads) {
-        const c = await this.candidateOf(thread, now).catch((e) => {
-          this.logger.warn(`[news-engine] thread ${thread.id}: trigger check failed — ${msg(e)}`);
+        const link = linkEventPure(thread, events, { now });
+        const windowEnd = threadWindowEnd(thread, link);
+        if (windowEnd.getTime() <= now.getTime()) {
+          await this.repo
+            .updateThread(thread.id, { status: 'CLOSED' })
+            .then(() => res.closed++)
+            .catch((e) => this.logger.warn(`[news-engine] closing thread ${thread.id} failed: ${msg(e)}`));
+          continue;
+        }
+        if ((this.threadBackoff.get(thread.id) ?? 0) > now.getTime()) continue;
+        alive.push({ thread, link, windowEnd });
+      }
+
+      const due: Candidate[] = [];
+      for (const a of alive.slice(0, NEWS_THREAD_EVAL_LIMIT)) {
+        const c = await this.candidateOf(a.thread, a.link, a.windowEnd, now, kind).catch((e) => {
+          this.logger.warn(`[news-engine] thread ${a.thread.id}: trigger check failed — ${msg(e)}`);
           return null;
         });
         if (c) due.push(c);
       }
       due.sort((a, b) => TRIGGER_RANK[a.trigger] - TRIGGER_RANK[b.trigger] || b.thread.importance - a.thread.importance);
       res.due = due.length;
-      for (const c of due.slice(0, NEWS_THREAD_RUNS_PER_TICK)) {
-        const out = await this.runThread(c, now, dayStart, recorded);
+
+      const runs = kind === 'pre-session' ? NEWS_THREAD_PRESESSION_RUNS : NEWS_THREAD_RUNS_PER_TICK;
+      let dispatched = 0;
+      for (const c of due) {
+        if (dispatched >= runs) break;
+        if (kind === 'tick' && inPreSessionQuiet(clock())) {
+          this.logger.log('[news-engine] thread agent: pre-session slot is near — no new call this pass');
+          break;
+        }
+        const out = await this.runThread(c, now, dayStart, recorded, kind);
+        if (out === 'deferred') continue;
+        dispatched++;
         if (out === 'written') res.written++;
-        if (out === 'cap') return { ...res, outcome: 'cap' };
-        // AI down / busy: stop the tick rather than hammer the transport; next tick retries.
-        if (out === 'failed') return { ...res, outcome: 'stopped' };
+        else if (out === 'rejected') this.threadBackoff.set(c.thread.id, now.getTime() + THREAD_BACKOFF_MS);
+        else if (out === 'cap') return { ...res, outcome: 'cap' };
+        else if (out === 'busy') return { ...res, outcome: 'stopped' };
+        else if (out === 'provider') {
+          this.providerBackoffUntil = now.getTime() + PROVIDER_BACKOFF_MS;
+          return { ...res, outcome: 'stopped' };
+        }
       }
       return res;
     } catch (e) {
-      this.logger.warn(`[news-engine] thread agent tick failed: ${msg(e)}`);
+      this.logger.warn(`[news-engine] thread agent ${kind} pass failed: ${msg(e)}`);
       return { ...res, outcome: 'error' };
     } finally {
       this.running = false;
     }
   }
 
-  /** The event a thread is about and its horizon (event + settle), from `market_events`; null when none. */
-  async linkEvent(thread: NewsThreadRow, now: Date = new Date(), eventKind?: string | null): Promise<Pick<EventLink, 'eventId' | 'horizonEnd'> & EventLink | null> {
-    const events = await this.data.eventsFrom(new Date(now.getTime() - 7 * 86_400_000));
-    return linkEventPure(thread, events, { now, eventKind });
-  }
-
-  private async candidateOf(thread: NewsThreadRow, now: Date): Promise<Candidate | null> {
+  private async candidateOf(thread: NewsThreadRow, link: EventLink | null, windowEnd: Date, now: Date, kind: PassKind): Promise<Candidate | null> {
     const [latest, members, corroboration] = await Promise.all([this.repo.latestView(thread.id), this.repo.membersOf(thread.id), this.corroborator.forThread(thread.id)]);
+    const base = { thread, latest, members, corroboration, link, windowEnd };
     const market = new Map<string, MarketCheckLike>();
+    if (kind === 'pre-session' && preSessionDue(latest, now)) return { ...base, trigger: 'pre-session', market };
     let trigger = triggerOf({ latest, members, corroboration, now });
-    // Market moves only matter when nothing cheaper fired, or before the pre-session check (same answer either way).
-    if (latest && (trigger === null || trigger === 'pre-session')) {
+    if (latest && trigger === null) {
       const unders = [...new Set(latest.views.map((v) => v.underlying))].slice(0, MARKET_CHECKS_PER_THREAD);
       for (const u of unders) {
         const m = await this.safeCheck(u, thread.firstSeen, now);
@@ -313,7 +412,7 @@ export class ThreadAgentService {
       }
       trigger = triggerOf({ latest, members, corroboration, market: [...market.values()], now });
     }
-    return trigger ? { thread, trigger, latest, members, corroboration, market } : null;
+    return trigger ? { ...base, trigger, market } : null;
   }
 
   private async safeCheck(underlying: string, since: Date, now: Date): Promise<MarketCheckLike | null> {
@@ -325,17 +424,9 @@ export class ThreadAgentService {
     }
   }
 
-  private async runThread(c: Candidate, now: Date, dayStart: Date, recorded: number): Promise<RunOutcome> {
-    const { thread } = c;
-    const events = await this.data.eventsFrom(new Date(now.getTime() - 7 * 86_400_000)).catch(() => [] as StoredMarketEvent[]);
-    const link = linkEventPure(thread, events, { now });
-    const windowEnd = threadWindowEnd(thread, link);
-    if (windowEnd.getTime() <= now.getTime()) {
-      this.logger.log(`[news-engine] thread ${thread.id}: window ended ${windowEnd.toISOString()} — no view`);
-      return 'skipped';
-    }
-
-    // Reserve synchronously before the call (no await between the check and the take).
+  private async runThread(c: Candidate, now: Date, dayStart: Date, recorded: number, kind: PassKind): Promise<RunOutcome> {
+    const { thread, link, windowEnd } = c;
+    // Reserve synchronously before any await on the call (no await between the check and the take).
     const reservation = this.reserve(dayStart, recorded);
     if (!reservation) {
       this.logger.warn(`[news-engine] thread agent: daily cap spent (${NEWS_THREAD_DAILY_CAP}) — thread ${thread.id} keeps its view`);
@@ -348,7 +439,17 @@ export class ThreadAgentService {
     let tradeable: ReadonlySet<string>;
     const tier = this.tier();
     try {
-      ({ input, tradeable } = await this.packet(c, now, link, windowEnd, events));
+      ({ input, tradeable } = await this.packet(c, now));
+      // A check the cold-fetch budget skipped is "not yet", not "nothing moved": retry next pass (bounded).
+      const unmeasured = (input.market as MarketCheckLike[]).some((m) => !moveMeasured(m) || (m.missing ?? []).includes('trend'));
+      const deferred = this.deferrals.get(thread.id) ?? 0;
+      if (kind === 'tick' && unmeasured && deferred < MAX_MARKET_DEFERRALS) {
+        this.deferrals.set(thread.id, deferred + 1);
+        this.release(reservation);
+        this.logger.log(`[news-engine] thread ${thread.id}: market check not measured yet — retry next pass (${deferred + 1}/${MAX_MARKET_DEFERRALS})`);
+        return 'deferred';
+      }
+      this.deferrals.delete(thread.id);
       const request = {
         model: tier.model,
         max_tokens: NEWS_THREAD_MAX_TOKENS,
@@ -363,10 +464,10 @@ export class ThreadAgentService {
       const skipped = called && isPreDispatchSkip(e);
       if (!called || skipped) this.release(reservation);
       this.logger.warn(`[news-engine] thread ${thread.id}: ${!called ? 'not sent' : skipped ? 'not dispatched (busy)' : 'AI call failed'} — ${msg(e)}; no view written`);
-      return 'failed';
+      return !called ? 'rejected' : skipped ? 'busy' : 'provider';
     }
-    if (reply.stop_reason != null && !COMPLETE_STOPS.has(reply.stop_reason)) {
-      this.logger.warn(`[news-engine] thread ${thread.id}: reply stopped (${reply.stop_reason}) — no view written`);
+    if (reply.stop_reason == null || !COMPLETE_STOPS.has(reply.stop_reason)) {
+      this.logger.warn(`[news-engine] thread ${thread.id}: reply stopped (${reply.stop_reason ?? 'null stop_reason'}) — no view written`);
       return 'rejected';
     }
     let parsed: ReturnType<typeof validateThreadReply>;
@@ -374,7 +475,13 @@ export class ThreadAgentService {
     try {
       const text = (reply.content ?? []).filter((b) => b.type === 'text').map((b) => b.text ?? '').join('');
       rawReply = extractJsonObject(text);
-      parsed = validateThreadReply(rawReply, { tradeable, madeAt: now, windowEnd, eventHorizon: link?.horizonEnd ?? null });
+      parsed = validateThreadReply(rawReply, {
+        tradeable,
+        allowed: new Set(input.allowedUnderlyings),
+        madeAt: now,
+        windowEnd,
+        eventHorizon: link?.horizonEnd ?? null,
+      });
     } catch (e) {
       this.logger.warn(`[news-engine] thread ${thread.id}: reply rejected — ${msg(e)}; no view written`);
       return 'rejected';
@@ -395,14 +502,16 @@ export class ThreadAgentService {
           summary: parsed.summary,
           importance: parsed.importance,
           dropped: parsed.dropped,
-          link: link ? { eventId: link.eventId, eventKind: link.eventKind, startsAt: link.startsAt.toISOString(), horizonEnd: link.horizonEnd.toISOString() } : null,
+          link: link ? { eventId: link.eventId, eventKind: link.eventKind, startsAt: link.startsAt?.toISOString() ?? null, horizonEnd: link.horizonEnd.toISOString() } : null,
           windowEnd: windowEnd.toISOString(),
-          reply: rawReply,
         },
       });
-      const patch: { eventId?: string | null; horizonEnd?: Date | null; importance?: number } = {};
-      if ((link?.eventId ?? null) !== thread.eventId) patch.eventId = link?.eventId ?? null;
-      if ((link?.horizonEnd?.getTime() ?? null) !== (thread.horizonEnd?.getTime() ?? null)) patch.horizonEnd = link?.horizonEnd ?? null;
+      const patch: { eventId?: string; horizonEnd?: Date; importance?: number } = {};
+      // Sticky: only a thread with no event gets one; an existing link is never replaced.
+      if (!thread.eventId && link) {
+        patch.eventId = link.eventId;
+        patch.horizonEnd = link.horizonEnd;
+      }
       if (parsed.importance !== null && parsed.importance !== thread.importance) patch.importance = parsed.importance;
       if (Object.keys(patch).length) await this.repo.updateThread(thread.id, patch);
     } catch (e) {
@@ -414,19 +523,14 @@ export class ThreadAgentService {
   }
 
   /** The prompt input. Lookups that fail are sent empty rather than blocking the call. */
-  private async packet(
-    c: Candidate,
-    now: Date,
-    link: EventLink | null,
-    windowEnd: Date,
-    events: StoredMarketEvent[],
-  ): Promise<{ input: ThreadPromptInput; tradeable: ReadonlySet<string> }> {
-    const { thread } = c;
+  private async packet(c: Candidate, now: Date): Promise<{ input: ThreadPromptInput; tradeable: ReadonlySet<string> }> {
+    const { thread, link, windowEnd } = c;
     const tradeable = await this.data.tradeable(now).catch(() => new Set<string>([...INDEX_UNDERLYINGS_V2, ...MCX_UNDERLYINGS]));
-    const [articles, sources, status] = await Promise.all([
+    const [articles, sources, status, events] = await Promise.all([
       this.data.articles(c.members.map((m) => m.articleId)).catch(() => [] as ThreadArticle[]),
       this.repo.listSources().catch(() => [] as NewsSourceRow[]),
       this.repo.kindStatus(thread.kind),
+      this.data.eventsFrom(new Date(now.getTime() - EVENTS_BACK_MS)).catch(() => [] as StoredMarketEvent[]),
     ]);
     const extra = [...(link ? EVENT_AFFECTS[link.eventKind] ?? [] : []), ...(c.latest?.views.map((v) => v.underlying) ?? [])];
     const unders = candidateUnderlyings(articles, tradeable, extra).slice(0, MARKET_CHECKS_PER_THREAD);
@@ -462,15 +566,16 @@ export class ThreadAgentService {
       now: now.toISOString(),
       thread: { id: thread.id, title: thread.title, kind: thread.kind, claimKey: thread.claimKey, firstSeen: thread.firstSeen.toISOString(), lastSeen: thread.lastSeen.toISOString() },
       windowEnd: windowEnd.toISOString(),
-      event: link
-        ? {
-            title: link.title,
-            kind: link.eventKind,
-            startsAt: link.startsAt.toISOString(),
-            settleEnd: link.horizonEnd.toISOString(),
-            hoursToEvent: Math.round(((link.startsAt.getTime() - now.getTime()) / 3_600_000) * 10) / 10,
-          }
-        : null,
+      event:
+        link && link.startsAt
+          ? {
+              title: link.title,
+              kind: link.eventKind,
+              startsAt: link.startsAt.toISOString(),
+              settleEnd: link.horizonEnd.toISOString(),
+              hoursToEvent: Math.round(((link.startsAt.getTime() - now.getTime()) / 3_600_000) * 10) / 10,
+            }
+          : null,
       stories,
       corroboration: c.corroboration,
       market,

@@ -4,6 +4,8 @@ import {
   normaliseUnderlying,
   PROBABILITY_MAX,
   PROBABILITY_MIN,
+  REASON_MAX,
+  SUMMARY_MAX,
   THREAD_VIEW_SCHEMA,
   THREAD_VIEWS_MAX,
   validateThreadReply,
@@ -12,7 +14,14 @@ import {
 const MADE = new Date('2026-11-29T10:00:00Z');
 const WINDOW = new Date('2026-12-20T09:34:00Z');
 const TRADEABLE = new Set(['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'SBIN', 'GOLD']);
-const ctx = (over: Partial<Parameters<typeof validateThreadReply>[1]> = {}) => ({ tradeable: TRADEABLE, madeAt: MADE, windowEnd: WINDOW, eventHorizon: null, ...over });
+const ctx = (over: Partial<Parameters<typeof validateThreadReply>[1]> = {}) => ({
+  tradeable: TRADEABLE,
+  allowed: over.allowed ?? over.tradeable ?? TRADEABLE,
+  madeAt: MADE,
+  windowEnd: WINDOW,
+  eventHorizon: null,
+  ...over,
+});
 
 const item = (over: Record<string, unknown> = {}) => ({
   underlying: 'BANKNIFTY',
@@ -56,16 +65,32 @@ describe('validateThreadReply', () => {
     expect(r.dropped).toEqual([]);
   });
 
-  it(`clamps probability into [${PROBABILITY_MIN}, ${PROBABILITY_MAX}]`, () => {
+  it(`clamps probability into [${PROBABILITY_MIN}, ${PROBABILITY_MAX}]; below 0.5 flips the direction with 1 − p`, () => {
     const r = validateThreadReply(
-      { importance: 50, summary: '', views: [item({ underlying: 'NIFTY', probability: 0.99 }), item({ underlying: 'SBIN', probability: 0.31 }), item({ underlying: 'GOLD', probability: 72 })] },
+      {
+        importance: 50,
+        summary: '',
+        views: [
+          item({ underlying: 'NIFTY', probability: 0.99 }),
+          item({ underlying: 'SBIN', direction: 'DOWN', probability: 0.31 }),
+          item({ underlying: 'GOLD', probability: 72 }),
+          item({ underlying: 'FINNIFTY', direction: 'UP', probability: 0.02 }),
+        ],
+      },
       ctx(),
     );
-    expect(r.views.map((v) => [v.underlying, v.probability])).toEqual([
-      ['NIFTY', 0.95],
-      ['SBIN', 0.5],
-      ['GOLD', 0.72],
+    expect(r.views.map((v) => [v.underlying, v.direction, v.probability])).toEqual([
+      ['NIFTY', 'DOWN', 0.95],
+      ['SBIN', 'UP', 0.69],
+      ['GOLD', 'DOWN', 0.72],
+      ['FINNIFTY', 'DOWN', 0.95],
     ]);
+  });
+
+  it("an underlying not in the thread's allowedUnderlyings is dropped even when tradeable", () => {
+    const r = validateThreadReply({ importance: 50, summary: '', views: [item(), item({ underlying: 'GOLD' })] }, ctx({ allowed: new Set(['BANKNIFTY']) }));
+    expect(r.views.map((v) => v.underlying)).toEqual(['BANKNIFTY']);
+    expect(r.dropped).toEqual([{ underlying: 'GOLD', reason: "not in this thread's allowed underlyings" }]);
   });
 
   it('drops a non-finite probability', () => {
@@ -120,16 +145,25 @@ describe('validateThreadReply', () => {
     const r = validateThreadReply(
       {
         importance: 140,
-        summary: '',
-        views: [item({ direction: 'SIDEWAYS' }), item({ underlying: 'NIFTY', moveBand: 'HUGE' }), item({ underlying: 'SBIN', pricedIn: 1.7, reasons: ['  x  ', '', 'y'.repeat(900), 3] })],
+        summary: 'z'.repeat(900),
+        views: [
+          item({ direction: 'SIDEWAYS' }),
+          item({ underlying: 'NIFTY', moveBand: 'HUGE' }),
+          item({ underlying: 'SBIN', pricedIn: 70, reasons: ['  x  ', '', 'y'.repeat(900), 3] }),
+          item({ underlying: 'GOLD', pricedIn: 400 }),
+        ],
       },
       ctx(),
     );
     expect(r.importance).toBe(100);
-    expect(r.views).toHaveLength(1);
-    expect(r.views[0].pricedIn).toBe(1);
+    expect(r.summary.length).toBeLessThanOrEqual(SUMMARY_MAX);
+    expect(r.views).toHaveLength(2);
+    expect(r.views[0].pricedIn).toBe(0.7); // a percentage → /100
+    expect(r.views[1].pricedIn).toBe(1);
     expect(r.views[0].reasons[0]).toBe('x');
-    expect(r.views[0].reasons[1].length).toBeLessThanOrEqual(300);
+    expect(r.views[0].reasons[1].length).toBeLessThanOrEqual(REASON_MAX);
+    expect(REASON_MAX).toBe(200);
+    expect(SUMMARY_MAX).toBe(200);
     expect(r.views[0].reasons).toHaveLength(2);
     expect(r.dropped.map((d) => d.reason)).toEqual(['direction must be UP or DOWN', 'moveBand must be SMALL, MEDIUM or LARGE']);
   });

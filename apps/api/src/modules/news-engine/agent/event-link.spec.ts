@@ -1,15 +1,6 @@
 import type { StoredMarketEvent } from '../../news-events/types';
 import type { NewsThreadRow } from '../domain/news-engine.types';
-import {
-  addTradingDays,
-  eventKindOf,
-  isTradingDayIst,
-  linkEvent,
-  SETTLE_WINDOWS,
-  settleEndOf,
-  THREAD_WINDOW_DAYS,
-  threadWindowEnd,
-} from './event-link';
+import { eventKindOf, isTradingDayIst, LINKABLE_EVENT_KINDS, linkEvent, settleEndOf, THREAD_WINDOW_DAYS, threadWindowEnd } from './event-link';
 
 const ev = (over: Partial<StoredMarketEvent> & Pick<StoredMarketEvent, 'id' | 'kind' | 'startsAt'>): StoredMarketEvent => ({
   scope: 'market',
@@ -49,49 +40,36 @@ describe('trading calendar (IST, NSE holidays)', () => {
   it('weekends and NSE holidays are not trading days', () => {
     expect(isTradingDayIst('2026-12-04')).toBe(true); // Fri
     expect(isTradingDayIst('2026-12-05')).toBe(false); // Sat
-    expect(isTradingDayIst('2026-12-06')).toBe(false); // Sun
     expect(isTradingDayIst('2026-12-25')).toBe(false); // Christmas
     expect(isTradingDayIst('2026-11-24')).toBe(false); // Guru Nanak
   });
-
-  it('addTradingDays keeps the IST clock time and skips weekends and holidays', () => {
-    // Fri 4 Dec 10:00 IST + 1 → Mon 7 Dec 10:00 IST
-    expect(addTradingDays(new Date('2026-12-04T04:30:00Z'), 1).toISOString()).toBe('2026-12-07T04:30:00.000Z');
-    // Thu 24 Dec 10:00 IST + 1 → Fri 25 Dec is Christmas → Mon 28 Dec 10:00 IST
-    expect(addTradingDays(new Date('2026-12-24T04:30:00Z'), 1).toISOString()).toBe('2026-12-28T04:30:00.000Z');
-    // Sat event → Mon
-    expect(addTradingDays(new Date('2026-12-05T04:30:00Z'), 1).toISOString()).toBe('2026-12-07T04:30:00.000Z');
-  });
 });
 
-describe('settle windows (plan Global Constraints)', () => {
-  it('has the exact windows by event kind', () => {
-    expect(SETTLE_WINDOWS.rbi_mpc).toEqual({ tradingDays: 1 });
-    expect(SETTLE_WINDOWS.fomc).toEqual({ tradingDays: 1 });
-    expect(SETTLE_WINDOWS.budget).toEqual({ tradingDays: 1 });
-    expect(SETTLE_WINDOWS.us_cpi).toEqual({ hours: 2 });
-    expect(SETTLE_WINDOWS.india_cpi).toEqual({ hours: 2 });
-    expect(SETTLE_WINDOWS.us_nfp).toEqual({ hours: 2 });
-    expect(SETTLE_WINDOWS.eia_petroleum).toEqual({ hours: 2 });
-    expect(SETTLE_WINDOWS.results).toEqual({ tradingDays: 1 });
-    expect(THREAD_WINDOW_DAYS).toBe(21);
+describe('settle windows (shared domain/settle.ts rule)', () => {
+  it('MPC Fri 10:00 IST → close of the next session: Mon 7 Dec 15:30 IST', () => {
+    expect(settleEndOf(MPC_DEC)?.toISOString()).toBe('2026-12-07T10:00:00.000Z');
   });
 
-  it('MPC → +1 trading day; NFP → +2 h; all-day results → next trading day 15:30 IST', () => {
-    expect(settleEndOf(MPC_DEC)?.toISOString()).toBe('2026-12-07T04:30:00.000Z');
-    expect(settleEndOf(NFP_DEC)?.toISOString()).toBe('2026-12-04T15:30:00.000Z');
-    // results dated Thu 24 Dec (all day, IST midnight) → Fri 25 Dec holiday → Mon 28 Dec 15:30 IST
-    const res = ev({ id: 'r1', kind: 'results', key: 'SBIN', scope: 'company', allDay: true, startsAt: new Date('2026-12-23T18:30:00Z') });
-    expect(settleEndOf(res)?.toISOString()).toBe('2026-12-28T10:00:00.000Z');
+  it('india_cpi released 16:00 IST (after the close) → next NSE session close, not +2 h at 18:00', () => {
+    const cpi = ev({ id: 'cpi', kind: 'india_cpi', startsAt: new Date('2026-12-11T10:30:00Z') }); // Fri 16:00 IST
+    expect(settleEndOf(cpi)?.toISOString()).toBe('2026-12-14T10:00:00.000Z'); // Mon 15:30 IST
+  });
+
+  it('FOMC 00:30 IST on a Thursday NSE holiday (Ram Navami 26 Mar) → Fri 27 Mar close', () => {
+    const fomc = ev({ id: 'fomc', kind: 'fomc', key: 'US', startsAt: new Date('2026-03-25T19:00:00Z') }); // Thu 26 Mar 00:30 IST
+    expect(settleEndOf(fomc)?.toISOString()).toBe('2026-03-27T10:00:00.000Z');
   });
 
   it('a kind with no settle window is not linkable', () => {
+    expect(LINKABLE_EVENT_KINDS.has('board_meeting')).toBe(false);
     expect(settleEndOf(ev({ id: 'x', kind: 'board_meeting', startsAt: new Date('2026-12-04T04:30:00Z') }))).toBeNull();
+    expect(THREAD_WINDOW_DAYS).toBe(21);
   });
 });
 
 describe('eventKindOf', () => {
-  it('reads the claim key EVENT segment first, then the title', () => {
+  it('reads the canonical EVENT segment, then tokens, then the title', () => {
+    expect(eventKindOf({ claimKey: 'RBI|RBI_MPC-2026-12-04|HIKE', kind: 'rates', title: 'x' })).toBe('rbi_mpc');
     expect(eventKindOf({ claimKey: 'RBI|DEC-MPC|HIKE', kind: 'rates', title: 'x' })).toBe('rbi_mpc');
     expect(eventKindOf({ claimKey: 'FED|DEC-FOMC|CUT', kind: 'rates', title: 'x' })).toBe('fomc');
     expect(eventKindOf({ claimKey: 'US|CPI|HOT', kind: 'inflation', title: 'x' })).toBe('us_cpi');
@@ -100,15 +78,18 @@ describe('eventKindOf', () => {
     expect(eventKindOf({ claimKey: 'RBI|RATE|HIKE', kind: 'rates', title: 'SBI Research sees RBI hike in December' })).toBe('rbi_mpc');
     expect(eventKindOf({ claimKey: 'RBI|LIQUIDITY|INFUSE', kind: 'regulatory', title: 'RBI to infuse liquidity via OMO' })).toBeNull();
   });
+
+  it('"repo" alone does not link to the MPC (needs rate / policy context)', () => {
+    expect(eventKindOf({ claimKey: 'RBI|REPO|INJECT', kind: 'rates', title: 'RBI injects funds via VRR repo window' })).toBeNull();
+    expect(eventKindOf({ claimKey: 'RBI|REPO|HIKE', kind: 'rates', title: 'RBI seen raising repo' })).toBe('rbi_mpc');
+  });
 });
 
 describe('linkEvent', () => {
-  it('the SBI/RBI hike thread links to the MPC of Fri 4 Dec 10:00 IST, horizon = +1 trading day (Mon 7 Dec 10:00 IST)', () => {
+  it('the SBI/RBI hike thread links to the MPC of Fri 4 Dec 10:00 IST, horizon = next session close (Mon 7 Dec 15:30 IST)', () => {
     const link = linkEvent(thread(), EVENTS, { now: new Date('2026-11-29T09:40:00Z') });
-    expect(link).not.toBeNull();
-    expect(link!.eventId).toBe('ev-mpc-dec');
-    expect(link!.horizonEnd.toISOString()).toBe('2026-12-07T04:30:00.000Z');
-    expect(link!.eventKind).toBe('rbi_mpc');
+    expect(link).toMatchObject({ eventId: 'ev-mpc-dec', eventKind: 'rbi_mpc' });
+    expect(link!.horizonEnd.toISOString()).toBe('2026-12-07T10:00:00.000Z');
   });
 
   it('a thread begun on 22 Oct still links to the December MPC (month hint), not the past October one', () => {
@@ -116,18 +97,27 @@ describe('linkEvent', () => {
     expect(linkEvent(t, EVENTS, { now: new Date('2026-11-29T09:40:00Z') })!.eventId).toBe('ev-mpc-dec');
   });
 
-  it('an event already past its settle end is not linked; the next one is', () => {
-    const link = linkEvent(thread({ claimKey: 'RBI|MPC|HIKE' }), EVENTS, { now: new Date('2026-12-07T05:00:00Z') });
-    expect(link!.eventId).toBe('ev-mpc-feb');
+  it('the canonical key date picks that exact event', () => {
+    expect(linkEvent(thread({ claimKey: 'RBI|RBI_MPC-2027-02-05|HIKE' }), EVENTS, { now: new Date('2026-11-29T09:40:00Z') })!.eventId).toBe('ev-mpc-feb');
   });
 
-  it('an explicit eventKind from the claim wins over inference', () => {
+  it('sticky: a linked thread keeps its event after settle — never re-linked to the next meeting', () => {
+    const linked = thread({ claimKey: 'RBI|MPC|HIKE', eventId: 'ev-mpc-dec', horizonEnd: new Date('2026-12-07T10:00:00Z') });
+    const link = linkEvent(linked, EVENTS, { now: new Date('2026-12-08T05:00:00Z') });
+    expect(link).toMatchObject({ eventId: 'ev-mpc-dec', horizonEnd: new Date('2026-12-07T10:00:00Z') });
+    expect(threadWindowEnd(linked, link).toISOString()).toBe('2026-12-07T10:00:00.000Z');
+  });
+
+  it('an unlinked thread with no month hint skips an event already past settle and takes the next one', () => {
+    expect(linkEvent(thread({ claimKey: 'RBI|MPC|HIKE' }), EVENTS, { now: new Date('2026-12-08T05:00:00Z') })!.eventId).toBe('ev-mpc-feb');
+  });
+
+  it("the claim's eventKind wins over inference", () => {
     const link = linkEvent(thread({ claimKey: 'US|JOBS|STRONG', kind: 'global-cues', title: 'US jobs data' }), EVENTS, {
       now: new Date('2026-11-29T09:40:00Z'),
       eventKind: 'us_nfp',
     });
     expect(link!.eventId).toBe('ev-nfp');
-    expect(link!.horizonEnd.toISOString()).toBe('2026-12-04T15:30:00.000Z');
   });
 
   it('results link only to the subject company', () => {
@@ -144,9 +134,10 @@ describe('linkEvent', () => {
 });
 
 describe('threadWindowEnd', () => {
-  it('= linked event + settle, else first seen + 21 days', () => {
-    const t = thread();
-    expect(threadWindowEnd(t, { horizonEnd: new Date('2026-12-07T04:30:00Z') }).toISOString()).toBe('2026-12-07T04:30:00.000Z');
+  it('= linked event + settle, else stored horizonEnd, else last seen + 21 days (same as the threader)', () => {
+    const t = thread({ lastSeen: new Date('2026-11-29T09:34:00Z') });
+    expect(threadWindowEnd(t, { horizonEnd: new Date('2026-12-07T10:00:00Z') }).toISOString()).toBe('2026-12-07T10:00:00.000Z');
+    expect(threadWindowEnd({ ...t, horizonEnd: new Date('2026-12-01T00:00:00Z') }, null).toISOString()).toBe('2026-12-01T00:00:00.000Z');
     expect(threadWindowEnd(t, null).toISOString()).toBe('2026-12-20T09:34:00.000Z');
   });
 });

@@ -2,12 +2,19 @@ import { AgentBusyError } from '../../ai-gateway/agents/agent-protocol';
 import type { StoredMarketEvent } from '../../news-events/types';
 import type { Corroboration, MarketCheck, NewsThreadMemberRow, NewsThreadRow, NewsThreadViewRow } from '../domain/news-engine.types';
 import {
+  CORROBORATION_SCORE_DELTA,
+  inPreSessionQuiet,
   MARKET_RERUN_ATR,
+  MAX_MARKET_DEFERRALS,
+  MEMBER_DEBOUNCE_MS,
   NEWS_THREAD_DAILY_CAP,
   NEWS_THREAD_DEFAULT_MODEL,
-  preSessionSince,
+  preSessionDue,
+  PROVIDER_BACKOFF_MS,
+  THREAD_BACKOFF_MS,
   ThreadAgentService,
   triggerOf,
+  type CorroborationLike,
   type ThreadAgentData,
   type ThreadArticle,
 } from './thread-agent.service';
@@ -15,6 +22,8 @@ import { THREAD_VIEW_SCHEMA } from './thread.schema';
 
 // Sun 29 Nov 2026 15:30 IST
 const NOW = new Date('2026-11-29T10:00:00Z');
+const MIN = 60_000;
+const at = (base: Date, ms: number) => new Date(base.getTime() + ms);
 const MPC_DEC: StoredMarketEvent = {
   id: 'ev-mpc-dec',
   scope: 'market',
@@ -28,7 +37,9 @@ const MPC_DEC: StoredMarketEvent = {
   sourceRef: null,
   fetchedAt: new Date('2026-11-01T00:00:00Z'),
 };
-const CORR: Corroboration = { independent: 1, sources: [{ name: 'IANS', type: 'wire', reliability: 0.5 }], official: false, score: 0.5 };
+const CORR: CorroborationLike = { independent: 1, nonDerivative: 1, sources: [{ name: 'IANS', type: 'wire', reliability: 0.5 }], official: false, score: 0.5 };
+// Mon 7 Dec 15:30 IST: MPC Fri 10:00 → close of the next session (shared settle rule)
+const MPC_SETTLE = new Date('2026-12-07T10:00:00Z');
 
 const thread = (over: Partial<NewsThreadRow> = {}): NewsThreadRow => ({
   id: 't-rbi',
@@ -66,9 +77,9 @@ const view = (over: Partial<NewsThreadViewRow> = {}): NewsThreadViewRow => ({
   corroboration: CORR,
   market: [],
   history: [],
-  views: [{ underlying: 'BANKNIFTY', direction: 'DOWN', probability: 0.6, moveBand: 'MEDIUM', horizonEnd: '2026-12-07T04:30:00.000Z', pricedIn: 0.2, reasons: [] }],
+  views: [{ underlying: 'BANKNIFTY', direction: 'DOWN', probability: 0.6, moveBand: 'MEDIUM', horizonEnd: MPC_SETTLE.toISOString(), pricedIn: 0.2, reasons: [] }],
   raw: null,
-  firstDueAt: new Date('2026-12-07T04:30:00Z'),
+  firstDueAt: MPC_SETTLE,
   gradesComplete: false,
   ...over,
 });
@@ -96,11 +107,12 @@ function build(o: {
   threads?: NewsThreadRow[];
   latest?: Record<string, NewsThreadViewRow | null>;
   members?: Record<string, NewsThreadMemberRow[]>;
-  corroboration?: Corroboration;
+  corroboration?: CorroborationLike;
   market?: (u: string) => MarketCheck;
   create?: jest.Mock;
   callsToday?: number;
   mode?: 'off' | 'shadow' | 'on';
+  events?: StoredMarketEvent[];
 } = {}) {
   const threads = o.threads ?? [thread()];
   const repo = {
@@ -116,27 +128,28 @@ function build(o: {
   const create = o.create ?? jest.fn().mockResolvedValue(reply(GOOD));
   const llm = { messages: { create } };
   const corroborator = { forThread: jest.fn().mockResolvedValue(o.corroboration ?? CORR) };
-  const market = { check: jest.fn().mockImplementation(async (u: string) => (o.market ? o.market(u) : mc(u, -0.2))) };
+  const market: { check: jest.Mock; beginTick?: jest.Mock } = { check: jest.fn().mockImplementation(async (u: string) => (o.market ? o.market(u) : mc(u, -0.2))) };
   const history = { similar: jest.fn().mockResolvedValue([]) };
   const data: ThreadAgentData = {
     articles: jest.fn().mockImplementation(async (ids: string[]) => ids.map(article)),
-    eventsFrom: jest.fn().mockResolvedValue([MPC_DEC]),
-    tradeable: jest.fn().mockResolvedValue(new Set(['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'SENSEX', 'SBIN'])),
+    eventsFrom: jest.fn().mockResolvedValue(o.events ?? [MPC_DEC]),
+    tradeable: jest.fn().mockResolvedValue(new Set(['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'SENSEX', 'SBIN', 'GOLD'])),
     callsSince: jest.fn().mockResolvedValue(o.callsToday ?? 0),
   };
   const svc = new ThreadAgentService(repo as any, llm as any, corroborator, market, history, data, o.mode ?? 'shadow');
-  return { svc, repo, create, market, data };
+  return { svc, repo, create, market, data, corroborator };
 }
 
 describe('ThreadAgentService.tick', () => {
   it('mode off → nothing runs', async () => {
     const { svc, repo, create } = build({ mode: 'off' });
     expect((await svc.tick(NOW)).outcome).toBe('off');
+    expect((await svc.preSession(NOW)).outcome).toBe('off');
     expect(repo.openThreads).not.toHaveBeenCalled();
     expect(create).not.toHaveBeenCalled();
   });
 
-  it('a new thread gets an event-linked view: probability clamped, non-tradeable dropped, horizon = MPC + 1 trading day', async () => {
+  it('a new thread gets an event-linked view: probability clamped, non-tradeable dropped, horizon = MPC settle', async () => {
     const { svc, repo, create } = build();
     const res = await svc.tick(NOW);
     expect(res).toMatchObject({ written: 1, outcome: 'done' });
@@ -147,11 +160,42 @@ describe('ThreadAgentService.tick', () => {
     const stored = repo.createView.mock.calls[0][0];
     expect(stored).toMatchObject({ threadId: 't-rbi', trigger: 'new', backfilled: false, model: NEWS_THREAD_DEFAULT_MODEL, madeAt: NOW });
     expect(stored.views).toEqual([
-      { underlying: 'BANKNIFTY', direction: 'DOWN', probability: 0.95, moveBand: 'MEDIUM', horizonEnd: '2026-12-07T04:30:00.000Z', pricedIn: 0.2, reasons: ['a hike squeezes bank NIMs'] },
+      { underlying: 'BANKNIFTY', direction: 'DOWN', probability: 0.95, moveBand: 'MEDIUM', horizonEnd: MPC_SETTLE.toISOString(), pricedIn: 0.2, reasons: ['a hike squeezes bank NIMs'] },
     ]);
     expect(stored.raw.dropped).toEqual([{ underlying: 'HDFCLIFE', reason: 'not a tradeable F&O/MCX underlying' }]);
-    expect(stored.raw.link).toMatchObject({ eventId: 'ev-mpc-dec', horizonEnd: '2026-12-07T04:30:00.000Z' });
-    expect(repo.updateThread).toHaveBeenCalledWith('t-rbi', { eventId: 'ev-mpc-dec', horizonEnd: new Date('2026-12-07T04:30:00Z'), importance: 78 });
+    expect(stored.raw.link).toMatchObject({ eventId: 'ev-mpc-dec', horizonEnd: MPC_SETTLE.toISOString() });
+    // the CorroborationDetail (incl. nonDerivative) is stored as-is (Task 9 reads it)
+    expect(stored.corroboration).toEqual(CORR);
+    expect(repo.updateThread).toHaveBeenCalledWith('t-rbi', { eventId: 'ev-mpc-dec', horizonEnd: MPC_SETTLE, importance: 78 });
+  });
+
+  it('sticky event: a thread already linked keeps its event (never overwritten)', async () => {
+    const t = thread({ eventId: 'ev-mpc-dec', horizonEnd: MPC_SETTLE });
+    const { svc, repo } = build({ threads: [t] });
+    await svc.tick(NOW);
+    expect(repo.updateThread).toHaveBeenCalledWith('t-rbi', { importance: 78 });
+  });
+
+  describe('dead threads (C2)', () => {
+    it('a thread past its window is closed and never spends a run slot', async () => {
+      const dead = thread({ id: 'dead', eventId: 'ev-old', horizonEnd: new Date('2026-11-20T10:00:00Z'), importance: 99 });
+      const { svc, repo, create } = build({ threads: [dead] });
+      const res = await svc.tick(NOW);
+      expect(res.closed).toBe(1);
+      expect(repo.updateThread).toHaveBeenCalledWith('dead', { status: 'CLOSED' });
+      expect(repo.latestView).not.toHaveBeenCalled();
+      expect(create).not.toHaveBeenCalled();
+    });
+
+    it('60 dead high-importance threads + 1 new → the new one is run', async () => {
+      const dead = Array.from({ length: 60 }, (_, i) => thread({ id: `dead${i}`, importance: 100, lastSeen: new Date('2026-10-01T00:00:00Z'), claimKey: `X${i}|NONE|NONE`, kind: 'other', title: 'old' }));
+      const fresh = thread({ id: 'fresh', importance: 10 });
+      const { svc, repo, create } = build({ threads: [...dead, fresh] });
+      const res = await svc.tick(NOW);
+      expect(res.closed).toBe(60);
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(repo.createView.mock.calls[0][0].threadId).toBe('fresh');
+    });
   });
 
   describe('Review Focus 3: AI down / cap spent → no fake view, existing views stay', () => {
@@ -170,17 +214,25 @@ describe('ThreadAgentService.tick', () => {
       expect(create).toHaveBeenCalledTimes(1);
     });
 
-    it('AI down → no view, the tick stops (no hammering), the slot stays spent', async () => {
+    it('AI down → no view, the pass stops, the slot stays spent, and all dispatch pauses 10 min', async () => {
       const create = jest.fn().mockRejectedValue(new Error('503 upstream'));
-      const { svc, repo } = build({ create, callsToday: NEWS_THREAD_DAILY_CAP - 1, threads: [thread(), thread({ id: 't2' })] });
+      const { svc, repo } = build({ create, threads: [thread(), thread({ id: 't2' })] });
       expect((await svc.tick(NOW)).outcome).toBe('stopped');
       expect(create).toHaveBeenCalledTimes(1);
       expect(repo.createView).not.toHaveBeenCalled();
       expect(repo.deleteView).not.toHaveBeenCalled();
-      // the failed call was dispatched: it counts — the next tick is capped
       create.mockResolvedValue(reply(GOOD));
-      expect((await svc.tick(NOW)).outcome).toBe('cap');
+      expect((await svc.tick(at(NOW, 5 * MIN))).outcome).toBe('backoff');
       expect(create).toHaveBeenCalledTimes(1);
+      expect((await svc.tick(at(NOW, PROVIDER_BACKOFF_MS))).written).toBeGreaterThan(0);
+    });
+
+    it('a dispatched failed call counts against the cap', async () => {
+      const create = jest.fn().mockRejectedValue(new Error('503 upstream'));
+      const { svc } = build({ create, callsToday: NEWS_THREAD_DAILY_CAP - 1 });
+      await svc.tick(NOW);
+      create.mockResolvedValue(reply(GOOD));
+      expect((await svc.tick(at(NOW, PROVIDER_BACKOFF_MS))).outcome).toBe('cap');
     });
 
     it('agent busy (never dispatched) → the slot is given back', async () => {
@@ -188,14 +240,21 @@ describe('ThreadAgentService.tick', () => {
       const { svc, repo } = build({ create, callsToday: NEWS_THREAD_DAILY_CAP - 1 });
       expect((await svc.tick(NOW)).outcome).toBe('stopped');
       expect(repo.createView).not.toHaveBeenCalled();
-      expect((await svc.tick(NOW)).written).toBe(1);
+      expect((await svc.tick(at(NOW, 5 * MIN))).written).toBe(1);
       expect(create).toHaveBeenCalledTimes(2);
     });
 
-    it('a cut-off reply (max_tokens) is never parsed → no view', async () => {
-      const { svc, repo } = build({ create: jest.fn().mockResolvedValue(reply(GOOD, 'max_tokens')) });
-      await svc.tick(NOW);
-      expect(repo.createView).not.toHaveBeenCalled();
+    it('a cut-off (max_tokens) or null stop_reason reply is never parsed → no view, thread backs off 45 min', async () => {
+      for (const stop of ['max_tokens', null]) {
+        const create = jest.fn().mockResolvedValue(reply(GOOD, stop));
+        const { svc, repo } = build({ create });
+        await svc.tick(NOW);
+        expect(repo.createView).not.toHaveBeenCalled();
+        await svc.tick(at(NOW, 30 * MIN));
+        expect(create).toHaveBeenCalledTimes(1);
+        await svc.tick(at(NOW, THREAD_BACKOFF_MS));
+        expect(create).toHaveBeenCalledTimes(2);
+      }
     });
 
     it('a non-JSON or schema-invalid reply → no view', async () => {
@@ -220,20 +279,32 @@ describe('ThreadAgentService.tick', () => {
     expect(repo.createView.mock.calls[0][0].trigger).toBe('market');
   });
 
-  it('market check: since = thread first_seen (not a later member), beginTick called once per tick when present', async () => {
+  it('market check: since = thread first_seen (not a later member), beginTick called once per pass when present', async () => {
     const t = thread({ firstSeen: new Date('2026-10-22T06:00:00Z'), lastSeen: new Date('2026-11-29T09:34:00Z') });
     const { svc, market } = build({ threads: [t], members: { 't-rbi': [member('t-rbi', 'a9', new Date('2026-11-29T09:35:00Z'))] } });
-    (market as any).beginTick = jest.fn();
+    market.beginTick = jest.fn();
     await svc.tick(NOW);
-    expect((market as any).beginTick).toHaveBeenCalledTimes(1);
+    expect(market.beginTick).toHaveBeenCalledTimes(1);
     expect(market.check.mock.calls.length).toBeGreaterThan(0);
     for (const call of market.check.mock.calls) expect(call[1]).toEqual(new Date('2026-10-22T06:00:00Z'));
   });
 
   it('a market check without beginTick still works', async () => {
     const { svc, market } = build();
-    expect((market as any).beginTick).toBeUndefined();
+    expect(market.beginTick).toBeUndefined();
     expect((await svc.tick(NOW)).written).toBe(1);
+  });
+
+  it('a budget-skipped market check (price / trend missing) defers the thread to a later pass, bounded', async () => {
+    const { svc, create, repo } = build({ market: (u) => mc(u, 0, ['price', 'trend']) });
+    for (let i = 0; i < MAX_MARKET_DEFERRALS; i++) {
+      expect((await svc.tick(at(NOW, i * 5 * MIN))).written).toBe(0);
+    }
+    expect(create).not.toHaveBeenCalled();
+    // past the bound it runs with the fields shown as "not measured"
+    expect((await svc.tick(at(NOW, MAX_MARKET_DEFERRALS * 5 * MIN))).written).toBe(1);
+    expect(create.mock.calls[0][0].messages[0].content).toContain('not measured');
+    expect(repo.createView).toHaveBeenCalledTimes(1);
   });
 
   it('an unmeasured move (missing price) never triggers a re-run', async () => {
@@ -242,48 +313,96 @@ describe('ThreadAgentService.tick', () => {
     await svc.tick(NOW);
     expect(create).not.toHaveBeenCalled();
   });
+
+  it('the 5-min pass makes no new call in the 10 min before a pre-session slot', async () => {
+    const mon0840 = new Date('2026-11-30T03:10:00Z');
+    const { svc, create } = build();
+    expect((await svc.tick(mon0840)).outcome).toBe('quiet');
+    expect(create).not.toHaveBeenCalled();
+  });
+});
+
+describe('ThreadAgentService.preSession', () => {
+  const mon0845 = new Date('2026-11-30T03:15:00Z');
+
+  it('every open thread with a view older than 08:45 today ranks first; a fresh-trigger thread waits', async () => {
+    const old = view({ threadId: 't-old', madeAt: new Date('2026-11-29T12:00:00Z') });
+    const fresh = view({ threadId: 't-new', madeAt: new Date('2026-11-30T03:15:00Z') });
+    const threads = [thread({ id: 't-new', importance: 99 }), thread({ id: 't-old', importance: 1 })];
+    const members = {
+      't-new': [member('t-new', 'x1', new Date('2026-11-30T03:16:00Z'))],
+      't-old': [member('t-old', 'x2', new Date('2026-11-29T09:35:00Z'))],
+    };
+    const { svc, repo } = build({ threads, latest: { 't-old': old, 't-new': fresh }, members });
+    await svc.preSession(mon0845);
+    expect(repo.createView.mock.calls.map((c: any[]) => [c[0].threadId, c[0].trigger])).toEqual([['t-old', 'pre-session']]);
+  });
+
+  it('a pre-session run never defers on a budget-skipped market check', async () => {
+    const old = view({ madeAt: new Date('2026-11-29T12:00:00Z') });
+    const { svc, repo } = build({ latest: { 't-rbi': old }, market: (u) => mc(u, 0, ['price']) });
+    await svc.preSession(mon0845);
+    expect(repo.createView).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('triggerOf', () => {
   const members = [member('t-rbi', 'a1', new Date('2026-11-29T09:35:00Z'))];
-  it('no view → new; member after view → member; corroboration change → corroboration', () => {
+  const latest = view();
+  const later = (min: number) => member('t-rbi', `a${min}`, at(latest.madeAt, min * MIN));
+
+  it('no view → new (when it has members)', () => {
     expect(triggerOf({ latest: null, members, corroboration: CORR, now: NOW })).toBe('new');
     expect(triggerOf({ latest: null, members: [], corroboration: CORR, now: NOW })).toBeNull();
-    const latest = view();
-    expect(triggerOf({ latest, members: [...members, member('t-rbi', 'a2', new Date('2026-11-29T09:50:00Z'))], corroboration: CORR, now: NOW })).toBe('member');
-    expect(triggerOf({ latest, members, corroboration: { ...CORR, independent: 2, score: 1.1 }, now: NOW })).toBe('corroboration');
-    expect(triggerOf({ latest, members, corroboration: CORR, now: NOW })).toBeNull();
   });
 
-  it('market: |Δ moveAtr| ≥ 0.5 against the latest view market check', () => {
-    const latest = view({ market: [mc('BANKNIFTY', 0.1)] });
-    expect(triggerOf({ latest, members, corroboration: CORR, market: [mc('BANKNIFTY', 0.59)], now: NOW })).toBeNull();
-    expect(triggerOf({ latest, members, corroboration: CORR, market: [mc('BANKNIFTY', 0.6)], now: NOW })).toBe('market');
-    expect(triggerOf({ latest, members, corroboration: CORR, market: [mc('BANKNIFTY', -0.4)], now: NOW })).toBe('market');
+  it('member is debounced to one re-run per 30 min unless independent grows', () => {
+    const soon = at(latest.madeAt, 10 * MIN);
+    expect(triggerOf({ latest, members: [...members, later(5)], corroboration: CORR, now: soon })).toBeNull();
+    expect(triggerOf({ latest, members: [...members, later(5)], corroboration: CORR, now: at(latest.madeAt, MEMBER_DEBOUNCE_MS) })).toBe('member');
+    expect(triggerOf({ latest, members: [...members, later(5)], corroboration: { ...CORR, independent: 2 }, now: soon })).toBe('corroboration');
+  });
+
+  it('corroboration: independent / official change, or score Δ ≥ 0.3 — not reliability drift', () => {
+    expect(triggerOf({ latest, members, corroboration: { ...CORR, official: true }, now: NOW })).toBe('corroboration');
+    expect(triggerOf({ latest, members, corroboration: { ...CORR, score: CORR.score + 0.1 }, now: NOW })).toBeNull();
+    expect(triggerOf({ latest, members, corroboration: { ...CORR, score: CORR.score + CORROBORATION_SCORE_DELTA }, now: NOW })).toBe('corroboration');
+  });
+
+  it('market: measured |Δ moveAtr| ≥ 0.5 against the latest view market check', () => {
+    const l = view({ market: [mc('BANKNIFTY', 0.1)] });
+    expect(triggerOf({ latest: l, members, corroboration: CORR, market: [mc('BANKNIFTY', 0.59)], now: NOW })).toBeNull();
+    expect(triggerOf({ latest: l, members, corroboration: CORR, market: [mc('BANKNIFTY', 0.6)], now: NOW })).toBe('market');
+    expect(triggerOf({ latest: l, members, corroboration: CORR, market: [mc('BANKNIFTY', 1.2, ['price'])], now: NOW })).toBeNull();
     const unmeasuredBefore = view({ market: [mc('BANKNIFTY', 0, ['atr'])] });
     expect(triggerOf({ latest: unmeasuredBefore, members, corroboration: CORR, market: [mc('BANKNIFTY', 1.2)], now: NOW })).toBeNull();
   });
+});
 
-  it('pre-session: 08:45 / 08:55 IST on a trading day for a view older than 08:45 today', () => {
-    const mon0845 = new Date('2026-11-30T03:15:00Z'); // Mon 08:45 IST
+describe('pre-session helpers', () => {
+  it('preSessionDue: trading days from 08:45 IST, views older than 08:45 today', () => {
+    const mon0845 = new Date('2026-11-30T03:15:00Z');
     const mon0855 = new Date('2026-11-30T03:25:00Z');
-    const mon0900 = new Date('2026-11-30T03:30:00Z');
     const sun0845 = new Date('2026-11-29T03:15:00Z');
-    expect(preSessionSince(mon0845)?.toISOString()).toBe('2026-11-30T03:15:00.000Z');
-    expect(preSessionSince(mon0855)?.toISOString()).toBe('2026-11-30T03:15:00.000Z');
-    expect(preSessionSince(mon0900)).toBeNull();
-    expect(preSessionSince(sun0845)).toBeNull();
-    const old = view({ madeAt: new Date('2026-11-29T12:00:00Z') });
-    expect(triggerOf({ latest: old, members, corroboration: CORR, now: mon0845 })).toBe('pre-session');
-    // already refreshed at 08:45 → the 08:55 tick leaves it
-    expect(triggerOf({ latest: view({ madeAt: mon0845 }), members, corroboration: CORR, now: mon0855 })).toBeNull();
+    expect(preSessionDue(view({ madeAt: new Date('2026-11-29T12:00:00Z') }), mon0845)).toBe(true);
+    expect(preSessionDue(null, mon0845)).toBe(true);
+    expect(preSessionDue(view({ madeAt: mon0845 }), mon0855)).toBe(false);
+    expect(preSessionDue(view({ madeAt: new Date('2026-11-28T12:00:00Z') }), sun0845)).toBe(false);
+  });
+
+  it('inPreSessionQuiet: 08:35–08:55 IST on trading days only', () => {
+    expect(inPreSessionQuiet(new Date('2026-11-30T03:04:00Z'))).toBe(false); // 08:34
+    expect(inPreSessionQuiet(new Date('2026-11-30T03:05:00Z'))).toBe(true); // 08:35
+    expect(inPreSessionQuiet(new Date('2026-11-30T03:20:00Z'))).toBe(true); // 08:50
+    expect(inPreSessionQuiet(new Date('2026-11-30T03:25:00Z'))).toBe(false); // 08:55
+    expect(inPreSessionQuiet(new Date('2026-11-29T03:10:00Z'))).toBe(false); // Sunday
   });
 });
 
 describe('linkEvent', () => {
-  it('the SBI/RBI thread → MPC 4 Dec 10:00 IST, horizon + 1 trading day', async () => {
+  it('the SBI/RBI thread → MPC 4 Dec 10:00 IST, horizon = next session close', async () => {
     const { svc } = build();
     const link = await svc.linkEvent(thread(), NOW);
-    expect(link).toMatchObject({ eventId: 'ev-mpc-dec', horizonEnd: new Date('2026-12-07T04:30:00Z') });
+    expect(link).toMatchObject({ eventId: 'ev-mpc-dec', horizonEnd: MPC_SETTLE });
   });
 });

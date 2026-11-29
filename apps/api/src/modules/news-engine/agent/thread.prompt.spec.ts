@@ -79,5 +79,7 @@ describe('thread prompt', () => {
     expect(data.stories).toHaveLength(THREAD_STORIES_MAX);
     expect(data.storiesTotal).toBe(THREAD_STORIES_MAX + 5);
     expect(data.stories[0].title).toBe(`RBI hike story ${THREAD_STORIES_MAX + 4}`);
+    // the first story (where the claim began) is always included
+    expect(data.stories[data.stories.length - 1].title).toBe('RBI hike story 0');
   });
 });

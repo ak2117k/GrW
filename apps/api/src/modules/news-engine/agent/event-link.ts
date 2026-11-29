@@ -1,42 +1,41 @@
 import { MARKET_HOLIDAYS } from '../../market-data/services/market-holidays.service';
 import type { StoredMarketEvent } from '../../news-events/types';
 import type { NewsThreadRow } from '../domain/news-engine.types';
+import { settleEndOf as sharedSettleEnd } from '../domain/settle';
 
 /**
  * Event link of a news thread (news engine Task 5, spec §3): the `market_events` row a thread is about, and the
  * horizon it holds until — event + settle window — instead of expiring in hours. Pure; the thread agent loads the
  * events and stores `eventId` / `horizonEnd` on the thread.
  *
- * Settle windows (plan Global Constraints, verbatim): rbi_mpc / fomc / budget +1 trading day; cpi / nfp / eia +2 h;
- * results +1 trading day. "+1 trading day" = the same IST clock time on the next NSE trading day (weekends and NSE
- * holidays skipped); an all-day row (company results dated by day) settles at 15:30 IST on the next trading day, so
- * the session that reacts is inside the window. Kinds with no window here (opec, us_election, board_meeting, expiry)
- * are not linked.
+ * Settle windows come from the ONE shared rule (domain/settle.ts, used by threading, this agent and grading):
+ * cpi / nfp / eia +2 h unless that lands outside an open session (→ next session close); everything else the close
+ * of the next trading session after the event. EIA kinds settle on the MCX calendar, the rest on NSE.
+ *
+ * The link is STICKY: once a thread has an eventId (the threader links it from the claim's eventKind, or this agent
+ * did) it is kept; after its settle end the thread's window is over — it is never re-linked to the next meeting.
  */
 
-export type SettleWindow = { tradingDays: number } | { hours: number };
+/** Event kinds a thread may be linked to (plan Global Constraints settle-window kinds). */
+export const LINKABLE_EVENT_KINDS: ReadonlySet<string> = new Set([
+  'rbi_mpc',
+  'fomc',
+  'budget',
+  'us_cpi',
+  'india_cpi',
+  'us_nfp',
+  'eia_petroleum',
+  'eia_natgas',
+  'results',
+]);
 
-export const SETTLE_WINDOWS: Readonly<Record<string, SettleWindow>> = Object.freeze({
-  rbi_mpc: { tradingDays: 1 },
-  fomc: { tradingDays: 1 },
-  budget: { tradingDays: 1 },
-  us_cpi: { hours: 2 },
-  india_cpi: { hours: 2 },
-  us_nfp: { hours: 2 },
-  eia_petroleum: { hours: 2 },
-  eia_natgas: { hours: 2 },
-  results: { tradingDays: 1 },
-});
-
-/** An unlinked thread's window: first seen + 21 days. */
+/** An unlinked thread's window: 21 days after its last story (same rule as the threader's closeStale). */
 export const THREAD_WINDOW_DAYS = 21;
-/** How far ahead of now an event may be to be linked (MPC / FOMC are ~6–8 weeks apart). */
-export const LINK_LOOKAHEAD_DAYS = 70;
+/** How far ahead of now an event may be to be linked (same as the threader's EVENT_LOOKAHEAD_MS). */
+export const LINK_LOOKAHEAD_DAYS = 90;
 
 const IST_MS = 5.5 * 3_600_000;
 const DAY_MS = 86_400_000;
-const HOUR_MS = 3_600_000;
-const CLOSE_MIN = 15 * 60 + 30;
 
 const istYmd = (t: number): string => new Date(t + IST_MS).toISOString().slice(0, 10);
 
@@ -48,28 +47,10 @@ export function isTradingDayIst(ymd: string): boolean {
   return !(MARKET_HOLIDAYS[year] ?? []).some((h) => h.date === ymd && h.exchanges.includes('NSE'));
 }
 
-/** The same IST clock time as `at`, `n` NSE trading days later (a weekend/holiday event counts from its next day). */
-export function addTradingDays(at: Date, n: number): Date {
-  let t = at.getTime();
-  let left = n;
-  while (left > 0) {
-    t += DAY_MS;
-    if (isTradingDayIst(istYmd(t))) left--;
-  }
-  return new Date(t);
-}
-
-/** Event + its settle window, or null when the kind has no window (not linkable). */
-export function settleEndOf(event: Pick<StoredMarketEvent, 'kind' | 'startsAt' | 'allDay'>): Date | null {
-  const w = SETTLE_WINDOWS[event.kind];
-  if (!w) return null;
-  if ('hours' in w) return new Date(event.startsAt.getTime() + w.hours * HOUR_MS);
-  if (event.allDay) {
-    const ymd = istYmd(event.startsAt.getTime());
-    const close = new Date(Date.parse(`${ymd}T00:00:00Z`) - IST_MS + CLOSE_MIN * 60_000);
-    return addTradingDays(close, w.tradingDays);
-  }
-  return addTradingDays(event.startsAt, w.tradingDays);
+/** Event + its settle window (shared rule), or null when the kind is not linkable. */
+export function settleEndOf(event: Pick<StoredMarketEvent, 'kind' | 'startsAt'>): Date | null {
+  if (!LINKABLE_EVENT_KINDS.has(event.kind)) return null;
+  return sharedSettleEnd(event.kind, event.startsAt, undefined, event.kind.startsWith('eia_') ? 'MCX' : 'NSE');
 }
 
 const MONTHS: readonly RegExp[] = [
@@ -83,12 +64,20 @@ function segments(claimKey: string): { subject: string; event: string; stance: s
   return { subject: subject.trim(), event: event.trim(), stance: stance.trim() };
 }
 
+/** The threader's canonical EVENT segment `<KIND>-<YYYY-MM-DD>` (eventRef), e.g. RBI_MPC-2026-12-04. */
+function canonicalEvent(claimKey: string): { kind: string; ymd: string } | null {
+  const m = /^([A-Z_]+)-(\d{4}-\d{2}-\d{2})$/.exec(segments(claimKey).event);
+  if (!m) return null;
+  const kind = m[1].toLowerCase();
+  return LINKABLE_EVENT_KINDS.has(kind) ? { kind, ymd: m[2] } : null;
+}
+
 const isUs = (s: string): boolean => /\b(US|USA|UNITED STATES|AMERICA|FED)\b/.test(s);
 const isNatgas = (s: string): boolean => /NAT(URAL)?[- ]?GAS/.test(s);
 
 /** Strong event tokens → market_events kind. `ctx` = subject text deciding US vs India / petroleum vs natgas. */
 function kindFromTokens(text: string, ctx: string): string | null {
-  if (/\bMPC\b|MONETARY[- ]POLICY|RBI[- ]POLICY|\bREPO\b/.test(text)) return 'rbi_mpc';
+  if (/\bMPC\b|MONETARY[- ]POLICY|RBI[- ]POLICY/.test(text)) return 'rbi_mpc';
   if (/\bFOMC\b|\bFED\b/.test(text)) return 'fomc';
   if (/\bBUDGET\b/.test(text)) return 'budget';
   if (/\bNFP\b|PAYROLL/.test(text)) return 'us_nfp';
@@ -99,10 +88,13 @@ function kindFromTokens(text: string, ctx: string): string | null {
 }
 
 /**
- * The `market_events` kind a thread is about, from its claim key EVENT segment, then the title; a rates thread about
- * an RBI / Fed rate move maps to its policy meeting. null = not about a scheduled event.
+ * The `market_events` kind a thread is about: the threader's canonical EVENT segment, else strong tokens in the
+ * EVENT segment, then the title; a `rates` thread about an RBI / Fed rate decision (hike / cut / rate / policy —
+ * "repo" alone is not enough) maps to its policy meeting. null = not about a scheduled event.
  */
 export function eventKindOf(thread: Pick<NewsThreadRow, 'claimKey' | 'kind' | 'title'>): string | null {
+  const canon = canonicalEvent(thread.claimKey);
+  if (canon) return canon.kind;
   const { subject, event, stance } = segments(thread.claimKey);
   const title = String(thread.title ?? '').toUpperCase();
   const ctx = `${subject} ${title}`;
@@ -110,7 +102,7 @@ export function eventKindOf(thread: Pick<NewsThreadRow, 'claimKey' | 'kind' | 't
   if (fromKey) return fromKey;
   const fromTitle = kindFromTokens(title, ctx);
   if (fromTitle) return fromTitle;
-  if (thread.kind === 'rates' && /\b(HIKE|CUT|REPO|RATE|RATES|POLICY|PAUSE|HOLD)\b/.test(`${event} ${stance} ${title}`)) {
+  if (thread.kind === 'rates' && /\b(HIKE|HIKES|CUT|CUTS|RATE|RATES|POLICY|PAUSE)\b/.test(`${event} ${stance} ${title}`)) {
     if (/\bRBI\b/.test(ctx)) return 'rbi_mpc';
     if (/\bFED\b|FEDERAL RESERVE|\bFOMC\b/.test(ctx)) return 'fomc';
   }
@@ -119,8 +111,7 @@ export function eventKindOf(thread: Pick<NewsThreadRow, 'claimKey' | 'kind' | 't
 
 /** A month named in the EVENT segment ("DEC-MPC" → 11), else null. */
 function monthHint(claimKey: string): number | null {
-  const { event } = segments(claimKey);
-  const text = event.replace(/[-_]/g, ' ');
+  const text = segments(claimKey).event.replace(/[-_]/g, ' ');
   const i = MONTHS.findIndex((m) => m.test(text));
   return i >= 0 ? i : null;
 }
@@ -132,7 +123,8 @@ export interface EventLink {
   /** Event + settle window: the view holds until here and is never graded before it. */
   horizonEnd: Date;
   eventKind: string;
-  startsAt: Date;
+  /** null only for a sticky link whose event row is no longer in the loaded range. */
+  startsAt: Date | null;
   title: string;
 }
 
@@ -143,21 +135,32 @@ export interface LinkOptions {
   now?: Date;
 }
 
+type LinkThread = Pick<NewsThreadRow, 'claimKey' | 'kind' | 'title' | 'lastSeen'> & Partial<Pick<NewsThreadRow, 'eventId' | 'horizonEnd'>>;
+
 /**
- * The scheduled event the thread is about: the earliest `market_events` row of the thread's event kind whose settle
- * end is still ahead of `now`, starting within {@link LINK_LOOKAHEAD_DAYS}, in the claim key's month when it names
- * one ("DEC-MPC"), and for results the subject company's row. null when the thread is about no scheduled event or
- * none matches.
+ * The thread's event link.
+ *  - Sticky: a thread with an eventId keeps it (horizonEnd = the stored one, else the event's settle end), even
+ *    after it settles — the window is then over, never re-linked.
+ *  - Otherwise the earliest linkable event of the thread's event kind (the claim's eventKind when given) whose settle
+ *    end is ahead of `now`, starting within {@link LINK_LOOKAHEAD_DAYS}; on the canonical key's date, or in the month
+ *    the key names ("DEC-MPC"); results only for the subject company.
  */
-export function linkEvent(thread: Pick<NewsThreadRow, 'claimKey' | 'kind' | 'title' | 'lastSeen'>, events: readonly StoredMarketEvent[], opts: LinkOptions = {}): EventLink | null {
-  const kind = (opts.eventKind && opts.eventKind.trim()) || eventKindOf(thread);
-  if (!kind || !SETTLE_WINDOWS[kind]) return null;
+export function linkEvent(thread: LinkThread, events: readonly StoredMarketEvent[], opts: LinkOptions = {}): EventLink | null {
+  if (thread.eventId) {
+    const e = events.find((x) => x.id === thread.eventId) ?? null;
+    const horizonEnd = thread.horizonEnd ?? (e ? settleEndOf(e) ?? sharedSettleEnd(e.kind, e.startsAt) : null);
+    if (horizonEnd) return { eventId: thread.eventId, horizonEnd, eventKind: e?.kind ?? 'linked', startsAt: e?.startsAt ?? null, title: e?.title ?? 'linked event' };
+  }
+  const canon = canonicalEvent(thread.claimKey);
+  const kind = (opts.eventKind && opts.eventKind.trim().toLowerCase()) || eventKindOf(thread);
+  if (!kind || !LINKABLE_EVENT_KINDS.has(kind)) return null;
   const ref = (opts.now ?? thread.lastSeen).getTime();
   const month = monthHint(thread.claimKey);
   const subject = alnum(segments(thread.claimKey).subject);
   const candidates = events
     .filter((e) => e.kind === kind)
     .filter((e) => e.startsAt.getTime() <= ref + LINK_LOOKAHEAD_DAYS * DAY_MS)
+    .filter((e) => !(canon && canon.kind === kind) || istYmd(e.startsAt.getTime()) === canon.ymd)
     .filter((e) => month === null || new Date(e.startsAt.getTime() + IST_MS).getUTCMonth() === month)
     .filter((e) => kind !== 'results' || (subject !== '' && alnum(e.key) === subject))
     .map((e) => ({ e, end: settleEndOf(e) }))
@@ -167,7 +170,12 @@ export function linkEvent(thread: Pick<NewsThreadRow, 'claimKey' | 'kind' | 'tit
   return best ? { eventId: best.e.id, horizonEnd: best.end, eventKind: kind, startsAt: best.e.startsAt, title: best.e.title } : null;
 }
 
-/** The thread's window: linked event + settle, else first seen + 21 days. A view's horizonEnd never goes past it. */
-export function threadWindowEnd(thread: Pick<NewsThreadRow, 'firstSeen'>, link: Pick<EventLink, 'horizonEnd'> | null): Date {
-  return link ? link.horizonEnd : new Date(thread.firstSeen.getTime() + THREAD_WINDOW_DAYS * DAY_MS);
+/**
+ * The thread's window: linked event + settle (sticky), else the stored horizonEnd, else 21 days after the last story
+ * — the same rule as the threader's closeStale, so both close a thread at the same moment.
+ */
+export function threadWindowEnd(thread: Pick<NewsThreadRow, 'lastSeen'> & Partial<Pick<NewsThreadRow, 'horizonEnd'>>, link: Pick<EventLink, 'horizonEnd'> | null): Date {
+  if (link) return link.horizonEnd;
+  if (thread.horizonEnd) return thread.horizonEnd;
+  return new Date(thread.lastSeen.getTime() + THREAD_WINDOW_DAYS * DAY_MS);
 }

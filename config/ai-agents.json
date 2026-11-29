@@ -19,6 +19,7 @@
   "ops.diagnose":         { "agent": "background", "concurrency": 1, "timeoutMs": 300000, "model": null, "effort": null, "maxTokens": null },
   "news.brief":           { "agent": "background", "concurrency": 1, "timeoutMs": 300000, "model": null, "effort": null, "maxTokens": null },
   "news.ideas":           { "agent": "background", "concurrency": 2, "timeoutMs": 240000, "model": null, "effort": null, "maxTokens": null },
+  "news.claim":           { "agent": "background", "concurrency": 2, "timeoutMs": 300000, "model": null, "effort": null, "maxTokens": null },
   "assist.advisor":       { "agent": "background", "concurrency": 2, "timeoutMs": 240000, "model": null, "effort": null, "maxTokens": null },
   "assist.news":          { "agent": "background", "concurrency": 2, "timeoutMs": 240000, "model": null, "effort": null, "maxTokens": null },
   "strategy.review":      { "agent": "background", "concurrency": 2, "timeoutMs": 240000, "model": null, "effort": null, "maxTokens": null },

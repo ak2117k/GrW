@@ -465,6 +465,8 @@ export interface SideStats {
   winHi: number | null;
   /** Distinct clusters (inside: event windows; outside: IST days). */
   clusters: number;
+  /** Results at or below −1 (R groups: full-stop losses). */
+  minusOne: number;
 }
 
 export interface Cmp {
@@ -505,6 +507,8 @@ export interface GroupResult {
   /** Inside-n-weighted mean of the per-underlying differences, with a stratified clustered bootstrap CI. */
   stratified: { diff: number | null; lo: number | null; hi: number | null };
   energy: Cmp;
+  /** EIA-only: inside EIA (petroleum / natural gas) windows vs every energy entry outside a window. */
+  eia: Cmp;
   exposure: { held: Cmp; notHeld: Cmp; unknownExit: number };
   timing: { nseHours: Cmp; evening: Cmp; allDay: Cmp };
 }
@@ -529,7 +533,7 @@ export interface BacktestResult {
   events: EventRow[];
   families: Array<{ family: string; first: Date; pastInPeriod: number; upcoming: number }>;
   holidayGaps: Array<{ year: number; nse: boolean; mcx: boolean }>;
-  barsUnderlyings: Array<{ u: string; bars: number; from: string; to: string }>;
+  barsUnderlyings: Array<{ u: string; bars: number; from: string; to: string; sessions: number; sessionsInside: number }>;
 }
 
 /** One entry ready to compare. */
@@ -551,7 +555,7 @@ function side(obs: readonly Obs[]): SideStats {
   const m = meanCi(xs);
   const wins = xs.filter((x) => x > 0).length;
   const w = wilson(wins, xs.length);
-  return { n: xs.length, mean: m.mean, lo: m.lo, hi: m.hi, median: median(xs), sum: xs.reduce((a, b) => a + b, 0), winRate: xs.length ? wins / xs.length : null, winLo: w.lo, winHi: w.hi, clusters: new Set(obs.map((o) => o.cluster)).size };
+  return { n: xs.length, mean: m.mean, lo: m.lo, hi: m.hi, median: median(xs), sum: xs.reduce((a, b) => a + b, 0), winRate: xs.length ? wins / xs.length : null, winLo: w.lo, winHi: w.hi, clusters: new Set(obs.map((o) => o.cluster)).size, minusOne: xs.filter((x) => x <= -0.999).length };
 }
 
 function verdictOf(c: Pick<Cmp, 'inside' | 'outside' | 'bootLo' | 'bootHi'>): string {
@@ -633,6 +637,7 @@ function group(name: string, unit: '₹' | 'R', rows: readonly Row[], extra: { e
     strata: st.strata,
     stratified: { diff: st.diff, lo: st.lo, hi: st.hi },
     energy: compare(rows.filter((r) => ENERGY.has(familyOf(r.u)))),
+    eia: compare(rows.filter((r) => ENERGY.has(familyOf(r.u)) && (!r.hit || r.hit.event.kind.startsWith('eia_')))),
     exposure: {
       held: compare([...inside.filter((r) => r.v !== null && r.exitAt !== null && held(r)), ...outside]),
       notHeld: compare([...inside.filter((r) => r.v !== null && r.exitAt !== null && !held(r)), ...outside]),
@@ -750,7 +755,14 @@ export function runBacktest(d: BacktestData): BacktestResult {
 
   const byU = new Map<string, number[]>();
   for (const b of bars) byU.set(b.u, [...(byU.get(b.u) ?? []), b.t]);
-  const barsUnderlyings = [...byU].map(([u, ts]) => ({ u, bars: ts.length, from: istDay(Math.min(...ts)), to: istDay(Math.max(...ts)) })).sort((a, b) => a.u.localeCompare(b.u));
+  const barsUnderlyings = [...byU]
+    .map(([u, ts]) => {
+      const days = new Map<string, boolean>();
+      const start = cov(u);
+      for (const t of ts) if (start !== null && t >= start) days.set(istDay(t), (days.get(istDay(t)) ?? false) || !!inEventRiskWindow(u, new Date(t), d.events));
+      return { u, bars: ts.length, from: istDay(Math.min(...ts)), to: istDay(Math.max(...ts)), sessions: days.size, sessionsInside: [...days.values()].filter(Boolean).length };
+    })
+    .sort((a, b) => a.u.localeCompare(b.u));
 
   return { generatedAt: d.generatedAt, since: d.since, groups, events, families, holidayGaps, barsUnderlyings };
 }
@@ -828,6 +840,15 @@ export function renderReport(r: BacktestResult, headline?: string): string {
   L.push(...CMP_HEAD);
   for (const g of r.groups) L.push(cmpRow(g.name, g.energy, g.unit));
   L.push('');
+  L.push('### EIA-only windows', '');
+  L.push('Inside = entries in an EIA petroleum / natural gas window only (OPEC and US-macro windows dropped); outside = every energy entry outside any window. "≤ −1" counts results at or below −1 (for R rows: a full stop-out).', '');
+  L.push('| Group | Inside n (≤ −1) | Inside mean | Outside n (≤ −1) | Outside mean | Inside − outside, Welch 95% CI | Clustered bootstrap 95% CI | Verdict |', '|---|---|---|---|---|---|---|---|');
+  for (const g of r.groups) {
+    const c = g.eia;
+    L.push(`| ${g.name} | ${c.inside.n} (${c.inside.minusOne}) | ${f(c.inside.mean, g.unit)} | ${c.outside.n} (${c.outside.minusOne}) | ${f(c.outside.mean, g.unit)} | ${ci(c.welchLo, c.welchHi, g.unit)} | ${ci(c.bootLo, c.bootHi, g.unit)} | ${c.verdict} |`);
+  }
+  L.push('');
+  L.push('Full-stop losses in the energy cut (all windows): ' + r.groups.filter((g) => g.unit === 'R').map((g) => `${g.name}: inside ${g.energy.inside.minusOne}/${g.energy.inside.n}, outside ${g.energy.outside.minusOne}/${g.energy.outside.n}`).join('; ') + '.', '');
 
   L.push('## Exposure: held through the event vs exited before it', '');
   L.push('Inside entries split by whether the position was still open at the event time (exit ≥ the window end); each half against all outside entries. The window definition is unchanged.', '');
@@ -859,8 +880,9 @@ export function renderReport(r: BacktestResult, headline?: string): string {
   }
   L.push('');
   L.push('## Candle coverage (15m bars built from candles_1m, session only)', '');
-  L.push('| Underlying | 15m bars | From | To |', '|---|---|---|---|');
-  for (const b of r.barsUnderlyings) L.push(`| ${b.u} | ${b.bars} | ${b.from} | ${b.to} |`);
+  L.push('"Sessions" counts sessions from the underlying\'s calendar coverage start; "Sessions touching a window" = those with at least one 15m bar inside an event-risk window — roughly how often the rule would block it.', '');
+  L.push('| Underlying | 15m bars | From | To | Sessions | Sessions touching a window |', '|---|---|---|---|---|---|');
+  for (const b of r.barsUnderlyings) L.push(`| ${b.u} | ${b.bars} | ${b.from} | ${b.to} | ${b.sessions} | ${b.sessionsInside} (${pc(b.sessions ? b.sessionsInside / b.sessions : null)}) |`);
   L.push('');
   return L.join('\n');
 }

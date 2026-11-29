@@ -35,6 +35,8 @@ export const EVENT_RISK_LOOKBACK_MS = 2 * 86_400_000;
 export const EVENT_RISK_OUTCOME_MS = 14 * 86_400_000;
 /** Widest window reach (a long weekend + holidays) — events this far ahead of an entry can still cover it. */
 const EVENT_REACH_MS = 10 * 86_400_000;
+/** Pending outcomes are chased for entries of the last 30 days only; older open rows are left as they are. */
+export const EVENT_RISK_PENDING_MS = 30 * 86_400_000;
 
 export const EVENT_RISK_SOURCE = 'EVENT_RISK_SOURCE';
 export const EVENT_RISK_NOW = 'EVENT_RISK_NOW';
@@ -133,7 +135,7 @@ export class EventRiskShadowService {
   private async fillOutcomes(now: Date, out: EventRiskTickResult): Promise<void> {
     let pending;
     try {
-      pending = await this.repo.listEventRiskShadow({ pendingOutcome: true, limit: 500 });
+      pending = await this.repo.listEventRiskShadow({ since: new Date(now.getTime() - EVENT_RISK_PENDING_MS), pendingOutcome: true, limit: 500 });
     } catch (e) {
       out.errors++;
       this.logger.warn(`[event-risk shadow] pending read failed: ${errText(e)}`);

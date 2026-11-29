@@ -1,8 +1,8 @@
 # News event-risk backtest — "skip new entries 1 trading day before a high-impact event"
 
-**Headline:** no evidence either way (n small). Crude/EIA does NOT lean skip: in every energy cut the inside mean was at or above the outside mean (none significant). No group's inside mean is below 0 net of costs. The rule stays in shadow.
+**Headline:** No evidence either way (n small). In every pooled energy cut, the inside-window mean was at or above the outside mean. But the CRUDEOIL/NATURALGAS baseline took a full 1R stop-out on 22 of 24 sessions, so that sign rests on two trades. In EIA-only windows the baseline was stopped out 8 times out of 8 (−1.00R, against −0.44R outside; clustered CI −1.86R … 0.00R, too few to say). No group's inside net mean is below 0 with its whole 95% CI. 55% of crude sessions since coverage (12 of 22) touch a window, so the rule would block crude on most days. The rule stays in shadow.
 
-Generated 2026-11-29 22:33 IST from prod (read-only SELECTs). Export period: 2026-09-01 → 2026-11-29 22:33 IST; each underlying is compared only from the date the stored calendar covers it (below). Script: `apps/api/scripts/news-event-backtest.ts` (how to run: `docs/reviews/news-event-backtest-README.md`). The rule is **shadow only** — this report decides nothing.
+Generated 2026-11-29 22:43 IST from prod (read-only SELECTs). Export period: 2026-09-01 → 2026-11-29 22:43 IST; each underlying is compared only from the date the stored calendar covers it (below). Script: `apps/api/scripts/news-event-backtest.ts` (how to run: `docs/reviews/news-event-backtest-README.md`). The rule is **shadow only** — this report decides nothing.
 
 ## Rule tested
 
@@ -110,6 +110,23 @@ Per-underlying inside − outside difference; the stratified estimate weights ea
 | Baseline MCX (frozen params) | 13 (9 win.) | -0.31R | 11 | -0.44R | -1.74R … 1.99R | -1.69R … 1.69R | too few to say (13 inside in 9 windows / 11 outside; need ≥ 20 per side and ≥ 5 windows) |
 | Baseline NSE (original params: ATR14, no session minimum) | 0 (0 win.) | — | 0 | — | — | — | too few to say (0 inside in 0 windows / 0 outside; need ≥ 20 per side and ≥ 5 windows) |
 | Baseline MCX (original params: ATR14, no session minimum) | 14 (9 win.) | 1.50R | 11 | -0.41R | -2.46R … 6.27R | -0.98R … 5.50R | too few to say (14 inside in 9 windows / 11 outside; need ≥ 20 per side and ≥ 5 windows) |
+
+### EIA-only windows
+
+Inside = entries in an EIA petroleum / natural gas window only (OPEC and US-macro windows dropped); outside = every energy entry outside any window. "≤ −1" counts results at or below −1 (for R rows: a full stop-out).
+
+| Group | Inside n (≤ −1) | Inside mean | Outside n (≤ −1) | Outside mean | Inside − outside, Welch 95% CI | Clustered bootstrap 95% CI | Verdict |
+|---|---|---|---|---|---|---|---|
+| Signal TAKE (live orders, trade_trackers P&L) | 2 (1) | ₹-7 | 3 (2) | ₹-737 | ₹-987 … ₹2,446 | ₹-26 … ₹1,252 | too few to say (2 inside in 2 windows / 3 outside; need ≥ 20 per side and ≥ 5 windows) |
+| Signal PAPER (unfunded TAKE, paper ledger) | 10 (2) | ₹151 | 16 (7) | ₹-151 | ₹-1,170 … ₹1,773 | ₹-830 … ₹1,515 | too few to say (10 inside in 6 windows / 16 outside; need ≥ 20 per side and ≥ 5 windows) |
+| Desk OPEN (supreme manager) | 0 (0) | — | 0 (0) | — | — | — | too few to say (0 inside in 0 windows / 0 outside; need ≥ 20 per side and ≥ 5 windows) |
+| Other paper trades (engine, re-entry, scanner, …) | 1 (0) | ₹1,863 | 9 (4) | ₹-349 | — | — | too few to say (1 inside in 1 windows / 9 outside; need ≥ 20 per side and ≥ 5 windows) |
+| Baseline NSE (frozen params) | 0 (0) | — | 0 (0) | — | — | — | too few to say (0 inside in 0 windows / 0 outside; need ≥ 20 per side and ≥ 5 windows) |
+| Baseline MCX (frozen params) | 8 (8) | -1.00R | 11 (10) | -0.44R | -1.82R … 0.69R | -1.86R … 0.00R | too few to say (8 inside in 5 windows / 11 outside; need ≥ 20 per side and ≥ 5 windows) |
+| Baseline NSE (original params: ATR14, no session minimum) | 0 (0) | — | 0 (0) | — | — | — | too few to say (0 inside in 0 windows / 0 outside; need ≥ 20 per side and ≥ 5 windows) |
+| Baseline MCX (original params: ATR14, no session minimum) | 9 (8) | -0.06R | 11 (9) | -0.41R | -1.96R … 2.66R | -1.42R … 2.33R | too few to say (9 inside in 5 windows / 11 outside; need ≥ 20 per side and ≥ 5 windows) |
+
+Full-stop losses in the energy cut (all windows): Baseline NSE (frozen params): inside 0/0, outside 0/0; Baseline MCX (frozen params): inside 12/13, outside 10/11; Baseline NSE (original params: ATR14, no session minimum): inside 0/0, outside 0/0; Baseline MCX (original params: ATR14, no session minimum): inside 12/14, outside 9/11.
 
 ## Exposure: held through the event vs exited before it
 
@@ -242,40 +259,59 @@ Frozen parameters: breakout = first 15m close beyond the prior 4 bars of the ses
 
 ## Candle coverage (15m bars built from candles_1m, session only)
 
-| Underlying | 15m bars | From | To |
-|---|---|---|---|
-| APOLLOHOSP | 11 | 2026-10-12 | 2026-11-20 |
-| BANKNIFTY | 808 | 2026-10-12 | 2026-11-27 |
-| BHARTIARTL | 9 | 2026-11-06 | 2026-11-06 |
-| CRUDEOIL | 1909 | 2026-10-05 | 2026-11-27 |
-| GOLD | 1045 | 2026-11-04 | 2026-11-27 |
-| IDEA | 792 | 2026-10-12 | 2026-11-27 |
-| LAURUSLABS | 60 | 2026-11-09 | 2026-11-12 |
-| LTM | 7 | 2026-11-20 | 2026-11-20 |
-| MCX | 33 | 2026-11-06 | 2026-11-08 |
-| NATURALGAS | 232 | 2026-11-18 | 2026-11-27 |
-| NESTLEIND | 87 | 2026-10-15 | 2026-10-21 |
-| NIFTY | 881 | 2026-10-07 | 2026-11-27 |
-| PAYTM | 72 | 2026-11-12 | 2026-11-20 |
-| PNB | 5 | 2026-11-17 | 2026-11-19 |
-| POONAWALLA | 790 | 2026-10-12 | 2026-11-27 |
-| SENSEX | 806 | 2026-10-12 | 2026-11-27 |
-| SILVER | 1045 | 2026-11-04 | 2026-11-27 |
-| SUZLON | 75 | 2026-10-12 | 2026-11-05 |
-| TCS | 25 | 2026-10-19 | 2026-10-19 |
-| TITAN | 3 | 2026-11-06 | 2026-11-06 |
-| UNOMINDA | 25 | 2026-11-05 | 2026-11-05 |
-## Reading (written by hand after the run, 2026-11-29; review round 1)
+"Sessions" counts sessions from the underlying's calendar coverage start; "Sessions touching a window" = those with at least one 15m bar inside an event-risk window — roughly how often the rule would block it.
 
-- **What the data shows: no evidence either way, because n is small.** No inside − outside interval for any group, stratum or cut excludes 0, except intervals built on 2–5 trades (the Signal TAKE rows), which are labelled too few. The sample is the stored calendar only: past high-impact rows in the period are 4 macro, 6 EIA petroleum, 6 EIA natural gas, 2 OPEC (18 timed windows) and 21 company rows (results / board meetings, mostly *estimated* dates). Macro coverage starts with the FOMC 28 Oct window (27 Oct 00:00 IST); earlier entries on indices and MCX bullion are excluded, not counted as "outside".
-- **Crude / EIA does not lean skip.** Energy inside vs outside: Signal PAPER ₹−123 (13) vs ₹−151 (16); other paper ₹+515 (5) vs ₹−349 (9); baseline MCX −0.31R (13) vs −0.44R (11); Signal TAKE ₹−7 (2) vs ₹−737 (3). Inside was no worse in any cut. None is significant.
-- **Net of costs (app fee model):** no group's inside mean is below 0 with its whole CI (Signal PAPER inside net ₹+807, CI ₹−375 … ₹+1,989; other paper ₹+169, CI ₹−1,000 … ₹+1,337).
-- **Stratified by underlying:** the raw Signal PAPER gap (inside ₹905 vs outside ₹1,659) is mostly underlying mix. Weighted per-underlying difference is ₹+102 (CI ₹−975 … ₹+924). Means are dominated by a few large trades (medians ₹+60 inside vs ₹−16 outside).
-- **Exposure:** almost no app entry inside a window was still open at the event: 0 of 42 PAPER, 0 of 19 other paper, 0 of 2 TAKE. So the app's results inside the window are about the day before the event, not the event move. For the baseline, 3 MCX entries were held through an event (mean +5.08R, one window). That is too few to read.
-- **Timing:** every app entry inside a window was in an evening / overnight or all-day window; none was in an NSE-hours window (the MPC on 4 Dec will be the first). Signal PAPER inside evening/overnight windows: ₹+26 (37) vs ₹+1,659 outside, clustered CI ₹−4,076 … ₹+114. This is the closest thing to a lean toward skipping, and it is not significant.
-- **Baseline per exchange (frozen params):**
-  - NSE: inside +0.23R (20, 5 windows) vs +0.31R (105). No detectable difference.
-  - MCX: inside +0.60R (17) vs +0.36R (43). Too few to say.
-  - The ATR window and session minimum were changed after seeing this data. Under the original parameters the picture is the same: NSE +0.20R vs +0.23R; MCX +1.80R vs +0.72R, with wide intervals.
-- **Calendar gaps:** the MCX 2026 holiday list is empty, and 2027 has no NSE or MCX list. Windows that cross an MCX holiday, or that fall in 2027, use weekends only.
-- **Next:** the shadow recorder (`event_risk_shadow`) collects every desk OPEN and signal entry from now on. Re-run after the RBI MPC (4 Dec, the first NSE-hours window), FOMC (9 Dec), US CPI (10 Dec) and India CPI (14 Dec) windows. The rule may act only when this backtest and the shadow record both show the inside mean below the outside mean, and net below 0, with ≥ 20 closed entries per side in ≥ 5 windows.
+| Underlying | 15m bars | From | To | Sessions | Sessions touching a window |
+|---|---|---|---|---|---|
+| APOLLOHOSP | 11 | 2026-10-12 | 2026-11-20 | 2 | 0 (0%) |
+| BANKNIFTY | 808 | 2026-10-12 | 2026-11-27 | 23 | 6 (26%) |
+| BHARTIARTL | 9 | 2026-11-06 | 2026-11-06 | 1 | 0 (0%) |
+| CRUDEOIL | 1909 | 2026-10-05 | 2026-11-27 | 22 | 12 (55%) |
+| GOLD | 1045 | 2026-11-04 | 2026-11-27 | 19 | 2 (11%) |
+| IDEA | 792 | 2026-10-12 | 2026-11-27 | 33 | 2 (6%) |
+| LAURUSLABS | 60 | 2026-11-09 | 2026-11-12 | 3 | 0 (0%) |
+| LTM | 7 | 2026-11-20 | 2026-11-20 | 1 | 0 (0%) |
+| MCX | 33 | 2026-11-06 | 2026-11-08 | 2 | 0 (0%) |
+| NATURALGAS | 232 | 2026-11-18 | 2026-11-27 | 7 | 4 (57%) |
+| NESTLEIND | 87 | 2026-10-15 | 2026-10-21 | 4 | 1 (25%) |
+| NIFTY | 881 | 2026-10-07 | 2026-11-27 | 23 | 6 (26%) |
+| PAYTM | 72 | 2026-11-12 | 2026-11-20 | 5 | 0 (0%) |
+| PNB | 5 | 2026-11-17 | 2026-11-19 | 2 | 0 (0%) |
+| POONAWALLA | 790 | 2026-10-12 | 2026-11-27 | 33 | 0 (0%) |
+| SENSEX | 806 | 2026-10-12 | 2026-11-27 | 23 | 6 (26%) |
+| SILVER | 1045 | 2026-11-04 | 2026-11-27 | 19 | 2 (11%) |
+| SUZLON | 75 | 2026-10-12 | 2026-11-05 | 5 | 0 (0%) |
+| TCS | 25 | 2026-10-19 | 2026-10-19 | 1 | 0 (0%) |
+| TITAN | 3 | 2026-11-06 | 2026-11-06 | 1 | 0 (0%) |
+| UNOMINDA | 25 | 2026-11-05 | 2026-11-05 | 1 | 1 (100%) |
+## Reading (written by hand after the run, 2026-11-29; review round 2)
+
+- **No evidence either way, because n is small.** No inside − outside interval for any group, underlying or cut excludes 0, except the ones built on 2–5 trades (the Signal TAKE rows), and those are labelled too few.
+  - The sample is the stored calendar only. The period has 4 macro, 6 EIA petroleum, 6 EIA natural gas and 2 OPEC high-impact rows (18 timed windows), plus 21 company rows, mostly *estimated* results dates.
+  - Macro coverage starts with the FOMC 28 Oct window (27 Oct 00:00 IST). Earlier entries are excluded, not counted as "outside".
+- **Energy: the sign is fragile.** In the pooled energy cuts, the inside mean is at or above the outside mean in every group:
+
+  | Group | Inside | Outside |
+  |---|---|---|
+  | Signal PAPER | ₹−123 (13) | ₹−151 (16) |
+  | Other paper | ₹+515 (5) | ₹−349 (9) |
+  | Baseline MCX | −0.31R (13) | −0.44R (11) |
+  | Signal TAKE | ₹−7 (2) | ₹−737 (3) |
+
+  But the MCX energy baseline lost a full 1R on 22 of 24 sessions (12 of 13 inside, 10 of 11 outside), so its sign rests on two trades.
+- **EIA-only windows.** OPEC and US-macro windows are dropped here.
+  - The baseline was stopped out 8 times out of 8: −1.00R, against −0.44R outside (10 of 11 stopped). Clustered CI −1.86R … 0.00R, in 5 windows. That is too few to say, but it leans toward skip.
+  - App trades in EIA windows were not worse: Signal PAPER ₹+151 (10) vs ₹−151 outside.
+- **How often the rule would bite.** Since coverage, 55% of CRUDEOIL sessions (12 of 22) and 57% of NATURALGAS sessions (4 of 7) touch an event-risk window. Acting on the rule would block crude on most trading days. Indices: 26%. GOLD and SILVER: 11%.
+- **Net of costs (app fee model).** No group's inside mean is below 0 with its whole CI. Signal PAPER inside net is ₹+807 (CI ₹−375 … ₹+1,989); other paper is ₹+169 (CI ₹−1,000 … ₹+1,337).
+- **Stratified by underlying.** The raw Signal PAPER gap (₹905 inside vs ₹1,659 outside) is mostly underlying mix: the weighted per-underlying difference is ₹+102 (CI ₹−975 … ₹+924). A few large trades dominate the means; the medians are ₹+60 inside and ₹−16 outside.
+- **Exposure.** No app entry inside a window was still open at the event (0 of 63). The app results inside the window therefore describe the day before the event, not the event move.
+- **Timing.** Every app entry inside a window was in an evening/overnight or all-day window. The RBI MPC on 4 Dec will be the first NSE-hours window. Signal PAPER inside evening/overnight windows: ₹+26 (37) vs ₹+1,659 outside, clustered CI ₹−4,076 … ₹+114, which is not significant.
+- **Baseline per exchange (frozen parameters).**
+  - NSE: +0.23R inside (20, 5 windows) vs +0.31R outside (105). No detectable difference.
+  - MCX: +0.60R (17) vs +0.36R (43). Too few to say.
+  - The ATR window and the session minimum were changed after seeing this data. Under the original parameters: NSE +0.20R vs +0.23R; MCX +1.80R vs +0.72R, with wide intervals.
+- **Calendar gaps.** The MCX 2026 holiday list is empty, and 2027 has neither an NSE nor an MCX list. In those years, windows across a holiday use weekends only.
+- **Next.** The shadow recorder (`event_risk_shadow`) now collects every desk OPEN and signal entry.
+  - Re-run after the RBI MPC (4 Dec), FOMC (9 Dec), US CPI (10 Dec) and India CPI (14 Dec) windows, and after more EIA weeks. Watch the EIA-only baseline cut in particular.
+  - The rule may act only when this backtest and the shadow record both show the inside mean below outside and the inside net mean below 0, with ≥ 20 closed entries per side in ≥ 5 windows. The owner should also weigh how often it would block crude.

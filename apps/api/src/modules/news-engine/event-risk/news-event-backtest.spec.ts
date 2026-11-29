@@ -174,3 +174,38 @@ describe('news-event backtest', () => {
     expect(d.bars[0]).toEqual({ u: 'NIFTY', t: 1793000000000, o: 1, h: 2, l: 0.5, c: 1.5 });
   });
 });
+
+describe('news-event backtest review round 2', () => {
+  const eiaData = (): BacktestData => ({
+    generatedAt: ist('2026-11-29T20:00'),
+    since: '2026-11-01',
+    // Wed 11 Nov 21:00 IST → MCX window Tue 10 Nov 00:00 (MCX trades on the NSE holiday) → Wed 11 Nov 21:00.
+    events: [{ id: 'eia', kind: 'eia_petroleum', scope: 'commodity', key: 'CRUDEOIL', title: 'EIA', startsAt: ist('2026-11-11T21:00'), allDay: false, impact: 'high' }],
+    signals: [],
+    desk: [],
+    paper: [],
+    bars: [
+      ...session('CRUDEOIL', '2026-11-09', [100]),
+      ...session('CRUDEOIL', '2026-11-10', [100]),
+      ...session('CRUDEOIL', '2026-11-11', [100, 100, 100, 100, 100, 100, 120, 125, 130]),
+      ...session('CRUDEOIL', '2026-11-12', [130, 130, 130, 130, 130, 130, 150, 100]),
+    ],
+  });
+
+  it('has an EIA-only cut (inside EIA windows vs energy outside) and counts full-stop losses', () => {
+    const g = runBacktest(eiaData()).groups.find((x) => x.name === 'Baseline MCX (frozen params)')!;
+    expect(g.eia.inside.n).toBe(1);
+    expect(g.eia.inside.mean!).toBeGreaterThan(0);
+    expect(g.eia.outside.n).toBe(1);
+    expect(g.eia.outside.minusOne).toBe(1);
+    expect(g.main.inside.minusOne).toBe(0);
+  });
+
+  it('reports the share of each underlying’s sessions that touch an event window', () => {
+    const cov = runBacktest(eiaData()).barsUnderlyings.find((b) => b.u === 'CRUDEOIL')!;
+    expect(cov).toMatchObject({ sessions: 3, sessionsInside: 2 }); // 9 Nov is before EIA coverage (10 Nov 00:00)
+    const md = renderReport(runBacktest(eiaData()));
+    expect(md).toMatch(/EIA-only/);
+    expect(md).toMatch(/Sessions touching a window/);
+  });
+});

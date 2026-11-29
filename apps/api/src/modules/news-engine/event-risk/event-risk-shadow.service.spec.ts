@@ -176,3 +176,19 @@ describe('EventRiskShadowService review round 1', () => {
     expect(repo.rows.find((x) => x.id === 'c')!.outcomeAt).toBeNull();
   });
 });
+
+describe('EventRiskShadowService review round 2', () => {
+  it('chases pending outcomes only for entries of the last 30 days', async () => {
+    const source = new FakeSource();
+    const repo = new FakeRepo();
+    repo.rows.push({ id: 'old', at: new Date(NOW.getTime() - 40 * 86_400_000), underlying: 'NIFTY', eventId: null, decisionRef: 'signal-take:old', wouldBlock: false, outcomePnl: null, outcomeAt: null });
+    const asked: string[] = [];
+    source.outcomeOf = async (ref: string) => {
+      asked.push(ref);
+      return { status: 'pending', trade: false };
+    };
+    await new EventRiskShadowService('shadow', repo as never, source, () => NOW).tick(NOW);
+    expect(asked).toEqual([]);
+    expect(repo.rows[0].outcomeAt).toBeNull();
+  });
+});

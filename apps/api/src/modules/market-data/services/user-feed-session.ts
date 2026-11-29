@@ -269,6 +269,21 @@ export class UserFeedSession implements UserFeedSessionLike {
     for (const t of existing) this.activeTokens.delete(tokenKey(t));
   }
 
+  /**
+   * Ops-manager resubscribe repair (2026-11-29): re-send ONE active token's frames — unsubscribe then subscribe,
+   * same mode / exchange — WITHOUT touching activeTokens, so a socket that drops at any point still has the token
+   * for the reconnect restore. Not connected → nothing sent ('NOT_CONNECTED'; the restore re-sends on reconnect).
+   */
+  resend(ref: TokenRef): 'RESENT' | 'NOT_CONNECTED' | 'NOT_ACTIVE' {
+    const t = this.activeTokens.get(tokenKey(ref));
+    if (!t) return 'NOT_ACTIVE';
+    if (!this.connected || !this.ws) return 'NOT_CONNECTED';
+    this.issueFetch([t], 0);
+    if (!this.connected || !this.ws) return 'NOT_CONNECTED';
+    this.issueFetch([t], 1);
+    return 'RESENT';
+  }
+
   activeTokenCount(): number {
     return this.activeTokens.size;
   }

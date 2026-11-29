@@ -35,6 +35,10 @@ function fakeSession() {
     ensureConnected: jest.fn().mockResolvedValue(undefined),
     subscribe: jest.fn(async (t: Array<{ exchange: string; token: string }>) => void calls.push(`sub ${t.map((x) => `${x.exchange}:${x.token}`).join(',')}`)),
     unsubscribe: jest.fn(async (t: Array<{ exchange: string; token: string }>) => void calls.push(`unsub ${t.map((x) => `${x.exchange}:${x.token}`).join(',')}`)),
+    resend: jest.fn((t: { exchange: string; token: string }) => {
+      calls.push(`resend ${t.exchange}:${t.token}`);
+      return 'RESENT' as const;
+    }),
     activeTokenCount: () => 0,
     onTick: () => undefined,
     onState: () => undefined,
@@ -109,15 +113,21 @@ describe('resubscribe through the real ManagerHubBroker + UserFeedManager', () =
     return { s, feed };
   }
 
-  it('hub-only token (refs = 0): unsubscribe + subscribe of just that token reach the session', async () => {
+  it('hub-only token (refs = 0): one session-level resend of just that token (no unsubscribe/subscribe)', async () => {
     const { s, feed } = await wired(false);
     expect(await feed.resubscribe(ref('495213', 'MCX'))).toBe('RESUBSCRIBED');
-    expect(s.calls).toEqual(['unsub MCX:495213', 'sub MCX:495213']);
+    expect(s.calls).toEqual(['resend MCX:495213']);
   });
 
-  it('token shared with a browser viewer (refs > 0): still re-sent to the session (an unpin/pin pair would send nothing)', async () => {
+  it('token shared with a browser viewer (refs > 0): still re-sent at the session (an unpin/pin pair would send nothing)', async () => {
     const { s, feed } = await wired(true);
     expect(await feed.resubscribe(ref('495213', 'MCX'))).toBe('RESUBSCRIBED');
-    expect(s.calls).toEqual(['unsub MCX:495213', 'sub MCX:495213']);
+    expect(s.calls).toEqual(['resend MCX:495213']);
+  });
+
+  it('socket down at the session → NOT_CONNECTED (nothing sent; the reconnect restore re-sends)', async () => {
+    const { s, feed } = await wired(false);
+    s.resend.mockReturnValueOnce('NOT_CONNECTED' as never);
+    expect(await feed.resubscribe(ref('495213', 'MCX'))).toBe('NOT_CONNECTED');
   });
 });

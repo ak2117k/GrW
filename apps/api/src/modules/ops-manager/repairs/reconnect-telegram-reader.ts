@@ -9,7 +9,7 @@ export interface TelegramReconnector {
   hasListenableSession(): Promise<boolean>;
 }
 
-/** A restart slower than this is left running and reported SKIPPED 'restart-slow' (the loop keeps its heartbeat). */
+/** A restart slower than this is left running and reported DONE pending 'restart-slow' (the loop keeps its heartbeat). */
 export const TELEGRAM_RESTART_WAIT_MS = 30_000;
 
 const FLOOD = /FLOOD/i;
@@ -51,7 +51,8 @@ export function reconnectTelegramReaderSpec(deps: { telegram?: TelegramReconnect
       const work = t.restart();
       void work.catch(() => undefined);
       const r = await settleWithin(work, deps.restartWaitMs ?? TELEGRAM_RESTART_WAIT_MS);
-      if (r.pending) return { outcome: 'SKIPPED', detail: { reason: 'restart-slow', before, pending: true } };
+      // DONE + pending (still running): a slow restart counts toward maxPerDay / the cool-down (SKIPPED would not).
+      if (r.pending) return { outcome: 'DONE', detail: { reason: 'restart-slow', before, pending: true } };
       const after = t.status();
       const ok = after.state === 'listening' || after.state === 'connecting';
       return { outcome: ok ? 'DONE' : 'FAILED', detail: { before, after } };

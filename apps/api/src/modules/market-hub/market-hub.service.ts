@@ -260,7 +260,7 @@ export class MarketHubService implements OnModuleInit, OnModuleDestroy, HubCandl
    * streaming, at the owner's Angel session. 'RESUBSCRIBED' only when it was re-sent; 'NOT_LIVE' (no live slot),
    * 'NOT_SENT' (no session / not held) and 'NO_HUB' (hub not running) send nothing. Rejects on a session refusal.
    */
-  async ensureSubscribed(ref: Pick<InstrumentRef, 'exchange' | 'token'>): Promise<'RESUBSCRIBED' | 'NOT_LIVE' | 'NOT_SENT' | 'NO_HUB'> {
+  async ensureSubscribed(ref: Pick<InstrumentRef, 'exchange' | 'token'>): Promise<'RESUBSCRIBED' | 'NOT_LIVE' | 'NOT_SENT' | 'NOT_CONNECTED' | 'NO_HUB'> {
     return this.engine ? this.engine.resubscribe(ref) : 'NO_HUB';
   }
 

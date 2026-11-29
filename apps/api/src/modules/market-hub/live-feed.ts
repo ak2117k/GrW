@@ -78,7 +78,7 @@ export class LiveFeed {
    * 'RESUBSCRIBED' only when the resend reached the session; 'NOT_LIVE' (no live slot) and 'NOT_SENT' (no
    * session / token not held / no resend) send nothing. Rejects when the session refuses.
    */
-  async resubscribe(ref: Pick<InstrumentRef, 'exchange' | 'token'>): Promise<'RESUBSCRIBED' | 'NOT_LIVE' | 'NOT_SENT'> {
+  async resubscribe(ref: Pick<InstrumentRef, 'exchange' | 'token'>): Promise<'RESUBSCRIBED' | 'NOT_LIVE' | 'NOT_SENT' | 'NOT_CONNECTED'> {
     const key = refKey(ref);
     this.resubAsked.add(key);
     this.resubResult.delete(key);
@@ -94,7 +94,7 @@ export class LiveFeed {
   }
 
   private readonly resubAsked = new Set<string>();
-  private readonly resubResult = new Map<string, { result: 'RESUBSCRIBED' | 'NOT_LIVE' | 'NOT_SENT'; reason?: string; error?: Error }>();
+  private readonly resubResult = new Map<string, { result: 'RESUBSCRIBED' | 'NOT_LIVE' | 'NOT_SENT' | 'NOT_CONNECTED'; reason?: string; error?: Error }>();
 
   /** Start one run now and mark it in flight until it settles (resolved or rejected). */
   private launch(): Promise<Allocation> {
@@ -142,7 +142,7 @@ export class LiveFeed {
       }
       try {
         const r = await this.d.broker.resend(want.get(k)!);
-        this.resubResult.set(k, r === 'RESENT' ? { result: 'RESUBSCRIBED' } : { result: 'NOT_SENT', reason: r });
+        this.resubResult.set(k, r === 'RESENT' ? { result: 'RESUBSCRIBED' } : r === 'NOT_CONNECTED' ? { result: 'NOT_CONNECTED' } : { result: 'NOT_SENT', reason: r });
       } catch (err) {
         this.resubResult.set(k, { result: 'NOT_SENT', error: err instanceof Error ? err : new Error(String(err)) });
       }

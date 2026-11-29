@@ -443,7 +443,9 @@ describe('MarketHubService', () => {
 });
 
 describe('MarketHubService — the owner book changing re-watches positions at once', () => {
-  const cfg = () => config({ 'hub.enabled': true, 'hub.ownerUserId': 'owner', 'hub.slotCap': 50, 'hub.mcxLateClose': '' });
+  // A test that freezes the clock must never leak fake timers into the next one, even when it fails.
+  afterEach(() => jest.useRealTimers());
+  const cfg =() => config({ 'hub.enabled': true, 'hub.ownerUserId': 'owner', 'hub.slotCap': 50, 'hub.mcxLateClose': '' });
 
   it("refreshes the owner's positions when the tracker reports the owner's open set changed (not on the 60 s timer)", async () => {
     let listener: ((userId: string) => void) | null = null;
@@ -533,7 +535,6 @@ describe('MarketHubService — the owner book changing re-watches positions at o
     start.mockRestore();
     setPositions.mockRestore();
     jest.restoreAllMocks();
-    jest.useRealTimers();
   });
 
   it('an open LAURUSLABS option pins LAURUSLABS-EQ (NSE 19234) as a line; closing the position releases it', async () => {

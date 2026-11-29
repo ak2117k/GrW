@@ -360,7 +360,7 @@ export class HubEngine {
   }
 
   /** Ops-manager repair: re-send ONE live token's subscription (LiveFeed.resubscribe). Rejects on a broker refusal. */
-  resubscribe(ref: Pick<InstrumentRef, 'exchange' | 'token'>): Promise<'RESUBSCRIBED' | 'NOT_LIVE' | 'NOT_SENT'> {
+  resubscribe(ref: Pick<InstrumentRef, 'exchange' | 'token'>): Promise<'RESUBSCRIBED' | 'NOT_LIVE' | 'NOT_SENT' | 'NOT_CONNECTED'> {
     return this.feed.resubscribe(ref);
   }
 

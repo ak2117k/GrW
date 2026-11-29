@@ -63,10 +63,38 @@ describe('reconnect-telegram-reader', () => {
     expect(t.restart).not.toHaveBeenCalled();
   });
 
-  it('a restart slower than the bound → SKIPPED restart-slow (left running)', async () => {
+  it('a restart slower than the bound → DONE pending restart-slow (left running, counted)', async () => {
     const t = tg(['backoff'], { restart: () => new Promise(() => undefined) });
     const out = await repairOf(t, null, 5).run(ctx);
-    expect(out).toMatchObject({ outcome: 'SKIPPED', detail: { reason: 'restart-slow', pending: true } });
+    expect(out).toMatchObject({ outcome: 'DONE', detail: { reason: 'restart-slow', pending: true } });
+  });
+
+  it('slow restarts count: the 10-min cool-down and the 6/day cap apply to them', async () => {
+    const rows: Array<{ repairId: string; at: Date; outcome: 'DONE' | 'FAILED' | 'SKIPPED' }> = [];
+    const repo = {
+      actionsToday: async (id: string) => rows.filter((r) => r.repairId === id && r.outcome !== 'SKIPPED').length,
+      lastAction: async (id: string) => {
+        const m = rows.filter((r) => r.repairId === id && r.outcome !== 'SKIPPED').sort((a, b) => b.at.getTime() - a.at.getTime())[0];
+        return m ? { id: 'x', incidentId: null, detail: {}, ...m } : null;
+      },
+    };
+    const t = tg(['backoff'], { restart: () => new Promise(() => undefined) });
+    const r = buildRepairs({ repo, telegram: t, restartWaitMs: 5 }).find((x) => x.id === 'reconnect-telegram-reader')!;
+    const runAt = async (min: number) => {
+      const at = new Date(NOW.getTime() + min * 60_000);
+      const out = await r.run({ ...ctx, now: at });
+      rows.push({ repairId: String(out.detail.actionKey ?? r.id), at, outcome: out.outcome }); // what the loop records
+      return out;
+    };
+    for (const m of [0, 11, 22]) expect((await runAt(m)).outcome).toBe('DONE'); // 3 slow restarts in a row
+    const tooSoon = await runAt(25);
+    expect(tooSoon.outcome).toBe('SKIPPED');
+    expect(tooSoon.detail.reason).toMatch(/cooldown 10 min/);
+    for (const m of [33, 44, 55]) expect((await runAt(m)).outcome).toBe('DONE');
+    const capped = await runAt(70);
+    expect(capped.outcome).toBe('SKIPPED');
+    expect(capped.detail.reason).toMatch(/maxPerDay 6 reached \(6 today\)/);
+    expect(t.restart).toHaveBeenCalledTimes(6);
   });
 
   it('10 min cool-down between restarts', async () => {

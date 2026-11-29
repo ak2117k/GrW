@@ -67,6 +67,8 @@ export interface UserFeedSessionLike {
   relogin?(): Promise<void>;
   subscribe(tokens: TokenRef[]): Promise<void>;
   unsubscribe(tokens: TokenRef[]): Promise<void>;
+  /** Re-send ONE active token's unsub + sub frames, activeTokens untouched (UserFeedSession.resend). Optional: fakes omit it. */
+  resend?(ref: TokenRef): 'RESENT' | 'NOT_CONNECTED' | 'NOT_ACTIVE';
   activeTokenCount(): number;
   onTick(listener: TickListener): void;
   onState(listener: StateListener): void;

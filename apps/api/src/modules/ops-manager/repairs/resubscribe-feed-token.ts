@@ -6,7 +6,7 @@ export interface FeedResubscriber {
   /** EXCHANGE:token of pinned lines whose exchange is open and whose newest bar is stale. */
   staleLines(): string[];
   /** 'RESUBSCRIBED' only when re-sent at the Angel session (UserFeedManager.resendToken, shared tokens too). */
-  ensureSubscribed(ref: { exchange: string; token: string }): Promise<'RESUBSCRIBED' | 'NOT_LIVE' | 'NOT_SENT' | 'NO_HUB'>;
+  ensureSubscribed(ref: { exchange: string; token: string }): Promise<'RESUBSCRIBED' | 'NOT_LIVE' | 'NOT_SENT' | 'NOT_CONNECTED' | 'NO_HUB'>;
 }
 
 const KEY = /^[A-Z]{2,4}:[0-9]{1,12}$/;
@@ -44,11 +44,26 @@ export function resubscribeFeedTokenSpec(deps: { hub?: FeedResubscriber }): Repa
     async act(_ctx: RepairContext, target: string | null): Promise<RepairOutcome> {
       if (!deps.hub) return { outcome: 'SKIPPED', detail: { reason: 'market hub not wired' } };
       if (!target) return { outcome: 'SKIPPED', detail: { reason: 'no token' } };
+      // Never blip a healthy token: re-send only one the hub itself reports stale right now.
+      let stale: string[];
+      try {
+        stale = deps.hub.staleLines().map((k) => k.trim().toUpperCase());
+      } catch {
+        stale = [];
+      }
+      if (!stale.includes(target)) return { outcome: 'SKIPPED', detail: { token: target, reason: 'token not stale in the hub: not re-sent' } };
       const [exchange, token] = target.split(':');
       const r = await deps.hub.ensureSubscribed({ exchange, token });
       // DONE only when the resend reached the Angel session; every other answer sent nothing.
       if (r === 'RESUBSCRIBED') return { outcome: 'DONE', detail: { token: target, result: r } };
-      const reason = r === 'NO_HUB' ? 'market hub not running' : r === 'NOT_SENT' ? 'nothing sent to Angel (no session / token not held)' : 'token holds no live slot';
+      const reason =
+        r === 'NO_HUB'
+          ? 'market hub not running'
+          : r === 'NOT_CONNECTED'
+            ? 'not-connected — reconnect restore will resend'
+            : r === 'NOT_SENT'
+              ? 'nothing sent to Angel (no session / token not held)'
+              : 'token holds no live slot';
       return { outcome: 'SKIPPED', detail: { token: target, result: r, reason } };
     },
   };

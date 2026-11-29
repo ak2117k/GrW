@@ -19,7 +19,7 @@ export interface HubBroker {
   onTick(fn: (tick: TickData) => void): void;
   onState(fn: (state: FeedState) => void): void;
   /** Ops-manager repair: re-send ONE held token to Angel at the session (no pin / ref-count change). */
-  resend?(ref: InstrumentRef): Promise<'RESENT' | 'NOT_HELD' | 'NO_SESSION'>;
+  resend?(ref: InstrumentRef): Promise<'RESENT' | 'NOT_HELD' | 'NO_SESSION' | 'NOT_CONNECTED'>;
 }
 
 const toTokenRef = (r: InstrumentRef): TokenRef => ({ token: r.token, exchange: r.exchange });
@@ -45,7 +45,7 @@ export class ManagerHubBroker implements HubBroker {
     private readonly ownerUserId: string,
   ) {}
 
-  async resend(ref: InstrumentRef): Promise<'RESENT' | 'NOT_HELD' | 'NO_SESSION'> {
+  async resend(ref: InstrumentRef): Promise<'RESENT' | 'NOT_HELD' | 'NO_SESSION' | 'NOT_CONNECTED'> {
     return this.manager.resendToken ? this.manager.resendToken(this.ownerUserId, toTokenRef(ref)) : 'NO_SESSION';
   }
 

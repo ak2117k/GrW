@@ -1,6 +1,6 @@
 import { heikinCloses, lastEma, macdHistogram, rsi } from '../../overnight-scorecard/domain/indicators';
 import { classifyTrend, mergeTrendBars, TREND_MAX_BARS, type TrendBar, type TrendTag } from '../../signal-trader/domain/trend-tag';
-import { MCX_SESSION, NSE_ANALYSIS_SESSION } from '../../exit-discipline/session-bars';
+import { MCX_SESSION, NSE_SESSION, nseAnalysisToMin } from '../../exit-discipline/session-bars';
 import { ENTRY_ENGINE, type Bar1m, type Direction } from './entry-decision';
 
 /**
@@ -38,13 +38,14 @@ const r4 = (x: number | null) => (x === null ? null : Math.round(x * 10_000) / 1
 // ───────────────────────────── session bars ─────────────────────────────
 
 /**
- * The ANALYSIS bucket-start window (IST minutes after midnight) by the price line's exchange. NSE family ends 15:15
- * (2026-11-30): the closing auction's frozen 15:15–15:29 prints are not bars for RSI / ATR / extension.
+ * The ANALYSIS bucket-start window (IST minutes after midnight) by the price line's exchange, on the IST day of
+ * `ts`. NSE family: the dated closing-auction cut (exit-discipline NSE_AUCTION_REGIME — 15:15 on 2026-08-03..12-06,
+ * the auction's frozen 15:15–15:29 prints are not bars for RSI / ATR / extension; else 15:30).
  */
-export function sessionWindow(lineExchange: string): { fromMin: number; toMin: number } {
+export function sessionWindow(lineExchange: string, ts: number): { fromMin: number; toMin: number } {
   // exit-discipline/session-bars is the one source of truth; anything but MCX reads as NSE here (this gate's old rule).
-  const s = String(lineExchange).toUpperCase() === 'MCX' ? MCX_SESSION : NSE_ANALYSIS_SESSION;
-  return { fromMin: s.fromMin, toMin: s.toMin };
+  if (String(lineExchange).toUpperCase() === 'MCX') return { fromMin: MCX_SESSION.fromMin, toMin: MCX_SESSION.toMin };
+  return { fromMin: NSE_SESSION.fromMin, toMin: nseAnalysisToMin(ts) };
 }
 
 const istMin = (ts: number) => Math.floor(((ts + 330 * MIN) % (24 * 60 * MIN)) / MIN);
@@ -57,9 +58,9 @@ const istMin = (ts: number) => Math.floor(((ts + 330 * MIN) % (24 * 60 * MIN)) /
  * session window and are not a frozen copy (o = h = l = c = the previous kept close). Works on 1m or 15m bars.
  */
 export function sessionBars<B extends { ts: number; open: number; high: number; low: number; close: number }>(bars: readonly B[], lineExchange: string): B[] {
-  const w = sessionWindow(lineExchange);
   const out: B[] = [];
   for (const b of bars) {
+    const w = sessionWindow(lineExchange, b.ts);
     const m = istMin(b.ts);
     if (m < w.fromMin || m >= w.toMin) continue;
     const day = new Date(b.ts + 330 * MIN).getUTCDay();

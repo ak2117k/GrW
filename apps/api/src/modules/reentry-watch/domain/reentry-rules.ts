@@ -1,4 +1,4 @@
-import { MCX_SESSION, NSE_ANALYSIS_SESSION } from '../../exit-discipline/session-bars';
+import { MCX_SESSION, NSE_SESSION, nseAnalysisToMin } from '../../exit-discipline/session-bars';
 import { noiseFromBars } from '../../exit-discipline/noise';
 import type { MinuteBar } from '../../exit-discipline/types';
 import { ENTRY_ENGINE, type Bar1m, type ComponentLean, type Direction, type OiReading, type TrendReading } from '../../entry-engine/domain/entry-decision';
@@ -125,17 +125,20 @@ const istMinuteOf = (ms: number) => {
 export interface SessionMinutes {
   fromMin: number;
   toMin: number;
+  /** When set, the close on the IST day of a bar's `ts` (overrides `toMin`): the dated NSE analysis cut. */
+  toMinAt?: (ts: number) => number;
 }
 
 /**
  * The bars N15 reads (prod 2026-11-05: candles_1m holds NSE PRE-OPEN index bars 09:00–09:14 — the 09:00 bar
  * spanned 23,608–24,580 — and flat post-close bars; the pre-open bucket alone tripled NIFTY's N15 to ~105).
- * NSE / NFO / BSE / BFO 09:15–15:15 (2026-11-30: the closing auction's frozen 15:15–15:29 bars are dropped — the
- * analysis window), MCX 09:00–23:55 (the late close; bars after the real close are rare).
+ * NSE / NFO / BSE / BFO 09:15–15:30, but the ANALYSIS cut by date (exit-discipline NSE_AUCTION_REGIME: 15:15 on IST
+ * days 2026-08-03..2026-12-06 — the closing auction's frozen 15:15–15:29 bars are dropped), MCX 09:00–23:55 (the
+ * late close; bars after the real close are rare).
  */
 export function noiseSessionOf(optionExchange: string): SessionMinutes {
-  const s = String(optionExchange).toUpperCase() === 'MCX' ? MCX_SESSION : NSE_ANALYSIS_SESSION; // exit-discipline/session-bars
-  return { fromMin: s.fromMin, toMin: s.toMin };
+  if (String(optionExchange).toUpperCase() === 'MCX') return { fromMin: MCX_SESSION.fromMin, toMin: MCX_SESSION.toMin };
+  return { fromMin: NSE_SESSION.fromMin, toMin: NSE_SESSION.toMin, toMinAt: nseAnalysisToMin }; // exit-discipline/session-bars
 }
 
 export interface NoiseUnit {
@@ -155,7 +158,7 @@ export function noise15(bars: readonly Bar1m[], at: Date, session?: SessionMinut
   const inSession = (b: Bar1m) => {
     if (!session) return true;
     const m = istMinuteOf(b.ts);
-    return m >= session.fromMin && m < session.toMin;
+    return m >= session.fromMin && m < (session.toMinAt ? session.toMinAt(b.ts) : session.toMin);
   };
   const closed = bars.filter((b) => okBar(b) && b.ts + MIN <= t && inSession(b)).sort((a, b) => a.ts - b.ts);
   const buckets: Array<{ k: number; high: number; low: number; close: number }> = [];

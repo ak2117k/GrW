@@ -6,6 +6,7 @@ import {
   inVenueSession,
   istMinuteOf,
   NSE_ANALYSIS_SESSION,
+  NSE_AUCTION_REGIME,
   NSE_SESSION,
   rollToAnalysisBuckets,
   rollToSessionBuckets,
@@ -25,11 +26,16 @@ describe('venueSession — the one source of truth', () => {
     expect(venueSession(null)).toBeNull();
   });
 
-  it("purpose 'analysis' (N15 / ATR / trend): NSE/NFO/BSE/BFO 09:15–15:15 (closing auction cut), MCX and unknown unchanged", () => {
-    for (const ex of ['NSE', 'nfo', 'BSE', 'BFO']) expect(analysisSession(ex)).toEqual({ fromMin: 555, toMin: 915 });
-    expect(venueSession('NSE', 'analysis')).toBe(NSE_ANALYSIS_SESSION);
-    expect(analysisSession('MCX')).toEqual({ fromMin: 540, toMin: 1435 });
-    expect(analysisSession('CDS')).toBeNull();
+  it("purpose 'analysis' (N15 / ATR / trend) is dated: NSE/NFO/BSE/BFO end 15:15 on 2026-08-03..12-06, else 15:30", () => {
+    const d = ist('2026-12-01 10:00');
+    for (const ex of ['NSE', 'nfo', 'BSE', 'BFO']) expect(analysisSession(ex, d)).toEqual({ fromMin: 555, toMin: 915 });
+    expect(analysisSession('NSE', d)).toBe(NSE_ANALYSIS_SESSION);
+    expect(analysisSession('NSE', ist('2026-12-07 10:00'))).toBe(NSE_SESSION);
+    expect(analysisSession('NSE', ist('2026-08-01 10:00'))).toBe(NSE_SESSION);
+    expect(analysisSession('NSE', ist('2026-08-03 10:00'))).toBe(NSE_ANALYSIS_SESSION);
+    expect(analysisSession('MCX', d)).toEqual({ fromMin: 540, toMin: 1435 });
+    expect(analysisSession('CDS', d)).toBeNull();
+    expect(NSE_AUCTION_REGIME).toEqual([{ from: '2026-08-03', analysisToMin: 915 }, { from: '2026-12-07', analysisToMin: 930 }]);
   });
 
   it('a bar must START inside the window', () => {
@@ -87,6 +93,36 @@ describe('closing auction 15:15–15:29 — dropped from NSE/BSE/NFO/BFO ANALYSI
     expect(rollToAnalysisBuckets(frozen, 'MCX', 15).map((b) => hhmm(b.ts))).toEqual(['15:15']);
     expect(inVenueSession(at(915), 'MCX', 'analysis')).toBe(true);
   });
+});
+
+/**
+ * Dated regime (NSE circulars of 2026-11-06, reported by secondary sources; circular text not seen): from 2026-12-07
+ * continuous trading runs to 15:30 and the auction moves to 15:30–15:40, so 15:15–15:29 are real bars again.
+ */
+describe('closing-auction regime is dated (NSE_AUCTION_REGIME)', () => {
+  const series = (day: string) => Array.from({ length: 30 }, (_, i) => {
+    const m = 15 * 60 + i; // 15:00..15:29
+    return { ts: ist(`${day} ${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`), open: 100, high: 101 + (i % 3), low: 99, close: 100 + (i % 2) };
+  });
+  const tail = (day: string) => analysisSessionOnlyBars(series(day), 'NSE').map((b) => hhmm(b.ts));
+
+  it('a 2026-12-01 series drops 15:15–15:29', () => {
+    expect(tail('2026-12-01').pop()).toBe('15:14');
+    expect(rollToAnalysisBuckets(series('2026-12-01'), 'NFO', 15).map((b) => hhmm(b.ts))).toEqual(['15:00']);
+  });
+
+  it('a 2026-12-08 series keeps 15:15–15:29', () => {
+    expect(tail('2026-12-08')).toHaveLength(30);
+    expect(tail('2026-12-08').pop()).toBe('15:29');
+    expect(rollToAnalysisBuckets(series('2026-12-08'), 'BFO', 15).map((b) => hhmm(b.ts))).toEqual(['15:00', '15:15']);
+    expect(inVenueSession(ist('2026-12-08 15:20'), 'NSE', 'analysis')).toBe(true);
+  });
+
+  it('a 2026-08-01 series keeps 15:15–15:29 (before the auction)', () => {
+    expect(tail('2026-08-01')).toHaveLength(30);
+    expect(sessionBucketStart(ist('2026-08-01 15:20'), 'NSE', 15, 'analysis')).toBe(ist('2026-08-01 15:15'));
+  });
+
 });
 
 describe('rollToSessionBuckets — 23-Nov BANKNIFTY pre-open', () => {

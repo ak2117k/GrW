@@ -1,4 +1,4 @@
-import { venueSession } from './session-bars';
+import { inVenueSession } from './session-bars';
 import { INVALIDATION_SCALE_TOLERANCE } from './config';
 import { exposureOf } from './exposure';
 import { readPacketFacts } from './packet-facts';
@@ -66,31 +66,18 @@ export function cutLossRealActs(env: Record<string, string | undefined> = proces
 export type N15Reading ={ n: number; bars: number; method: 'atr14-15m' | 'mean-tr-15m'; at: string };
 
 /**
- * The IST ANALYSIS window (minutes after midnight) a 15-minute bar must START inside; null = keep every bar.
- * 2026-11-30: NSE/BSE/NFO/BFO end 15:15 — the closing auction's frozen 15:15–15:29 bars are not 15-minute noise.
- */
-function sessionWindow(exchange: string | null | undefined): [number, number] | null {
-  const s = venueSession(exchange, 'analysis'); // exit-discipline/session-bars: the one source of truth
-  return s ? [s.fromMin, s.toMin] : null;
-}
-
-/**
  * N15 from 15-minute bars (bucket start ts; candles_1m rolled up). Only bars that START inside the
  * exchange's session (no NSE pre-open 09:00 bucket) and have CLOSED by `nowMs`. True range uses the
  * previous bar's close only within one IST day — the overnight gap is not a 15-minute swing. ATR14 of
  * the last 14; with 5–13 bars the mean of what there is ('mean-tr-15m'); fewer ⇒ null.
  */
 export function n15FromBars(input: MinuteBar[], exchange: string | null | undefined, nowMs: number): N15Reading | null {
-  const win = sessionWindow(exchange);
   const bars = input
     .filter((b) => [b.ts, b.open, b.high, b.low, b.close].every(fin) && b.low > 0 && b.high >= b.low)
     .filter((b) => b.ts + 15 * 60_000 <= nowMs)
-    .filter((b) => {
-      if (!win) return true;
-      const ist = new Date(b.ts + IST_MS);
-      const m = ist.getUTCHours() * 60 + ist.getUTCMinutes();
-      return m >= win[0] && m < win[1];
-    })
+    // ANALYSIS window (exit-discipline/session-bars, the one source of truth): NSE/BSE/NFO/BFO drop the closing
+    // auction's frozen 15:15–15:29 bars on the IST days it applies (NSE_AUCTION_REGIME); unknown venue ⇒ keep.
+    .filter((b) => inVenueSession(b.ts, exchange, 'analysis'))
     .sort((a, b) => a.ts - b.ts);
   if (bars.length < N15_MIN_BARS) return null;
   const day = (ts: number) => Math.floor((ts + IST_MS) / 86_400_000);

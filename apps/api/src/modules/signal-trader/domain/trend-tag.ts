@@ -1,5 +1,5 @@
 import { heikinCloses, lastEma, macdHistogram } from '../../overnight-scorecard/domain/indicators';
-import { analysisSession, analysisSessionOnlyBars, istDayOf } from '../../exit-discipline/session-bars';
+import { analysisSessionOnlyBars, istDayOf, venueSession } from '../../exit-discipline/session-bars';
 import { directionOf } from '../../signal-intake/domain/types';
 import type { InstrumentKind, Side } from './signal.types';
 
@@ -78,8 +78,9 @@ export const NO_SESSION_BAR_YET = 'no closed session 15m bar yet';
  */
 export function classifyTrend(i: { kind: InstrumentKind; side: Side; bars: readonly TrendBar[]; now: Date; source: string; exchange?: string | null }): TrendRecord {
   const direction = directionOf(i.kind, i.side);
-  // ANALYSIS window (2026-11-30): NSE family ends 15:15 — the closing auction's frozen 15:15 bucket is not a trend bar.
-  const session = i.exchange ? analysisSession(i.exchange) : null;
+  // ANALYSIS window: NSE family drops the closing auction's frozen 15:15 bucket on the IST days it applies
+  // (exit-discipline NSE_AUCTION_REGIME) — not a trend bar.
+  const session = i.exchange ? venueSession(i.exchange) : null;
   const bars = (session ? analysisSessionOnlyBars(i.bars, i.exchange, 15) : [...i.bars]).slice(-TREND_MAX_BARS);
   const noTodayBar = session !== null && !bars.some((b) => istDayOf(b.ts) === istDayOf(i.now.getTime()));
   const base = {

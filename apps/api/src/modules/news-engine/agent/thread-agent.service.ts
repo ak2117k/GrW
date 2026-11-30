@@ -102,6 +102,11 @@ export const PRE_SESSION_QUIET_MS = 10 * 60_000;
 export const PRE_SESSION_QUIET_AFTER_MS = 2 * 60_000;
 /** A thread whose market check the cold-fetch budget skipped waits at most this many passes. */
 export const MAX_MARKET_DEFERRALS = 3;
+/** A thread that ends `notsent` this many passes in a row is warned about and skipped for NOTSENT_SKIP_MS. */
+export const NOTSENT_MAX_PASSES = 5;
+export const NOTSENT_SKIP_MS = 60 * 60_000;
+/** A pre-session pass stops waiting (for a running pass or a provider backoff) at this IST minute: 09:10. */
+export const PRE_SESSION_GIVE_UP_MIN = 9 * 60 + 10;
 export const MARKET_CHECKS_PER_THREAD = 4;
 export const HISTORY_PER_UNDERLYING = 8;
 /** Pre-session slots, IST minutes: 08:45 and 08:55. */
@@ -216,6 +221,30 @@ export function evaluationOrder<T extends { thread: Pick<NewsThreadRow, 'lastSee
 }
 
 /**
+ * The threads fully evaluated this pass (≤ `limit`, plus every event-linked one):
+ *  1. no-view threads (evaluationOrder: newest last_seen first) — never starved;
+ *  2. every event-linked thread with a view — always in;
+ *  3. the rest, round-robin from `offset`, so every thread with a view gets its market re-check in turn.
+ * Returns the next offset.
+ */
+export function evaluationSlice<T extends { thread: Pick<NewsThreadRow, 'lastSeen' | 'importance' | 'eventId'>; latest: unknown; link?: unknown }>(
+  items: readonly T[],
+  limit: number,
+  offset: number,
+): { picked: T[]; nextOffset: number } {
+  const ordered = evaluationOrder(items);
+  const noView = ordered.filter((x) => x.latest == null);
+  const linked = ordered.filter((x) => x.latest != null && (x.thread.eventId != null || x.link != null));
+  const rest = ordered.filter((x) => x.latest != null && x.thread.eventId == null && x.link == null);
+  const picked = [...noView.slice(0, limit), ...linked];
+  const room = Math.max(0, limit - picked.length);
+  const take = Math.min(room, rest.length);
+  const start = rest.length ? ((offset % rest.length) + rest.length) % rest.length : 0;
+  for (let i = 0; i < take; i++) picked.push(rest[(start + i) % rest.length]);
+  return { picked, nextOffset: rest.length ? (start + take) % rest.length : 0 };
+}
+
+/**
  * The reason a thread needs a new view now (5-min pass), or null. `market` = fresh checks of the latest view's
  * underlyings (only consulted when nothing cheaper fired); an unmeasured move never counts.
  */
@@ -305,14 +334,29 @@ export interface TickResult {
 interface Reservation {
   day: string;
   heavy: boolean;
+  /** The served model is an Opus model (holds an Opus slot). */
+  opus: boolean;
 }
+
+/** Same rule as the ledger count in PrismaThreadAgentData.callsSince: the model name contains "opus". */
+export const isOpusModel = (model: string): boolean => /opus/i.test(model);
 
 @Injectable()
 export class ThreadAgentService {
   private readonly logger = new Logger(ThreadAgentService.name);
   /** Wall clock for the pre-session time cap and mid-pass quiet checks (test seam). */
   wallClock: () => number = () => Date.now();
+  /** Waits `ms` (a pre-session pass waiting out a provider backoff). Test seam. */
+  sleep: (ms: number) => Promise<void> = (ms) =>
+    new Promise((r) => {
+      const t = setTimeout(r, Math.max(0, ms));
+      (t as { unref?: () => void }).unref?.();
+    });
   private current: Promise<TickResult> | null = null;
+  /** threadId → passes in a row that ended `notsent`. */
+  private readonly notsentRuns = new Map<string, number>();
+  /** Round-robin offset into the threads-with-views part of the evaluation slice. */
+  private rotation = 0;
   private currentKind: PassKind | null = null;
   private preSessionWaiting = 0;
   private callsDay = '';
@@ -359,15 +403,38 @@ export class ThreadAgentService {
 
   /** The 08:45 / 08:55 IST pre-session pass. Never throws. Waits for a running pass instead of being dropped. */
   async preSession(now: Date): Promise<TickResult> {
-    if (this.mode === 'off') return { considered: 0, closed: 0, due: 0, written: 0, outcome: 'off' };
+    const empty: TickResult = { considered: 0, closed: 0, due: 0, written: 0, outcome: 'off' };
+    if (this.mode === 'off') return empty;
+    const entryWall = this.wallClock();
+    // `now` is re-taken after every wait: the pass stamps views with when it really runs.
+    const nowAfterWait = () => new Date(now.getTime() + (this.wallClock() - entryWall));
+    const ymd = istYmd(now);
+    const giveUpAt = istAt(ymd, PRE_SESSION_GIVE_UP_MIN).getTime();
     this.preSessionWaiting++;
     try {
-      while (this.current) await this.current.catch(() => undefined);
+      for (;;) {
+        while (this.current) await this.current.catch(() => undefined);
+        const t = nowAfterWait().getTime();
+        if (t >= giveUpAt) {
+          this.logger.warn(`[news-engine] pre-session pass gave up waiting at ${new Date(t).toISOString()} (09:10 IST) — threads wait for the 5-min pass`);
+          return { ...empty, outcome: 'stopped' };
+        }
+        // A provider backoff that ends inside the window: wait it out instead of dropping the pass.
+        if (t < this.providerBackoffUntil) {
+          if (this.providerBackoffUntil >= giveUpAt) {
+            this.logger.warn('[news-engine] pre-session pass: provider backoff runs past 09:10 IST — skipped');
+            return { ...empty, outcome: 'stopped' };
+          }
+          await this.sleep(this.providerBackoffUntil - t);
+          continue;
+        }
+        if (!this.current) break;
+      }
     } finally {
       this.preSessionWaiting--;
     }
     // No await between the loop's exit and start(): `current` is set synchronously.
-    return this.start('pre-session', now);
+    return this.start('pre-session', nowAfterWait());
   }
 
   /** The event a thread is about and its horizon (event + settle; sticky), from `market_events`; null when none. */
@@ -449,8 +516,10 @@ export class ThreadAgentService {
         if (latest) for (const a of chunk) withLatest.push({ ...a, latest: latest.get(a.thread.id) ?? null });
       }
 
+      const slice = evaluationSlice(withLatest, NEWS_THREAD_EVAL_LIMIT, this.rotation);
+      this.rotation = slice.nextOffset;
       const due: Candidate[] = [];
-      for (const a of evaluationOrder(withLatest).slice(0, NEWS_THREAD_EVAL_LIMIT)) {
+      for (const a of slice.picked) {
         const c = await this.candidateOf(a, now, kind, events).catch((e) => {
           this.logger.warn(`[news-engine] thread ${a.thread.id}: trigger check failed — ${msg(e)}`);
           return null;
@@ -477,15 +546,26 @@ export class ThreadAgentService {
           this.logger.log('[news-engine] thread agent: pre-session pass pending or near — no new call this pass');
           break;
         }
-        const out = await this.runThread(c, now, dayStart, recorded, kind);
-        if (out === 'notsent') continue;
+        // Each run is stamped with the real time its inputs are read (never the pass start).
+        const out = await this.runThread(c, new Date(now.getTime() + elapsed()), dayStart, recorded, kind);
+        const after = now.getTime() + elapsed();
+        if (out === 'notsent') {
+          const n = (this.notsentRuns.get(c.thread.id) ?? 0) + 1;
+          if (n >= NOTSENT_MAX_PASSES) {
+            this.logger.warn(`[news-engine] thread ${c.thread.id}: not sent ${n} passes in a row — skipped for ${NOTSENT_SKIP_MS / 60_000} min`);
+            this.threadBackoff.set(c.thread.id, after + NOTSENT_SKIP_MS);
+            this.notsentRuns.delete(c.thread.id);
+          } else this.notsentRuns.set(c.thread.id, n);
+          continue;
+        }
+        this.notsentRuns.delete(c.thread.id);
         dispatched++;
         if (out === 'written') res.written++;
-        else if (out === 'rejected') this.threadBackoff.set(c.thread.id, now.getTime() + THREAD_BACKOFF_MS);
+        else if (out === 'rejected') this.threadBackoff.set(c.thread.id, after + THREAD_BACKOFF_MS);
         else if (out === 'cap') return { ...res, outcome: 'cap' };
         else if (out === 'busy') return { ...res, outcome: 'stopped' };
         else if (out === 'provider') {
-          this.providerBackoffUntil = now.getTime() + PROVIDER_BACKOFF_MS;
+          this.providerBackoffUntil = after + PROVIDER_BACKOFF_MS;
           return { ...res, outcome: 'stopped' };
         }
       }
@@ -651,7 +731,8 @@ export class ThreadAgentService {
     const eventContext: ThreadPromptInput['eventContext'] = [];
     const eventsRepo = { listFrom: async (from: Date) => events.filter((e) => e.startsAt.getTime() >= from.getTime()) };
     for (const u of unders) {
-      const m = c.market.get(u) ?? (await this.safeCheck(u, thread.firstSeen, now));
+      // Read fresh at run time (the trigger-time check may be minutes old by the 6th call of a pass).
+      const m = (await this.safeCheck(u, thread.firstSeen, now)) ?? c.market.get(u) ?? null;
       if (m) market.push(m);
       history.push(...(await this.history.similar(thread.kind, u, link?.eventKind ?? null, HISTORY_PER_UNDERLYING).catch(() => [] as HistoryCase[])));
       eventContext.push({ underlying: u, context: await eventContextFor(u, now, { repo: eventsRepo }).catch((e) => ({ status: 'absent' as const, reason: msg(e) })) });
@@ -746,17 +827,27 @@ export class ThreadAgentService {
   private reserve(dayStart: Date, recorded: { total: number; opus: number }, wantsHeavy: boolean): Reservation | null {
     this.roll(dayStart, recorded);
     if (this.callsToday >= NEWS_THREAD_DAILY_CAP) return null;
+    // Opus is counted by the SERVED model name (same rule as the ledger: model contains "opus").
+    const opusLeft = this.opusToday < NEWS_THREAD_OPUS_CAP;
+    const heavyIsOpus = isOpusModel(this.tier(true).model);
+    const lightIsOpus = isOpusModel(this.tier(false).model);
+    let heavy = wantsHeavy && (!heavyIsOpus || opusLeft);
+    if (!heavy && lightIsOpus && !opusLeft) {
+      // Misconfigured light tier on Opus with Opus spent: try a non-Opus heavy tier, else refuse.
+      if (!heavyIsOpus) heavy = true;
+      else return null;
+    }
+    const opus = heavy ? heavyIsOpus : lightIsOpus;
     this.callsToday++;
-    const heavy = wantsHeavy && this.opusToday < NEWS_THREAD_OPUS_CAP;
-    if (heavy) this.opusToday++;
-    return { day: this.callsDay, heavy };
+    if (opus) this.opusToday++;
+    return { day: this.callsDay, heavy, opus };
   }
 
   /** Gives back a slot whose call was never dispatched (same IST day only). */
   private release(r: Reservation): void {
     if (r.day !== this.callsDay) return;
     if (this.callsToday > 0) this.callsToday--;
-    if (r.heavy && this.opusToday > 0) this.opusToday--;
+    if (r.opus && this.opusToday > 0) this.opusToday--;
   }
 }
 

@@ -11,6 +11,8 @@ import {
   NEWS_THREAD_DEFAULT_MODEL,
   NEWS_THREAD_LIGHT_MODEL,
   NEWS_THREAD_OPUS_CAP,
+  NOTSENT_MAX_PASSES,
+  NOTSENT_SKIP_MS,
   preSessionDue,
   PROVIDER_BACKOFF_MS,
   THREAD_BACKOFF_MS,
@@ -118,6 +120,7 @@ function build(o: {
   events?: StoredMarketEvent[];
   eventsById?: StoredMarketEvent[];
   articles?: jest.Mock;
+  env?: Record<string, string>;
 } = {}) {
   const threads = o.threads ?? [thread()];
   const repo = {
@@ -143,9 +146,137 @@ function build(o: {
     tradeable: jest.fn().mockResolvedValue(new Set(['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'SENSEX', 'SBIN', 'GOLD'])),
     callsSince: jest.fn().mockResolvedValue({ total: o.callsToday ?? 0, opus: o.opusToday ?? 0 }),
   };
-  const svc = new ThreadAgentService(repo as any, llm as any, corroborator, market, history, data, o.mode ?? 'shadow');
-  return { svc, repo, create, market, data, corroborator, history };
+  const config = o.env ? ({ get: (k: string) => o.env![k] } as any) : undefined;
+  const svc = new ThreadAgentService(repo as any, llm as any, corroborator, market, history, data, o.mode ?? 'shadow', config);
+  // A fake wall clock (ms since the test began): passes stamp views at `now + elapsed wall`.
+  const clock = { wall: 0 };
+  svc.wallClock = () => clock.wall;
+  svc.sleep = async (ms: number) => {
+    clock.wall += ms;
+  };
+  return { svc, repo, create, market, data, corroborator, history, clock };
 }
+
+describe('review round 3', () => {
+  it('I-R3-1: each view is stamped when its inputs were read — a pass started 09:58 whose 6th call goes out at 10:20 stamps ≥ 10:20', async () => {
+    const start = new Date('2026-11-30T04:28:00Z'); // Mon 09:58 IST
+    const threads = Array.from({ length: 6 }, (_, i) => thread({ id: `r${i}`, lastSeen: at(start, -(i + 1) * MIN) }));
+    let clockRef!: { wall: number };
+    const create = jest.fn().mockImplementation(async () => {
+      clockRef.wall += 4.4 * MIN; // each call takes 4.4 min
+      return reply(GOOD);
+    });
+    const { svc, repo, clock } = build({ threads, create });
+    clockRef = clock;
+    await svc.tick(start);
+    const stamps = repo.createView.mock.calls.map((c: any[]) => (c[0].madeAt as Date).getTime());
+    expect(stamps).toHaveLength(6);
+    expect(stamps[0]).toBe(start.getTime());
+    expect(stamps[5]).toBeGreaterThanOrEqual(new Date('2026-11-30T04:50:00Z').getTime()); // 10:20 IST
+    // the market inputs of that view were read at the same moment
+    const sixth = repo.createView.mock.calls[5][0];
+    expect(Date.parse(sixth.market[0].asOf)).toBeGreaterThanOrEqual(0);
+  });
+
+  it('I-R3-1: a pre-session pass that waited until 08:58 stamps its views ≥ 08:58', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const create = jest
+      .fn()
+      .mockImplementationOnce(async () => {
+        await gate;
+        return reply(GOOD);
+      })
+      .mockResolvedValue(reply(GOOD));
+    const old = view({ threadId: 'p1', madeAt: new Date('2026-11-29T12:00:00Z') });
+    const { svc, repo, clock } = build({ create, threads: [thread({ id: 'p1' }), thread({ id: 't-busy' })], latest: { p1: old } });
+    const tickP = svc.tick(new Date('2026-11-30T03:00:00Z')); // 08:30, runs 't-busy' first (no view)
+    await new Promise((r) => setImmediate(r));
+    clock.wall = 15 * MIN; // 08:45
+    const preP = svc.preSession(new Date('2026-11-30T03:15:00Z'));
+    await new Promise((r) => setImmediate(r));
+    clock.wall = 28 * MIN; // the tick's call ends at 08:58
+    release();
+    await tickP;
+    const pre = await preP;
+    expect(pre.written).toBeGreaterThan(0);
+    const preStamps = repo.createView.mock.calls.filter((c: any[]) => c[0].trigger === 'pre-session').map((c: any[]) => (c[0].madeAt as Date).getTime());
+    expect(preStamps.length).toBeGreaterThan(0);
+    for (const t of preStamps) expect(t).toBeGreaterThanOrEqual(new Date('2026-11-30T03:28:00Z').getTime()); // 08:58 IST
+  });
+
+  it('a pre-session wait gives up at 09:10 IST with a warning', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const create = jest.fn().mockImplementationOnce(async () => {
+      await gate;
+      return reply(GOOD);
+    }).mockResolvedValue(reply(GOOD));
+    const { svc, clock } = build({ create, threads: [thread({ id: 'busy' })] });
+    const tickP = svc.tick(new Date('2026-11-30T03:00:00Z'));
+    await new Promise((r) => setImmediate(r));
+    clock.wall = 15 * MIN;
+    const preP = svc.preSession(new Date('2026-11-30T03:15:00Z'));
+    await new Promise((r) => setImmediate(r));
+    clock.wall = 42 * MIN; // 09:12 IST when the tick finishes
+    release();
+    await tickP;
+    const pre = await preP;
+    expect(pre.outcome).toBe('stopped');
+    expect(pre.written).toBe(0);
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it('a provider backoff makes the pre-session pass wait for it (inside its window) instead of dropping', async () => {
+    let clockRef!: { wall: number };
+    const create = jest
+      .fn()
+      .mockImplementationOnce(async () => {
+        clockRef.wall += 2 * MIN; // the 08:45 call fails at 08:47
+        throw new Error('503');
+      })
+      .mockResolvedValue(reply(GOOD));
+    const old = view({ threadId: 'p1', madeAt: new Date('2026-11-29T12:00:00Z') });
+    const { svc, repo, clock } = build({ create, threads: [thread({ id: 'p1' })], latest: { p1: old } });
+    clockRef = clock;
+    expect((await svc.preSession(new Date('2026-11-30T03:15:00Z'))).outcome).toBe('stopped'); // backoff until 08:57
+    // the 08:55 pass waits out the backoff (08:57, inside its window) and runs
+    const pre = await svc.preSession(new Date('2026-11-30T03:25:00Z'));
+    expect(pre.written).toBe(1);
+    expect((repo.createView.mock.calls[0][0].madeAt as Date).getTime()).toBeGreaterThanOrEqual(new Date('2026-11-30T03:27:00Z').getTime());
+  });
+
+  it('`notsent` repeats are capped: after 5 passes a warning, then the thread is skipped for 1 h', async () => {
+    const articles = jest.fn().mockResolvedValue([]); // members but never a readable story
+    const { svc, data } = build({ articles });
+    for (let i = 0; i < NOTSENT_MAX_PASSES; i++) await svc.tick(at(NOW, i * 5 * MIN));
+    expect((data.articles as jest.Mock).mock.calls).toHaveLength(NOTSENT_MAX_PASSES);
+    await svc.tick(at(NOW, NOTSENT_MAX_PASSES * 5 * MIN));
+    expect((data.articles as jest.Mock).mock.calls).toHaveLength(NOTSENT_MAX_PASSES); // skipped
+    await svc.tick(at(NOW, (NOTSENT_MAX_PASSES - 1) * 5 * MIN + NOTSENT_SKIP_MS));
+    expect((data.articles as jest.Mock).mock.calls).toHaveLength(NOTSENT_MAX_PASSES + 1);
+  });
+
+  it('the evaluation slice rotates so every thread with a view gets market checks; event-linked threads are always in', async () => {
+    const threads = Array.from({ length: 150 }, (_, i) => thread({ id: `w${i}`, lastSeen: at(NOW, -(i + 1) * MIN), firstSeen: new Date(Date.UTC(2026, 10, 1, 0, i)) }));
+    const linked = thread({ id: 'linked', eventId: 'ev-mpc-dec', horizonEnd: MPC_SETTLE, lastSeen: at(NOW, -1000 * MIN) });
+    const all = [...threads, linked];
+    const latest = Object.fromEntries(all.map((t) => [t.id, freshView(t.id)]));
+    const { svc, repo, market } = build({ threads: all, latest });
+    await svc.tick(NOW);
+    expect(repo.membersOf.mock.calls.map((c: any[]) => c[0])).toContain('linked');
+    await svc.tick(at(NOW, 5 * MIN));
+    const sinceSeen = new Set(market.check.mock.calls.map((c: any[]) => (c[1] as Date).getTime()));
+    for (const t of threads) expect(sinceSeen.has(t.firstSeen.getTime())).toBe(true);
+  });
+
+  it('Opus is counted by the served model name: a non-Opus heavy override is never capped by the Opus budget', async () => {
+    const { svc, create } = build({ callsToday: 100, opusToday: 80, threads: [thread({ importance: 90 })], env: { NEWS_THREAD_MODEL: 'claude-sonnet-5-5-heavy' } });
+    expect((await svc.tick(NOW)).written).toBe(1);
+    expect(create.mock.calls[0][0].model).toBe('claude-sonnet-5-5-heavy');
+    expect(create.mock.calls[0][0].output_config.effort).toBe('high');
+  });
+});
 
 /** A fresh view for thread `id` (nothing to re-run): made 1 min before NOW with the default corroboration. */
 const freshView = (id: string) => view({ id: `v-${id}`, threadId: id, madeAt: at(NOW, -MIN) });

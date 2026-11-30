@@ -58,12 +58,12 @@ export class EventsService implements EventsReader, OnApplicationBootstrap {
     this.state = 'warming';
   }
 
-  @Cron('0 15 8 * * *', { timeZone: 'Asia/Kolkata' })
+  @Cron('0 15 8 * * *', { name: 'EventsService.daily', timeZone: 'Asia/Kolkata' })
   async daily(): Promise<void> {
     if (this.cfg.computing) await this.refresh(new Date());
   }
 
-  @Cron('0 15 10-22/2 * * *', { timeZone: 'Asia/Kolkata' })
+  @Cron('0 15 10-22/2 * * *', { name: 'EventsService.every2h', timeZone: 'Asia/Kolkata' })
   async every2h(): Promise<void> {
     if (this.cfg.computing) await this.refresh(new Date());
   }

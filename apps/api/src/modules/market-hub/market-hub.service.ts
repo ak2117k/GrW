@@ -333,17 +333,26 @@ export class MarketHubService implements OnModuleInit, OnModuleDestroy, HubCandl
    * report (null when candles are off or another instance holds the lease).
    */
   async candleFixup(day: string): Promise<FixupReport | null> {
-    return this.jobs.run(CANDLE_FIXUP_JOB, { ttlMs: CANDLE_FIXUP_LEASE_MS, onRedisError: 'run-anyway' }, async (): Promise<FixupReport | null> => {
-      const engine = this.engine;
-      if (!engine?.candlesEnabled) return null;
-      const r = await engine.runFixup(day);
-      // A fix-up that wrote no daily bar for a day with instruments did nothing, whatever the call count says.
-      const silent = r.instruments > 0 && r.written['1d'] === 0;
-      const log = r.failures > 0 || silent ? this.logger.warn.bind(this.logger) : this.logger.log.bind(this.logger);
-      log(`Candle fix-up ${day}: ${fixupLine(r)}${silent ? ' — NO daily bar written' : ''}`);
-      reportOutput(Object.values(r.written).reduce((a, b) => a + b, 0)); // bars written, all tables (job_runs.outputCount)
-      return r;
-    });
+    try {
+      return await this.jobs.run(CANDLE_FIXUP_JOB, { ttlMs: CANDLE_FIXUP_LEASE_MS, onRedisError: 'run-anyway' }, async (): Promise<FixupReport | null> => {
+        const engine = this.engine;
+        if (!engine?.candlesEnabled) return null;
+        const r = await engine.runFixup(day);
+        // A fix-up that wrote no daily bar for a day with instruments did nothing, whatever the call count says.
+        const silent = r.instruments > 0 && r.written['1d'] === 0;
+        const log = r.failures > 0 || silent ? this.logger.warn.bind(this.logger) : this.logger.log.bind(this.logger);
+        const evidence = r.failures > 0 || silent ? fixupSamplesLine(r) : '';
+        log(`Candle fix-up ${day}: ${fixupLine(r, !evidence)}${silent ? ' — NO daily bar written' : ''}${evidence ? `; samples: ${evidence}` : ''}`);
+        reportOutput(Object.values(r.written).reduce((a, b) => a + b, 0)); // bars written, all tables (job_runs.outputCount)
+        // Silent = FAILED in job_runs (prod: no 1d bar since 10-01 while every night read SUCCESS). The error
+        // carries the evidence; candleFixup still hands the report back (admin run, lastFixup).
+        if (silent) throw new SilentFixupError(r, silentFixupError(r));
+        return r;
+      });
+    } catch (err) {
+      if (err instanceof SilentFixupError) return err.report;
+      throw err;
+    }
   }
 
   /**
@@ -500,12 +509,45 @@ export class MarketHubService implements OnModuleInit, OnModuleDestroy, HubCandl
 }
 
 /** "62 instrument(s), 186 call(s), 0 failure(s); fetched/written 1m 1200/1200, 1h 60/60, 1d 300/0; 4 empty window(s); sample …" */
-export function fixupLine(r: FixupReport): string {
+export function fixupLine(r: FixupReport, withSample = true): string {
   const t = (k: '1m' | '1h' | '1d') => `${k} ${r.fetched[k]}/${r.written[k]}`;
-  const s = r.samples[0];
+  const s = withSample ? r.samples[0] : undefined;
   const sample = s ? `; sample ${s.ref} ${s.table} [${s.from}, ${s.to}) fetched ${s.fetched} kept ${s.kept}${s.firstTs ? ` first ${s.firstTs} last ${s.lastTs}` : ''}` : '';
   return (
     `${r.instruments} instrument(s), ${r.calls} call(s), ${r.failures} failure(s); fetched/written ${t('1m')}, ${t('1h')}, ${t('1d')}; ` +
     `${r.emptyWindows} empty window(s)${sample}`
   );
+}
+
+/** One sampled window: the request as sent and its result — "NSE:99926000 ONE_DAY 2026-11-20 00:00→2026-11-28 00:00 got 0 kept 0". */
+function sampleText(s: FixupReport['samples'][number]): string {
+  return `${s.ref} ${s.interval} ${s.fromdate}→${s.todate} got ${s.fetched} kept ${s.kept}${s.error ? ` (${s.error})` : ''}`;
+}
+
+/** Every sampled window, for the one warn line of a failing / silent fix-up. */
+export function fixupSamplesLine(r: FixupReport): string {
+  return r.samples.map(sampleText).join(' | ');
+}
+
+/**
+ * The job_runs error of a silent fix-up (kept to the column's 200 chars): counts, then the 1d evidence first.
+ * "no 1d bar: 80 inst, 240 calls, 0 fail, 230 empty; got/kept 1m 12/12 1h 0/0 1d 0/0; NSE:99926000 ONE_DAY …"
+ */
+export function silentFixupError(r: FixupReport): string {
+  const t = (k: '1m' | '1h' | '1d') => `${k} ${r.fetched[k]}/${r.written[k]}`;
+  const head = `no 1d bar: ${r.instruments} inst, ${r.calls} calls, ${r.failures} fail, ${r.emptyWindows} empty; got/kept ${t('1m')} ${t('1h')} ${t('1d')}`;
+  const daily = r.samples.find((s) => s.table === '1d') ?? r.samples[0];
+  const text = daily ? `${head}; ${sampleText(daily)}` : head;
+  return text.length <= 200 ? text : `${text.slice(0, 199)}…`;
+}
+
+/** Thrown inside the job runner so a silent fix-up records FAILED; candleFixup catches it and returns the report. */
+class SilentFixupError extends Error {
+  constructor(
+    readonly report: FixupReport,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'SilentFixupError';
+  }
 }

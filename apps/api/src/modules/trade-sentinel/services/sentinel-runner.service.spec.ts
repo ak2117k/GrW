@@ -308,12 +308,15 @@ describe('SentinelRunnerService — the schedule itself', () => {
     // The tick's window is IST wall-clock (09:15–15:29) and the prune is timed
     // to sit between the session and the pre-market crons. On a UTC host — this
     // deploys to Render/Oregon — an unzoned schedule shifts both by 5.5 hours.
+    // Named: the class is also TRACKER_WAKE (useExisting), and an unnamed cron registers once per alias.
     expect(cronMeta('tick')).toEqual({
       cronTime: SENTINEL_TICK_CRON,
+      name: 'SentinelRunnerService.tick',
       timeZone: 'Asia/Kolkata',
     });
     expect(cronMeta('pruneOiSnapshots')).toEqual({
       cronTime: OI_SNAPSHOT_CLEANUP_CRON,
+      name: 'SentinelRunnerService.pruneOiSnapshots',
       timeZone: 'Asia/Kolkata',
     });
   });

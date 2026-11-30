@@ -798,7 +798,7 @@ export class OptionsChainService {
    * history the models and the agent are trained on (owner decision
    * 2026-10-21). The 7-day read fallback above never reads further back.
    */
-  @Cron('0 2 * * *', { timeZone: 'Asia/Kolkata' })
+  @Cron('0 2 * * *', { name: 'OptionsChainService.cleanupOldSnapshots', timeZone: 'Asia/Kolkata' })
   async cleanupOldSnapshots(): Promise<void> {
     const days = retentionDaysFromEnv(process.env.OPTION_CHAIN_RETENTION_DAYS);
     const cutoff = retentionCutoff(days);

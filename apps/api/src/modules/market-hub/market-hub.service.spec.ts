@@ -1,3 +1,5 @@
+import { Logger } from '@nestjs/common';
+import { runInOutputScope, type RunScope } from '../../common/job-registry/output-count';
 import { HubEngine } from './hub-engine';
 import { MarketHubService, chainStrikesAround, configInt, oiCoreUnderlyings } from './market-hub.service';
 
@@ -308,7 +310,7 @@ describe('MarketHubService', () => {
     };
     spy.mockImplementation(async () => {
       order.push('fixup');
-      return { day: '2026-10-07', at: 0, instruments: 1, calls: 3, failures: 0, ...NO_BARS };
+      return { day: '2026-10-07', at: 0, instruments: 1, calls: 3, failures: 0, ...NO_BARS, fetched: { '1m': 375, '1h': 7, '1d': 6 }, written: { '1m': 375, '1h': 7, '1d': 6 } };
     });
     const svc = new MarketHubService(enabled({ 'hub.candlesEnabled': true }) as any, manager() as any, tracker as any, prisma as any, jobs as any, instruments as any);
     svc.onModuleInit();
@@ -331,6 +333,68 @@ describe('MarketHubService', () => {
     svc.onModuleDestroy();
     spy.mockRestore();
     jest.useRealTimers();
+  });
+
+  it('a fix-up that wrote no daily bar for instruments it covered is recorded FAILED, with its evidence, and still returns the report', async () => {
+    const silent = {
+      day: '2026-11-27', at: 0, instruments: 80, calls: 240, failures: 0, emptyWindows: 230,
+      fetched: { '1m': 12, '1h': 0, '1d': 0 }, written: { '1m': 12, '1h': 0, '1d': 0 },
+      samples: [
+        { ref: 'BFO:1103385', table: '1m' as const, interval: 'ONE_MINUTE' as const, fromdate: '2026-11-27 00:00', todate: '2026-11-28 00:00', from: 'a', to: 'b', fetched: 0, kept: 0, firstTs: null, lastTs: null },
+        { ref: 'NSE:99926000', table: '1d' as const, interval: 'ONE_DAY' as const, fromdate: '2026-11-20 00:00', todate: '2026-11-28 00:00', from: 'c', to: 'd', fetched: 0, kept: 0, firstTs: null, lastTs: null },
+      ],
+    };
+    const spy = jest.spyOn(HubEngine.prototype, 'runFixup').mockResolvedValue(silent);
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    let outcome: 'SUCCESS' | 'FAILED' | null = null;
+    let error: unknown = null;
+    const scope: RunScope = {};
+    const jobs = {
+      // The real runner's contract: a throw from fn is recorded FAILED (with scope.outputCount) and rethrown.
+      run: jest.fn(async (_n: string, _o: unknown, fn: () => Promise<unknown>) => {
+        try {
+          const v = await runInOutputScope(scope, fn);
+          outcome = 'SUCCESS';
+          return v;
+        } catch (err) {
+          outcome = 'FAILED';
+          error = err;
+          throw err;
+        }
+      }),
+    };
+    const svc = new MarketHubService(enabled({ 'hub.candlesEnabled': true }) as any, manager() as any, tracker as any, prisma as any, jobs as any, instruments as any);
+    svc.onModuleInit();
+    try {
+      await expect(svc.candleFixup('2026-11-27')).resolves.toBe(silent); // the admin endpoint still gets the report
+      expect(outcome).toBe('FAILED');
+      expect(scope.outputCount).toBe(12);
+      const msg = (error as Error).message;
+      expect(msg.length).toBeLessThanOrEqual(200); // job_runs.error keeps 200 chars: the 1d evidence goes first
+      expect(msg).toContain('no 1d bar');
+      expect(msg).toContain('80 inst');
+      expect(msg).toContain('NSE:99926000 ONE_DAY 2026-11-20 00:00→2026-11-28 00:00 got 0');
+      // One warn line, carrying every sample.
+      const lines = warn.mock.calls.map((c) => String(c[0])).filter((l) => l.startsWith('Candle fix-up 2026-11-27'));
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain('BFO:1103385 ONE_MINUTE 2026-11-27 00:00→2026-11-28 00:00 got 0');
+      expect(lines[0]).toContain('NSE:99926000 ONE_DAY');
+      // The nightly cron never throws at the scheduler.
+      await expect(svc.nightlyCandleFixup()).resolves.toBeUndefined();
+    } finally {
+      svc.onModuleDestroy();
+      spy.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  it('a fix-up with no instruments to cover (holiday) is not a silent failure', async () => {
+    const spy = jest.spyOn(HubEngine.prototype, 'runFixup').mockResolvedValue({ day: '2026-10-02', at: 0, instruments: 0, calls: 0, failures: 0, ...NO_BARS });
+    const svc = new MarketHubService(enabled({ 'hub.candlesEnabled': true }) as any, manager() as any, tracker as any, prisma as any, runner as any, instruments as any);
+    svc.onModuleInit();
+    await expect(svc.candleFixup('2026-10-02')).resolves.toMatchObject({ instruments: 0 });
+    svc.onModuleDestroy();
+    spy.mockRestore();
   });
 
   it('candles() rejects when the hub is not running', async () => {

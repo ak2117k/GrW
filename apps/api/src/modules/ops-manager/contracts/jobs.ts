@@ -33,7 +33,20 @@ const RERUN_JOB_NAMES = [...ALIAS_OF_JOB.keys()];
  * registry is NOT consulted, so a job that silently stopped registering can never silence itself. When a job is
  * deliberately retired, add its jobName here (or to env OPS_RETIRED_JOBS, comma list) and it is never judged.
  */
-export const RETIRED_JOB_NAMES: readonly string[] = Object.freeze([]);
+export const RETIRED_JOB_NAMES: readonly string[] = Object.freeze([
+  // 2026-11-29: these crons were unnamed on useExisting-aliased classes, so they fired once per alias and the
+  // recorder wrote them as `Class.method@<module>` (and `#2`). They are now named `Class.method`; the old names stop.
+  ...[
+    'usGiftNight', 'usGiftMorning', 'fii', 'fiiRetry', 'fiiOi', 'fiiOiRetry', 'preOpen', 'commoditiesDay', 'commoditiesLate',
+  ].flatMap((m) => [`MarketCuesService.${m}@market-cues`, `MarketCuesService.${m}@trade-sentinel`]),
+  ...['daily', 'every2h'].flatMap((m) => [`EventsService.${m}@market-events`, `EventsService.${m}@trade-sentinel`]),
+  'OptionsChainService.cleanupOldSnapshots@options-chain',
+  'OptionsChainService.cleanupOldSnapshots@ai-setups',
+  ...['tick', 'pruneOiSnapshots'].flatMap((m) => [
+    `SentinelRunnerService.${m}@trade-sentinel`,
+    `SentinelRunnerService.${m}@trade-sentinel#2`,
+  ]),
+]);
 
 /** RETIRED_JOB_NAMES ∪ OPS_RETIRED_JOBS (trimmed, read at call time). */
 export function retiredJobNames(raw: string | undefined = process.env.OPS_RETIRED_JOBS): Set<string> {

@@ -1,6 +1,7 @@
 import {
   aggregateCandles,
   AGGREGATED_MIN_LOOKBACK_DAYS,
+  formatAngelDateTime,
   type Candle,
 } from '../../market-data/services/user-historical.util';
 import { sessionFor } from '../../trade-sentinel/market-sessions';
@@ -55,15 +56,23 @@ export interface FixupReport {
 export interface FixupSample {
   ref: string;
   table: CandleTable;
+  /** The request as getCandleData was sent it: interval and IST "YYYY-MM-DD HH:mm" from/to (to = the cut-off actually asked). */
+  interval: BrokerInterval;
+  fromdate: string;
+  todate: string;
+  /** The window (half-open, ISO) the bars were filtered to. */
   from: string;
   to: string;
   fetched: number;
   kept: number;
   firstTs: string | null;
   lastTs: string | null;
+  /** Why the call failed (throttled / busy / the broker error), when it did. */
+  error?: string;
 }
 
-const MAX_FIXUP_SAMPLES = 5;
+/** Sampled windows per table, so a silent 1d shows even when every 1m window is empty too. */
+const MAX_FIXUP_SAMPLES_PER_TABLE = 2;
 /**
  * A trading day with no 1h / 1d bar is a failed answer, not a quiet market: such a day is NOT marked
  * covered, so the next read or fix-up asks again (prod 2026-10: candles_1d stopped on 09-30 while
@@ -309,18 +318,41 @@ export class CandleStore {
     const interval = TABLE_INTERVAL[w.table];
     // The cut-off is taken inside run, when the broker is actually asked, so callers coalesced
     // onto the same governed call share one cut-off (never a later caller's own clock).
+    let sentTo: number | null = null;
     const result = await this.d.governor.submit({
       endpoint: 'candles',
       lane,
       key: this.windowKey(ref, w),
       run: async () => {
         const obtainedAt = this.now();
-        const candles = await this.d.fetch(ref, interval, new Date(w.from), new Date(Math.min(w.to, obtainedAt)));
+        sentTo = Math.min(w.to, obtainedAt);
+        const candles = await this.d.fetch(ref, interval, new Date(w.from), new Date(sentTo));
         return { candles, obtainedAt };
       },
     });
+    // Fix-up evidence: the request exactly as sent, and what came of it.
+    const sample = (fetched: readonly HubCandle[], kept: number, error?: string): void => {
+      if (!report || report.samples.filter((s) => s.table === w.table).length >= MAX_FIXUP_SAMPLES_PER_TABLE) return;
+      const iso = (t: number) => new Date(t).toISOString();
+      report.samples.push({
+        ref: refKey(ref),
+        table: w.table,
+        interval,
+        fromdate: formatAngelDateTime(new Date(w.from)),
+        todate: formatAngelDateTime(new Date(sentTo ?? Math.min(w.to, this.now()))),
+        from: iso(w.from),
+        to: iso(w.to),
+        fetched: fetched.length,
+        kept,
+        firstTs: fetched.length ? iso(fetched[0].ts) : null,
+        lastTs: fetched.length ? iso(fetched[fetched.length - 1].ts) : null,
+        ...(error === undefined ? {} : { error }),
+      });
+    };
     if (result.kind !== 'ok') {
       if (result.kind === 'error') this.noteError(result.error);
+      const err = result.kind === 'error' ? result.error : null;
+      sample([], 0, err === null ? result.kind : `error: ${(err instanceof Error ? err.message : String(err)).slice(0, 160)}`);
       return result.kind;
     }
     try {
@@ -337,19 +369,7 @@ export class CandleStore {
         report.fetched[w.table] += candles.length;
         report.written[w.table] += complete.length;
         if (candles.length === 0) report.emptyWindows++;
-        if ((candles.length === 0 || complete.length === 0) && report.samples.length < MAX_FIXUP_SAMPLES) {
-          const iso = (t: number) => new Date(t).toISOString();
-          report.samples.push({
-            ref: refKey(ref),
-            table: w.table,
-            from: iso(w.from),
-            to: iso(w.to),
-            fetched: candles.length,
-            kept: complete.length,
-            firstTs: candles.length ? iso(candles[0].ts) : null,
-            lastTs: candles.length ? iso(candles[candles.length - 1].ts) : null,
-          });
-        }
+        if (candles.length === 0 || complete.length === 0) sample(candles, complete.length);
       }
       const today = istDay(asked);
       const withBar = NEEDS_A_BAR.has(w.table) ? new Set(complete.map((c) => istDay(c.ts))) : null;

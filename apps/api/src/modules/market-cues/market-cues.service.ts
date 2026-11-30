@@ -196,47 +196,47 @@ export class MarketCuesService implements OnApplicationBootstrap {
 
   // ─── Schedule ───────────────────────────────────────────────────────────────
 
-  @Cron(MARKET_CUES_CRONS.usGiftNight, { timeZone: 'Asia/Kolkata' })
+  @Cron(MARKET_CUES_CRONS.usGiftNight, { name: 'MarketCuesService.usGiftNight', timeZone: 'Asia/Kolkata' })
   async usGiftNight(): Promise<void> {
     await this.fire('usGiftNight');
   }
 
-  @Cron(MARKET_CUES_CRONS.usGiftMorning, { timeZone: 'Asia/Kolkata' })
+  @Cron(MARKET_CUES_CRONS.usGiftMorning, { name: 'MarketCuesService.usGiftMorning', timeZone: 'Asia/Kolkata' })
   async usGiftMorning(): Promise<void> {
     await this.fire('usGiftMorning');
   }
 
-  @Cron(MARKET_CUES_CRONS.fii, { timeZone: 'Asia/Kolkata' })
+  @Cron(MARKET_CUES_CRONS.fii, { name: 'MarketCuesService.fii', timeZone: 'Asia/Kolkata' })
   async fii(): Promise<void> {
     await this.fire('fii');
   }
 
-  @Cron(MARKET_CUES_CRONS.fiiRetry, { timeZone: 'Asia/Kolkata' })
+  @Cron(MARKET_CUES_CRONS.fiiRetry, { name: 'MarketCuesService.fiiRetry', timeZone: 'Asia/Kolkata' })
   async fiiRetry(): Promise<void> {
     await this.fire('fiiRetry');
   }
 
-  @Cron(MARKET_CUES_CRONS.fiiOi, { timeZone: 'Asia/Kolkata' })
+  @Cron(MARKET_CUES_CRONS.fiiOi, { name: 'MarketCuesService.fiiOi', timeZone: 'Asia/Kolkata' })
   async fiiOi(): Promise<void> {
     await this.fire('fiiOi');
   }
 
-  @Cron(MARKET_CUES_CRONS.fiiOiRetry, { timeZone: 'Asia/Kolkata' })
+  @Cron(MARKET_CUES_CRONS.fiiOiRetry, { name: 'MarketCuesService.fiiOiRetry', timeZone: 'Asia/Kolkata' })
   async fiiOiRetry(): Promise<void> {
     await this.fire('fiiOiRetry');
   }
 
-  @Cron(MARKET_CUES_CRONS.preOpen, { timeZone: 'Asia/Kolkata' })
+  @Cron(MARKET_CUES_CRONS.preOpen, { name: 'MarketCuesService.preOpen', timeZone: 'Asia/Kolkata' })
   async preOpen(): Promise<void> {
     await this.fire('preOpen');
   }
 
-  @Cron(MARKET_CUES_CRONS.commoditiesDay, { timeZone: 'Asia/Kolkata' })
+  @Cron(MARKET_CUES_CRONS.commoditiesDay, { name: 'MarketCuesService.commoditiesDay', timeZone: 'Asia/Kolkata' })
   async commoditiesDay(): Promise<void> {
     await this.fire('commoditiesDay');
   }
 
-  @Cron(MARKET_CUES_CRONS.commoditiesLate, { timeZone: 'Asia/Kolkata' })
+  @Cron(MARKET_CUES_CRONS.commoditiesLate, { name: 'MarketCuesService.commoditiesLate', timeZone: 'Asia/Kolkata' })
   async commoditiesLate(): Promise<void> {
     await this.fire('commoditiesLate');
   }

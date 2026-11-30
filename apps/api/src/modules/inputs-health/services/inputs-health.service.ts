@@ -3,7 +3,7 @@ import { sendOpsAlert } from '../../../common/utils/ops-alert';
 import { ENGINE_UNIVERSE } from '../../entry-engine/domain/engine-inputs';
 import { futureExchangeFor, parseLineFutures } from '../../market-hub/hub-lines';
 import { INDEX_UNDERLYINGS } from '../../market-hub/underlying';
-import { checkInputs, sessionVenue, type HealthClock, type InputsSnapshot, type Problem, type WatchedUnderlying } from '../domain/inputs-health';
+import { chainNameFor, checkInputs, sessionVenue, type HealthClock, type InputsSnapshot, type Problem, type WatchedUnderlying } from '../domain/inputs-health';
 import { InputsHealthRepository, type OpenUnderlying } from '../repositories/inputs-health.repository';
 
 export const INPUTS_HEALTH_CLOCK = Symbol('INPUTS_HEALTH_CLOCK');
@@ -12,7 +12,7 @@ type Env = Record<string, string | undefined>;
 type Alert = (key: string, text: string) => Promise<boolean>;
 type Repo = Pick<
   InputsHealthRepository,
-  'openUnderlyings' | 'nearestFuture' | 'cashLine' | 'optionable' | 'lastBarAt' | 'lastChainAt' | 'lastNewsAt' | 'engineNews' | 'claimAlert' | 'releaseAlert'
+  'openUnderlyings' | 'nearestFuture' | 'activeFutures' | 'cashLine' | 'optionable' | 'lastBarAt' | 'lastChainAt' | 'lastNewsAt' | 'engineNews' | 'claimAlert' | 'releaseAlert'
 >;
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -25,6 +25,15 @@ export function istDay(at: Date): string {
 
 function istMidnight(at: Date): Date {
   return new Date(Date.parse(`${istDay(at)}T00:00:00.000Z`) - IST_OFFSET_MS);
+}
+
+/** M0 F6: an MCX name's bars count on any active future of the name expiring within this many months. */
+const MCX_FUTURE_MONTHS = 2;
+
+function addMonths(at: Date, months: number): Date {
+  const d = new Date(at.getTime());
+  d.setUTCMonth(d.getUTCMonth() + months);
+  return d;
 }
 
 /** INPUTS_HEALTH=off (or false / 0) disables the check; default on. Rollback: set INPUTS_HEALTH=off and restart. */
@@ -46,6 +55,8 @@ interface Candidate {
   exchange: string;
   why: Set<string>;
   cashRefs: Array<{ exchange: string; token: string }>;
+  /** Open positions' contract expiries (an MCX option's underlying is the future of its own month). */
+  contractExpiries: Date[];
 }
 
 /**
@@ -106,18 +117,19 @@ export class InputsHealthService {
   async snapshot(now: Date, env: Env, repo: Repo): Promise<InputsSnapshot> {
     const today = istMidnight(now);
     const candidates = new Map<string, Candidate>();
-    const add = (name: string, exchange: string, why: string, cash?: { exchange: string; token: string } | null) => {
+    const add = (name: string, exchange: string, why: string, cash?: { exchange: string; token: string } | null, expiries?: readonly Date[]) => {
       const n = name.toUpperCase();
       const key = `${n}|${sessionVenue(exchange)}`;
-      const c = candidates.get(key) ?? { name: n, exchange: exchange.toUpperCase(), why: new Set<string>(), cashRefs: [] };
+      const c = candidates.get(key) ?? { name: n, exchange: exchange.toUpperCase(), why: new Set<string>(), cashRefs: [], contractExpiries: [] };
       c.why.add(why);
       if (cash) c.cashRefs.push(cash);
+      for (const e of expiries ?? []) c.contractExpiries.push(e);
       candidates.set(key, c);
     };
     for (const n of ENGINE_UNIVERSE as readonly string[]) add(n, futureExchangeFor(n), 'ENGINE');
     for (const n of parseLineFutures(env.HUB_LINE_FUTURES)) add(n, futureExchangeFor(n), 'LINE');
     const open: OpenUnderlying[] = await repo.openUnderlyings();
-    for (const o of open) add(o.name, o.exchange, 'POSITION', o.cashRef);
+    for (const o of open) add(o.name, o.exchange, 'POSITION', o.cashRef, o.contractExpiries);
 
     const underlyings: WatchedUnderlying[] = [];
     for (const c of candidates.values()) {
@@ -128,6 +140,18 @@ export class InputsHealthService {
       if (derivative) {
         const fut = await repo.nearestFuture(c.name, c.exchange, today).catch(() => null);
         if (fut) refs.push(fut);
+        if (c.exchange === 'MCX') {
+          // M0 F6: the hub streams an MCX option's OWN-month future (market-hub nearestFutureFor), not
+          // today's near month — resolve each open contract's future the same way...
+          for (const expiry of c.contractExpiries) {
+            if (expiry.getTime() <= today.getTime()) continue; // expiring today: the hub falls back to today's nearest (above)
+            const own = await repo.nearestFuture(c.name, c.exchange, expiry).catch(() => null);
+            if (own) refs.push(own);
+          }
+          // ...and a bar on any active future of the name expiring within 2 months counts (roll week).
+          const near = await repo.activeFutures(c.name, c.exchange, today, addMonths(today, MCX_FUTURE_MONTHS)).catch(() => []);
+          refs.push(...near);
+        }
         // A stock derivative's underlying is its NSE cash line (the hub's pick).
         if (!index && c.exchange !== 'MCX') {
           const cash = await repo.cashLine(c.name).catch(() => null);
@@ -136,7 +160,9 @@ export class InputsHealthService {
       }
       const uniq = [...new Map(refs.map((r) => [`${r.exchange}:${r.token}`, r])).values()];
       const [lastBarAt, optionable] = await Promise.all([repo.lastBarAt(uniq, now), derivative ? repo.optionable(c.name, today) : Promise.resolve(false)]);
-      const lastChainAt = optionable ? await repo.lastChainAt(c.name, now) : null;
+      // M0 F6: a mini trades on its parent's chain (CRUDEOILM → CRUDEOIL); the hub keeps a mini's own chain only while it is held.
+      const chainName = chainNameFor(c.name);
+      const lastChainAt = optionable ? await repo.lastChainAt(chainName, now) : null;
       underlyings.push({
         name: c.name,
         exchange: c.exchange,
@@ -144,6 +170,7 @@ export class InputsHealthService {
         barRefs: uniq.map((r) => `${r.exchange}:${r.token}`),
         lastBarAt,
         optionable,
+        ...(chainName !== c.name ? { chainName } : {}),
         lastChainAt,
       });
     }

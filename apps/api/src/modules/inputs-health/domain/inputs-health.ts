@@ -12,7 +12,7 @@ export type ProblemKind = 'NO_BARS' | 'NO_CHAIN' | 'NEWS_SILENT' | 'ENGINE_NEWS_
 
 /** Thresholds (spec §5 leaves them to the implementation). Minutes, except the share. */
 export const INPUTS_HEALTH = Object.freeze({
-  /** No 1m bar on any of the underlying's own lines (spot / near-month future / cash) for this long. */
+  /** No 1m bar on any of the underlying's own lines (spot / MCX futures within 2 months or a position's own-month future / cash) for this long. */
   barsStaleMin: 10,
   /** No oi_snapshots row on any of the underlying's options for this long (optionable only). */
   chainStaleMin: 30,
@@ -44,7 +44,22 @@ export interface WatchedUnderlying {
   lastBarAt: Date | null;
   /** True when the master lists an active CE/PE on it. */
   optionable: boolean;
+  /** The name whose chain was read when it is not `name` (a mini reads its parent's chain: CRUDEOILM → CRUDEOIL). */
+  chainName?: string;
   lastChainAt: Date | null;
+}
+
+/**
+ * M0 F6: an MCX mini trades on its parent's option chain (the hub collects a mini's own chain only while
+ * a mini position is held), so the chain check reads the parent. Not the reentry/signal-trader MINI_OF
+ * map: that one is parent → mini and has no SILVER entry.
+ */
+export const MINI_PARENT: Readonly<Record<string, string>> = { CRUDEOILM: 'CRUDEOIL', GOLDM: 'GOLD', SILVERM: 'SILVER', NATGASMINI: 'NATURALGAS' };
+
+/** The name whose option chain stands for `name`'s: the parent for a mini, else the name itself. */
+export function chainNameFor(name: string): string {
+  const n = String(name ?? '').trim().toUpperCase();
+  return MINI_PARENT[n] ?? n;
 }
 
 export interface EngineNewsTally {
@@ -142,10 +157,11 @@ export function checkInputs(snapshot: InputsSnapshot, clock: HealthClock): Probl
     if (u.optionable) {
       const chainGap = staleMinutes(u.lastChainAt, open, now);
       if (chainGap > t.chainStaleMin) {
+        const chain = u.chainName && u.chainName.toUpperCase() !== name ? ` (${u.chainName.toUpperCase()} chain)` : '';
         out.push({
           kind: 'NO_CHAIN',
           underlying: name,
-          message: `${name}${why}: no option chain in oi_snapshots for ${Math.round(chainGap)} min while ${venue} is open (${lastText(u.lastChainAt, now)}).`,
+          message: `${name}${why}: no option chain${chain} in oi_snapshots for ${Math.round(chainGap)} min while ${venue} is open (${lastText(u.lastChainAt, now)}).`,
         });
       }
     }

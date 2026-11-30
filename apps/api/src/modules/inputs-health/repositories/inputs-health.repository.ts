@@ -11,6 +11,8 @@ export interface OpenUnderlying {
   exchange: string;
   /** Set for a cash position: its own line. */
   cashRef: { exchange: string; token: string } | null;
+  /** The open derivative contracts' expiries (MCX: the hub streams the future of the contract's own month). */
+  contractExpiries?: Date[];
 }
 
 const date = (v: unknown): Date | null => {
@@ -35,8 +37,8 @@ export class InputsHealthRepository {
 
   /** Underlyings of OPEN trade_trackers positions (holdings excluded: they are not live-watched). */
   async openUnderlyings(): Promise<OpenUnderlying[]> {
-    const rows = await this.prisma.$queryRaw<Array<{ symbol: string; exchange: string; token: string; name: string | null }>>`
-      SELECT DISTINCT t.symbol, t.exchange, t.token, i.name
+    const rows = await this.prisma.$queryRaw<Array<{ symbol: string; exchange: string; token: string; name: string | null; expiry: unknown }>>`
+      SELECT DISTINCT t.symbol, t.exchange, t.token, i.name, i.expiry
       FROM "trade_trackers" t
       LEFT JOIN "instruments" i ON i.token = t.token AND i.exchange::text = t.exchange AND i.symbol = t.symbol
       WHERE t.status = 'OPEN' AND t.kind = 'POSITION'`;
@@ -47,8 +49,13 @@ export class InputsHealthRepository {
       const name = String(r.name || r.symbol || '').toUpperCase().replace(/-EQ$/, '');
       if (!name) continue;
       const key = `${name}|${exchange}`;
-      if (out.has(key)) continue;
-      out.set(key, { name, exchange, cashRef: derivative ? null : { exchange, token: String(r.token) } });
+      const expiry = derivative ? date(r.expiry) : null;
+      const prev = out.get(key);
+      if (prev) {
+        if (expiry && !prev.contractExpiries?.some((d) => d.getTime() === expiry.getTime())) (prev.contractExpiries ??= []).push(expiry);
+        continue;
+      }
+      out.set(key, { name, exchange, cashRef: derivative ? null : { exchange, token: String(r.token) }, contractExpiries: expiry ? [expiry] : [] });
     }
     return [...out.values()];
   }
@@ -61,6 +68,16 @@ export class InputsHealthRepository {
       select: { exchange: true, token: true },
     });
     return r ? { exchange: r.exchange, token: r.token } : null;
+  }
+
+  /** Every active future of `name` on `exchange` expiring in [`from`, `before`) — M0 F6: an MCX name's bars may live on any near month. */
+  async activeFutures(name: string, exchange: string, from: Date, before: Date): Promise<Array<{ exchange: string; token: string }>> {
+    const rows = await this.prisma.instrument.findMany({
+      where: { name: name.toUpperCase(), exchange, isActive: true, optionType: null, symbol: { endsWith: 'FUT' }, expiry: { gte: from, lt: before } },
+      orderBy: { expiry: 'asc' },
+      select: { exchange: true, token: true },
+    });
+    return rows.map((r) => ({ exchange: r.exchange, token: r.token }));
   }
 
   /** The NSE cash line of a stock name (`NAME-EQ`, then `NAME`). */

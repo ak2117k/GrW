@@ -118,15 +118,18 @@ export function detectLiveNotPlaced(sessionDate: string, calls: readonly LiveCal
     const latest = limits.length ? limits[limits.length - 1] : null;
     const byLimit: Record<string, number> = {};
     for (const l of limits) byLimit[l.limitName] = (byLimit[l.limitName] ?? 0) + 1;
+    const shownIds = cs.slice(0, IDS_MAX).map((c) => c.id);
+    const shown = new Set(shownIds);
     const limitText = latest ? `; latest ${latest.limitName} limit ${latest.limitValue ?? '—'}, used ${latest.exposureUsed ?? '—'}` : '';
     return hit({
       detector: 'LIVE_NOT_PLACED', sessionDate, key: `LIVE_NOT_PLACED:${sessionDate}:${blocker}`, userId: cs[0].userId, underlying: null,
       decidedAt: cs[0].decidedAt, chosen: `not placed (${blocker})`, alternative: 'live order', costRupees: cost,
       reason: `${cs.length} live call${cs.length === 1 ? '' : 's'} never reached the broker: ${blocker}${limitText}${cost !== null ? `; taking them: ₹${r2(cost)} per lot over ${priced.length} graded` : ''}`,
       facts: {
-        blocker, count: cs.length, judgeTakes, graded: priced.length, byUnderlying, decisionIds: cs.slice(0, IDS_MAX).map((c) => c.id),
+        blocker, count: cs.length, judgeTakes, graded: priced.length, byUnderlying, decisionIds: shownIds,
         limitName: latest?.limitName ?? null, limitValue: latest?.limitValue ?? null, exposureUsed: latest?.exposureUsed ?? null,
-        byLimit, limits: limits.slice(-IDS_MAX),
+        // The same (first IDS_MAX) calls as decisionIds, in the same order; latest / byLimit above still use every call.
+        byLimit, limits: limits.filter((l) => shown.has(l.id)),
       },
     });
   });

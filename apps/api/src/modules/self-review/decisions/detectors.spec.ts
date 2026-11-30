@@ -42,6 +42,17 @@ describe('LIVE_NOT_PLACED', () => {
         { id: 'b', limitName: 'MAX_DAILY_LOSS', limitValue: 5000, exposureUsed: 17661.63 },
       ],
     });
+    // 60 calls: limits and decisionIds keep the same (first 50) calls, in the same order.
+    const many: LiveCallSrc[] = Array.from({ length: 60 }, (_, k) => ({
+      ...base, id: `m${k}`, decidedAt: new Date(at('09:30').getTime() + k * 60_000),
+      judge: { liveGateBlocked: 'risk_manager', liveGateLimit: { name: 'MAX_DAILY_LOSS', value: 5000, used: 6000 + k } },
+    }));
+    const [m] = detectLiveNotPlaced(S, many);
+    const ids = m.facts.decisionIds as string[];
+    const lim = m.facts.limits as Array<{ id: string }>;
+    expect(ids).toHaveLength(50);
+    expect(lim).toHaveLength(50);
+    lim.forEach((l, i) => expect(l.id).toBe(ids[i]));
     // A blocker with no stored numbers (older rows) says so: null fields, never invented.
     const [old] = detectLiveNotPlaced(S, [{ ...base, id: 'o', decidedAt: at('10:00'), judge: { liveGateBlocked: 'risk_manager' } }]);
     expect(old.facts).toMatchObject({ limitName: null, limitValue: null, exposureUsed: null, limits: [] });

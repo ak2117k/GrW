@@ -72,6 +72,10 @@ const FIXTURES: Record<string, Record<Scenario, Rows>> = {
   'nifty-oi-history': { fresh: [{ last: ist('2026-12-01T15:35:00') }], stale: [{ last: ist('2026-11-27T15:35:00') }] },
   'mbm-predictions': { fresh: [{ n: BigInt(73) }], stale: [{ n: BigInt(0) }] },
   'news-ingest': { fresh: [{ last: ago(10) }], stale: [{ last: ago(600) }] },
+  'news-engine-grades': {
+    fresh: [{ kind: 'rates', closed: BigInt(20), no_data: BigInt(3) }, { kind: 'flows', closed: BigInt(4), no_data: BigInt(4) }],
+    stale: [{ kind: 'rates', closed: BigInt(20), no_data: BigInt(15) }, { kind: 'flows', closed: BigInt(12), no_data: BigInt(2) }],
+  },
   'news-sentiment': {
     fresh: [{ articles: BigInt(50), calls: BigInt(20), ok: BigInt(20) }],
     stale: [{ articles: BigInt(50), calls: BigInt(6), ok: BigInt(0) }],
@@ -166,13 +170,14 @@ function deps(scenario: Scenario, seen: string[] = [], now: Date = NOW, override
 
 const calls = (d: ProbeDeps) => (d.prisma as unknown as { $queryRaw: jest.Mock }).$queryRaw.mock.calls.length;
 
-const ENV_KEYS = ['DESK_MANAGER', 'DESK_MANAGER_MAX_CALLS', 'AI_AUTO_EXIT_HOLD', 'HUB_MCX_LATE_CLOSE', 'SENTINEL_LIVE_MAX_GAP_MIN', 'HUB_OWNER_USER_ID', 'OPS_RETIRED_JOBS'] as const;
+const ENV_KEYS = ['DESK_MANAGER', 'DESK_MANAGER_MAX_CALLS', 'AI_AUTO_EXIT_HOLD', 'HUB_MCX_LATE_CLOSE', 'SENTINEL_LIVE_MAX_GAP_MIN', 'HUB_OWNER_USER_ID', 'OPS_RETIRED_JOBS', 'NEWS_ENGINE'] as const;
 const saved: Record<string, string | undefined> = {};
 beforeAll(() => {
   for (const k of ENV_KEYS) saved[k] = process.env[k];
   process.env.DESK_MANAGER = 'live';
   for (const k of ENV_KEYS.slice(1)) delete process.env[k];
   process.env.HUB_OWNER_USER_ID = 'owner-1';
+  process.env.NEWS_ENGINE = 'shadow';
 });
 afterAll(() => {
   for (const k of ENV_KEYS) {
@@ -230,6 +235,7 @@ describe('HEALTH_CONTRACTS registry', () => {
       'jobs.output-count.self-review',
       'jobs.billing-sweep-succeeds',
       'data.news-sentiment-up',
+      'data.news-engine-grades-no-data',
       'infra.ai-calls-failure-rate.trading',
       'trading.exit-daily-cap-skips',
       'infra.telegram-outbox-delivered',
@@ -290,6 +296,40 @@ describe.each(HEALTH_CONTRACTS.filter((c) => !NO_DB.has(c.id)).map((c) => [c.id,
 });
 
 describe('probe edge cases', () => {
+  it('news-engine-grades-no-data: DATA, re-alert 120 min, always', () => {
+    const c = byId('data.news-engine-grades-no-data');
+    expect({ severity: c.severity, realertMin: c.realertMin, when: c.when }).toEqual({ severity: 'DATA', realertMin: 120, when: 'always' });
+  });
+
+  it('news-engine-grades-no-data: RED names the kind over 50 % no-data with its numbers; a kind under 10 views is not judged', async () => {
+    const r = await byId('data.news-engine-grades-no-data').probe(deps('stale'));
+    expect(r.status).toBe('RED');
+    expect(r.numbers).toMatchObject({ 'rates.closed': 20, 'rates.noData': 15, 'flows.closed': 12, 'flows.noData': 2 });
+    expect(r.note).toMatch(/rates 15\/20/);
+    expect(r.note).not.toMatch(/flows/);
+    // fresh: rates 3/20, flows 4/4 (under 10 views) → GREEN
+    expect((await byId('data.news-engine-grades-no-data').probe(deps('fresh'))).status).toBe('GREEN');
+    // exactly half is not over half
+    const half = await byId('data.news-engine-grades-no-data').probe(deps('stale', [], NOW, { 'news-engine-grades': [{ kind: 'rates', closed: BigInt(10), no_data: BigInt(5) }] }));
+    expect(half.status).toBe('GREEN');
+  });
+
+  it('news-engine-grades-no-data is GREEN without querying when NEWS_ENGINE=off (or unset)', async () => {
+    for (const v of ['off', undefined]) {
+      if (v === undefined) delete process.env.NEWS_ENGINE;
+      else process.env.NEWS_ENGINE = v;
+      try {
+        const seen: string[] = [];
+        const r = await byId('data.news-engine-grades-no-data').probe(deps('stale', seen));
+        expect(r.status).toBe('GREEN');
+        expect(r.note).toMatch(/NEWS_ENGINE off/);
+        expect(seen).toHaveLength(0);
+      } finally {
+        process.env.NEWS_ENGINE = 'shadow';
+      }
+    }
+  });
+
   it('candles freshness: limit 5 min, numbers carry the exchange', async () => {
     const r = await byId('data.candles-1m-fresh.NIFTY').probe(deps('fresh'));
     expect(r.status).toBe('GREEN');

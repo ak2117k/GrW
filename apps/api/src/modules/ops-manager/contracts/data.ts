@@ -6,6 +6,7 @@ import { Prisma } from '@prisma/client';
 import { futureExchangeFor, parseLineFutures } from '../../market-hub/hub-lines';
 import { INDEX_UNDERLYINGS } from '../../market-hub/underlying';
 import { liveSessionClock } from '../../trade-sentinel/overnight/overnight-calendar';
+import { newsEngineModeFrom } from '../../news-engine/domain/news-engine.types';
 import type { HealthContract, ProbeDeps, ProbeResult } from '../domain/ops.types';
 import { DAY_MS, HOUR_MS, MIN_MS, REALERT_MIN, ageMin, asDate, asNum, green, iso, red, rerunJobId, withBootGrace } from './probe-kit';
 import { istMidnight, istYmd, lastDueTradingDay, minutesSinceOpen } from './window';
@@ -400,6 +401,57 @@ const newsSentiment: HealthContract = {
   },
 };
 
+// ---------------------------------------------------------------- news engine grades
+
+/** Look-back for the news engine's closed views. */
+const NEWS_GRADES_WINDOW_MS = 7 * DAY_MS;
+/** A kind is judged only with at least this many closed views in the window. */
+export const NEWS_GRADES_MIN_VIEWS = 10;
+/** RED when more than this share of a kind's closed views closed 'no-data'. */
+export const NEWS_GRADES_NO_DATA_MAX = 0.5;
+
+/**
+ * News engine grading is not silently dead: views that can never be graded (no stored price / ATR 5 days after the
+ * horizon) close 'no-data' (news_thread_views.grades_note), so a broken price line looks like "nothing graded" in the
+ * calibration. RED when, over the last 7 days, > 50 % of one kind's closed live views (≥ 10) closed no-data. Judged
+ * only while NEWS_ENGINE is shadow / on (read at probe time); off → GREEN, no query.
+ */
+const newsEngineGrades: HealthContract = {
+  id: 'data.news-engine-grades-no-data',
+  module: 'news-engine',
+  files: ['apps/api/src/modules/news-engine/grading/grader.service.ts', 'apps/api/src/modules/news-engine/grading/grade-market.adapter.ts'],
+  purpose: `news engine views get graded: per kind, at most ${NEWS_GRADES_NO_DATA_MAX * 100} % of closed views in 7 days closed 'no-data' (with >= ${NEWS_GRADES_MIN_VIEWS} views)`,
+  when: 'always',
+  severity: 'DATA',
+  realertMin: REALERT_MIN.DATA,
+  repairs: [],
+  async probe({ prisma, now }: ProbeDeps) {
+    const mode = newsEngineModeFrom(process.env.NEWS_ENGINE);
+    if (mode === 'off') return green({ mode }, 'NEWS_ENGINE off — not judged');
+    const since = new Date(now.getTime() - NEWS_GRADES_WINDOW_MS);
+    const rows = await prisma.$queryRaw<Array<{ kind: unknown; closed: unknown; no_data: unknown }>>`
+      /* ops:news-engine-grades */
+      SELECT t.kind AS kind, count(*) AS closed,
+             count(*) FILTER (WHERE 'no-data' = ANY(string_to_array(coalesce(v.grades_note, ''), ','))) AS no_data
+      FROM news_thread_views v JOIN news_threads t ON t.id = v.thread_id
+      WHERE v.grades_complete AND NOT v.backfilled AND v.first_due_at >= ${since} AND v.first_due_at <= ${now}
+      GROUP BY t.kind`;
+    const numbers: Record<string, number | string | null> = { mode, windowDays: 7, minViews: NEWS_GRADES_MIN_VIEWS };
+    const bad: string[] = [];
+    for (const r of rows) {
+      const kind = String(r.kind);
+      const closed = asNum(r.closed);
+      const noData = asNum(r.no_data);
+      numbers[`${kind}.closed`] = closed;
+      numbers[`${kind}.noData`] = noData;
+      if (closed >= NEWS_GRADES_MIN_VIEWS && noData / closed > NEWS_GRADES_NO_DATA_MAX) bad.push(`${kind} ${noData}/${closed}`);
+    }
+    return bad.length
+      ? red(numbers, `news engine views closed 'no-data' (> ${NEWS_GRADES_NO_DATA_MAX * 100} % in 7 d): ${bad.join(', ')} — grading has no price line`)
+      : green(numbers, `${rows.length} kind(s) with closed views in 7 d; none over ${NEWS_GRADES_NO_DATA_MAX * 100} % no-data`);
+  },
+};
+
 export const DATA_CONTRACTS: HealthContract[] = [
   ...PINNED_INDEX_NAMES.map(indexFreshness),
   ...mcxLineNames().map(mcxFreshness),
@@ -412,4 +464,5 @@ export const DATA_CONTRACTS: HealthContract[] = [
   mbmPredictions,
   newsIngest,
   newsSentiment,
+  newsEngineGrades,
 ];

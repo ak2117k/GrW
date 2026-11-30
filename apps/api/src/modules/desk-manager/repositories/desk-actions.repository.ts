@@ -82,7 +82,7 @@ export class DeskActionsRepository {
       if (k && !out.has(k)) out.set(k, what);
     };
     const news = scope === 'news-paper';
-    const [trackers, orders, pending, filled, newsFilled] = await Promise.all([
+    const [trackers, orders, pending, filledAll] = await Promise.all([
       news ? Promise.resolve([]) : this.db.tradeTracker.findMany({ where: { userId, status: 'OPEN', kind: 'POSITION' }, select: { id: true, symbol: true, exchange: true, token: true } }),
       news
         ? Promise.resolve([])
@@ -94,19 +94,17 @@ export class DeskActionsRepository {
         where: { userId, status: 'PENDING', ...modeWhere(scope), ...(excludeDecisionId ? { decisionId: { not: excludeDecisionId } } : {}) },
         select: { decisionId: true, underlying: true },
       }),
+      // The same single FILLED read as always; split by mode in memory (no extra query with the news engine off).
       this.db.deskManagerPendingEntry.findMany({
-        where: { userId, status: 'FILLED', tradeId: { not: null }, createdAt: { gte: new Date(now.getTime() - 3 * 86_400_000) }, ...modeWhere(scope) },
-        select: { underlying: true, tradeId: true },
+        where: { userId, status: 'FILLED', tradeId: { not: null }, createdAt: { gte: new Date(now.getTime() - 3 * 86_400_000) } },
+        select: { underlying: true, tradeId: true, mode: true },
       }),
-      // desk scope: a paper news-lead trade's paper tracker (if one exists) is not a desk position either.
-      news
-        ? Promise.resolve([])
-        : this.db.deskManagerPendingEntry.findMany({
-            where: { userId, status: 'FILLED', tradeId: { not: null }, createdAt: { gte: new Date(now.getTime() - 3 * 86_400_000) }, mode: NEWS_PAPER_MODE },
-            select: { tradeId: true },
-          }),
     ]);
-    const newsTrackers = new Set((newsFilled as Array<{ tradeId: string }>).map((r) => `${PAPER_TRACKER_PREFIX}${r.tradeId}`));
+    const isNews = (r: { mode?: string | null }) => r.mode === NEWS_PAPER_MODE;
+    const filledRows = filledAll as Array<{ underlying: string; tradeId: string; mode?: string | null }>;
+    const filled = filledRows.filter((r) => isNews(r) === news);
+    // desk scope: a paper news-lead trade's paper tracker (if one exists) is not a desk position either.
+    const newsTrackers = new Set(news ? [] : filledRows.filter(isNews).map((r) => `${PAPER_TRACKER_PREFIX}${r.tradeId}`));
     const refs = [
       ...(trackers as Array<{ id: string; symbol: string; exchange: string; token: string }>).filter((t) => !newsTrackers.has(t.id)).map((t) => ({ exchange: t.exchange, token: t.token, symbol: t.symbol, what: `open position ${t.symbol} (tracker ${t.id})` })),
       ...(orders as Array<{ id: string; tradingsymbol: string; exchange: string; token: string; source: string | null }>).map((o) => ({ exchange: o.exchange, token: o.token, symbol: o.tradingsymbol, what: `${o.source ?? 'signal'} entry in flight ${o.tradingsymbol} (order ${o.id})` })),

@@ -541,6 +541,29 @@ describe('DeskActionsService OPEN on a news lead (news engine, plan Task 7)', ()
     expect([...l.rows.values()][0].decision).not.toHaveProperty('newsCitedNotLive');
   });
 
+  it('round 2: fire fails closed — a paper-news row without a valid lead, or a malformed lead, is REFUSED (never fired on the desk mode)', async () => {
+    for (const newsLead of [undefined, { threadId: 'th-1', acts: 'live' }, { threadId: 7, viewId: 'v1', acts: 'paper' }]) {
+      const t = setup({ mode: 'live', news: port('live') });
+      const decision = { ...open(), runId: 'run-1', ...(newsLead === undefined ? {} : { newsLead }) };
+      const mode = newsLead === undefined ? 'paper-news' : 'live';
+      await t.store.insertPending({ decisionId: 'dec-9', userId: OWNER, underlying: 'NIFTY', mode, decision, validUntil: NOW, status: 'FILLED' } as never);
+      const row = [...t.rows.values()][0];
+      const r = await t.svc.fire(row, NOW);
+      expect(r.status).toBe('REFUSED');
+      expect(r.detail).toMatch(/news lead/);
+      expect(t.place).not.toHaveBeenCalled();
+      expect(t.paper.open).not.toHaveBeenCalled();
+      expect([...t.rows.values()][0].status).toBe('REFUSED');
+    }
+  });
+
+  it('round 2: I4 also scans proposalRef (an ignored context news ref on a live OPEN is flagged)', async () => {
+    const t = setup({ mode: 'live', news: port('context') });
+    const r = await t.svc.execute(onLead(), withLeads(t, [lead('context', { direction: 'DOWN' })]));
+    expect(r.status).toBe('DONE');
+    expect(([...t.rows.values()][0].decision as Record<string, unknown>).newsCitedNotLive).toEqual(['th-1']);
+  });
+
   it('a non-news proposalRef is untouched (today\'s path)', async () => {
     const t = setup({ mode: 'live' });
     expect((await t.svc.execute(open({ proposalRef: 'reading:m1' }), t.ctx())).status).toBe('DONE');

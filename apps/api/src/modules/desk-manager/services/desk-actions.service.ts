@@ -116,8 +116,8 @@ function isNewsLead(x: unknown): x is NewsLeadRef {
  * Threads a live OPEN cites (reason / evidence names a thread id, view id or news ref from the packet) whose kind may
  * not trade live now. Flag only: logged and stored on the decision (newsCitedNotLive); it never blocks.
  */
-export function newsCitedNotLive(d: Pick<OpenDecision, 'reason' | 'evidence'>, packet: DeskPacket): string[] {
-  const text = [d.reason, ...(Array.isArray(d.evidence) ? d.evidence : [])].join(' ');
+export function newsCitedNotLive(d: Pick<OpenDecision, 'reason' | 'evidence' | 'proposalRef'>, packet: DeskPacket): string[] {
+  const text = [d.reason, d.proposalRef ?? '', ...(Array.isArray(d.evidence) ? d.evidence : [])].join(' ');
   const out = new Set<string>();
   const check = (ids: unknown[], threadId: unknown, acts: unknown) => {
     if (acts === 'live') return;
@@ -317,8 +317,14 @@ export class DeskActionsService implements DeskActionsPort {
     const d = row.decision as OpenDecision & { newsLead?: unknown };
     const lead = isNewsLead(d.newsLead) ? d.newsLead : null;
     const mode = leadMode(this.cfg.mode, lead);
+    // Fail closed: a paper-news row whose lead does not resolve, or a malformed lead, is never fired on the desk mode.
+    const broken =
+      (d.newsLead !== undefined && d.newsLead !== null && !lead) || (row.mode === NEWS_PAPER_MODE && lead?.acts !== 'paper')
+        ? `news lead on entry ${row.id} is missing or malformed — refused, never fired on the desk mode`
+        : null;
+    if (broken) this.logger.warn(`[desk-manager] pending entry ${row.id} (decision ${row.decisionId}): ${broken}`);
     // I3: the kind's state and NEWS_ENGINE mode are re-read at fire time; a lead no longer allowed is refused.
-    const refusal = (lead ? await this.leadNow(lead, row.decisionId) : null) ?? (await this.openRefusal(d, mode, this.cfg, now, row.decisionId, lead));
+    const refusal = broken ?? (lead ? await this.leadNow(lead, row.decisionId) : null) ?? (await this.openRefusal(d, mode, this.cfg, now, row.decisionId, lead));
     if (refusal) {
       const r = refused(`at fire time: ${refusal}`);
       await this.store.move(row.id, 'FILLED', 'REFUSED', { result: r });

@@ -45,6 +45,12 @@ describe('gradeDecision — OPEN', () => {
     expect(g!.note).toContain('net ₹2880');
   });
 
+  it('round 2: a paper news-lead OPEN (entry row mode paper-news) is graded in its own bucket', () => {
+    const g = gradeDecision({ row: row(), now: NIGHT, trade: trade(), underlying: 'NIFTY', bars: WIN_BARS, pendingMode: 'paper-news' });
+    expect(g).toMatchObject({ kind: 'OPEN', bucket: 'paper-news', pnl: 3000 });
+    expect(gradeDecision({ row: row(), now: NIGHT, trade: trade(), underlying: 'NIFTY', bars: WIN_BARS, pendingMode: 'live' })).not.toHaveProperty('bucket');
+  });
+
   it('a losing OPEN that touches the stop first is STOP', () => {
     const bars = [bar('10:00', 24030, 24045, 24025, 24040), bar('10:15', 24040, 24060, 23990, 24000), bar('10:30', 24000, 24150, 23995, 24140)];
     const g = gradeDecision({ row: row(), now: NIGHT, trade: trade({ exitAt: IST('10:50'), pnl: -2500 }), underlying: 'NIFTY', bars });

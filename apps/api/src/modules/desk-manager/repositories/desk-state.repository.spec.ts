@@ -133,6 +133,17 @@ describe('DeskStateRepository', () => {
     expect(s).toEqual({ sessions: 2, opens: 2, netPnl: 1050, winRate: 0.5, best: ['2026-11-25 NIFTY +1900'], worst: ['2026-11-24 GOLDM -850'] });
   });
 
+  it('round 2: paper-news OPEN grades are kept out of the manager scorecard', async () => {
+    const p = prismaMock();
+    const day = (d: number, h = 5) => new Date(Date.UTC(2026, 10, d, h));
+    p.deskManagerDecision.findMany.mockResolvedValueOnce([
+      { createdAt: day(25), underlying: 'NIFTY', grade: { kind: 'OPEN', pnl: 2000, netPnl: 1900 } },
+      { createdAt: day(25, 6), underlying: 'BANKNIFTY', grade: { kind: 'OPEN', pnl: -3000, netPnl: -3100, bucket: 'paper-news' } },
+    ]);
+    const s = await new DeskStateRepository(p as never).scorecard('owner', 2, NOW);
+    expect(s).toMatchObject({ opens: 1, netPnl: 1900, worst: [] });
+  });
+
   it('scorecard null when nothing is graded', async () => {
     expect(await new DeskStateRepository(prismaMock() as never).scorecard('owner', 5, NOW)).toBeNull();
   });

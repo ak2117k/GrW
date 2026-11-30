@@ -1,7 +1,7 @@
 import { Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import type { Bar15m } from '../../ai-setups/domain/setup-watch';
-import { DESK_GRADE_CRON, DESK_GRADE_LOOKBACK_MS, DeskGradeCron, type DeskGradeMarket } from './desk-grade.cron';
+import { DESK_GRADE_CRON, DESK_GRADE_LOOKBACK_MS, DeskGradeCron, summaryLine, type DeskGradeMarket } from './desk-grade.cron';
 
 const IST = (hhmm: string, day = '2026-11-24') => new Date(`${day}T${hhmm}:00+05:30`);
 const NIGHT = IST('23:45');
@@ -150,5 +150,15 @@ describe('DeskGradeCron', () => {
     await h.cron.grade(NIGHT);
     expect((h.prisma.deskGuardEvent.findMany.mock.calls[0] as unknown[])[0]).toMatchObject({ where: { userId: 'u1', blocked: true, at: { gte: IST('11:00'), lt: IST('11:30') } } });
     expect(h.rows[0].grade).toMatchObject({ kind: 'PAUSE', blocked: 1 });
+  });
+});
+
+describe('summaryLine: paper news-lead OPENs in their own bucket (news engine round 2)', () => {
+  const g = (o: Record<string, unknown>) => ({ kind: 'OPEN', pnl: 0, netPnl: 0, hit: 'NEITHER', mfe: null, mae: null, vsHold60: null, note: '', version: 1, at: '', ...o }) as never;
+  it('the manager OPEN line excludes them; a separate paper-news part counts them (absent when none)', () => {
+    const line = summaryLine({ graded: 2, notReady: 0, failed: 0, grades: [g({ netPnl: 100 }), g({ netPnl: -900, bucket: 'paper-news' })] });
+    expect(line).toContain('(OPEN 1: net ₹100,');
+    expect(line).toContain('paper-news OPEN 1: net ₹-900');
+    expect(summaryLine({ graded: 1, notReady: 0, failed: 0, grades: [g({ netPnl: 100 })] })).not.toContain('paper-news');
   });
 });

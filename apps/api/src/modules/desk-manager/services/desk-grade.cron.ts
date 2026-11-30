@@ -107,6 +107,7 @@ export class DeskGradeCron {
     if (kind === 'OPEN') {
       const pending = await this.prisma.deskManagerPendingEntry.findUnique({ where: { decisionId: row.id } });
       input.pendingStatus = pending?.status ?? null;
+      input.pendingMode = pending?.mode ?? null;
       const tradeId = row.tradeId ?? pending?.tradeId ?? null;
       const orderRowId = row.orderRowId ?? pending?.orderRowId ?? null;
       let trackerId = row.trackerId;
@@ -204,7 +205,10 @@ export class DeskGradeCron {
 /** One line per run: counts by kind, OPEN net ₹ and hits, EXIT points saved. */
 export function summaryLine(r: DeskGradeRunResult): string {
   const by = (k: string) => r.grades.filter((g) => g.kind === k);
-  const opens = by('OPEN');
+  // Paper news-lead OPENs are their own bucket, never the manager's OPEN line.
+  const opens = by('OPEN').filter((g) => g.bucket !== 'paper-news');
+  const news = by('OPEN').filter((g) => g.bucket === 'paper-news');
+  const newsNet = news.reduce((a, g) => a + (g.netPnl ?? 0), 0);
   const net = opens.reduce((a, g) => a + (g.netPnl ?? 0), 0);
   const exits = by('EXIT');
   const saved = exits.reduce((a, g) => a + (g.vsHold60 ?? 0), 0);
@@ -212,6 +216,7 @@ export function summaryLine(r: DeskGradeRunResult): string {
   return (
     `[desk-grade] graded ${r.graded} (OPEN ${opens.length}: net ₹${Math.round(net * 100) / 100}, ${hits('TARGET')} target / ${hits('STOP')} stop; ` +
     `EXIT ${exits.length}: ${Math.round(saved * 100) / 100} pts saved vs hold 60; NO_ACTION ${by('NO_ACTION').length}; PAUSE ${by('PAUSE').length}; OTHER ${by('OTHER').length}); ` +
+    (news.length > 0 ? `paper-news OPEN ${news.length}: net ₹${Math.round(newsNet * 100) / 100}; ` : '') +
     `not ready ${r.notReady}; failed ${r.failed}`
   );
 }

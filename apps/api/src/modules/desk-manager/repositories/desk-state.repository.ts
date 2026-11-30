@@ -150,6 +150,7 @@ export interface TodayDecisionRow {
 /** The grade JSON Task 6 writes on desk_manager_decisions. */
 interface GradeJson {
   kind?: string;
+  bucket?: string;
   pnl?: number | null;
   netPnl?: number | null;
 }
@@ -541,7 +542,8 @@ export class DeskStateRepository {
     const inWindow = graded.filter((r) => keep.has(istYmdOf(r.createdAt)));
     const opens = inWindow
       .map((r) => ({ r, g: r.grade as GradeJson }))
-      .filter(({ g }) => g.kind === 'OPEN' && typeof g.pnl === 'number' && Number.isFinite(g.pnl))
+      // Paper news-lead OPENs are graded in their own bucket and never count in the manager's scorecard.
+      .filter(({ g }) => g.kind === 'OPEN' && g.bucket !== 'paper-news' && typeof g.pnl === 'number' && Number.isFinite(g.pnl))
       .map(({ r, g }) => ({ day: istYmdOf(r.createdAt), underlying: r.underlying ?? '?', net: num(g.netPnl) ?? (g.pnl as number) }));
     const netPnl = Math.round(opens.reduce((s, o) => s + o.net, 0) * 100) / 100;
     const wins = opens.filter((o) => o.net > 0).length;

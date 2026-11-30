@@ -78,6 +78,13 @@ describe('DeskActionsRepository scopes (news engine C1: paper news leads never c
     expect([...(await repo.busyUnderlyings('u', NOW)).keys()]).toEqual(['SENSEX']);
   });
 
+  it('round 2: desk scope makes no extra read (the two pending-entry queries it always made)', async () => {
+    const p = prisma();
+    await new DeskActionsRepository(p as never).busyUnderlyings('u', NOW);
+    expect(p.deskManagerPendingEntry.findMany).toHaveBeenCalledTimes(2);
+    expect(p.tradeTracker.findMany).toHaveBeenCalledTimes(1);
+  });
+
   it('news-paper scope: only the paper news-lead rows (own cap, own one-per-underlying)', async () => {
     const p = prisma();
     const repo = new DeskActionsRepository(p as never);

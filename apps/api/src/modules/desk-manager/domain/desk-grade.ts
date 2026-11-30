@@ -1,7 +1,7 @@
 import { istYmd } from '../../mbm/domain/chain-snapshot';
 import { BAR_15M_MS, type Bar15m } from '../../ai-setups/domain/setup-watch';
 import { segmentFor } from '../../signal-trader/domain/contract-resolver';
-import type { Proposal } from './desk.types';
+import { NEWS_PAPER_MODE, type Proposal } from './desk.types';
 
 /**
  * Nightly grade of one desk-manager decision (plan 2026-11-26 Task 6, spec §5.8). Pure.
@@ -48,6 +48,8 @@ export interface DeskGrade {
   note: string;
   /** PAUSE: automatic entries blocked by the pause while it was in force. */
   blocked?: number;
+  /** 'paper-news': an OPEN on a paper-kind news lead (news engine) — its own bucket, never in the manager's scorecard. */
+  bucket?: 'paper-news';
   version: number;
   at: string;
 }
@@ -85,6 +87,8 @@ export interface GradeInput {
   trade?: GradeTrade | null;
   /** OPEN with a ZONE / BREAKOUT entry: desk_manager_pending_entries.status (null = no pending row). */
   pendingStatus?: string | null;
+  /** OPEN: desk_manager_pending_entries.mode ('paper-news' = a paper news-lead entry; its grade gets that bucket). */
+  pendingMode?: string | null;
   /** The decision's underlying (EXIT rows may carry it only on the OPEN). */
   underlying?: string | null;
   /** The underlying's 15m bars over `barsWindow` (null = not read: see barsError). */
@@ -356,8 +360,10 @@ function gradePause(i: GradeInput): DeskGrade | null {
 /** The decision's grade, or null when it is not ready yet (the next nightly run retries it). Never throws on data. */
 export function gradeDecision(i: GradeInput): DeskGrade | null {
   switch (gradeKindOf(i.row.action)) {
-    case 'OPEN':
-      return gradeOpen(i);
+    case 'OPEN': {
+      const g = gradeOpen(i);
+      return g && i.pendingMode === NEWS_PAPER_MODE ? { ...g, bucket: 'paper-news' } : g;
+    }
     case 'EXIT':
       return gradeExit(i);
     case 'NO_ACTION':

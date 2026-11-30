@@ -279,7 +279,8 @@ export class SentinelExitExecutor {
    * F3: is this exit hard-risk (isHardRiskExit)? Its alarm rule is read from trade_alarms: a HARD_LOSS / HARD_LOSS_FAST
    * alarm on the tracker that is still active (OPEN, or SNOOZED with the snooze run out — what the hard-loss backstop
    * exits on) or that THIS verdict answered (the exit router answers the open alarms with the agent's EXIT before it
-   * executes). Never on a HOLD-list position or a price trigger. Never throws: an unreadable alarm table is not hard
+   * executes), with the same snooze condition, so an owner Hold survives the router's answer.
+   * Never on a HOLD-list position or a price trigger. Never throws: an unreadable alarm table is not hard
    * risk (today's no-cancel, OPEN_ORDER_EXISTS → the owner is told).
    */
   private async hardRiskExit(v: PendingVerdict, trigger: ExitTrigger, cfg: AutoExitConfig, now: Date): Promise<boolean> {
@@ -293,7 +294,9 @@ export class SentinelExitExecutor {
           OR: [
             { status: 'OPEN' },
             { status: 'SNOOZED', OR: [{ snoozedUntil: null }, { snoozedUntil: { lte: now } }] },
-            { answerVerdictId: v.id },
+            // The router answers SNOOZED alarms too (OPEN_STATUSES) and keeps snoozedUntil: an owner Hold still
+            // running is not hard risk even after this verdict answered it (final review 2026-12-01).
+            { answerVerdictId: v.id, OR: [{ snoozedUntil: null }, { snoozedUntil: { lte: now } }] },
           ],
         },
         select: { rule: true },

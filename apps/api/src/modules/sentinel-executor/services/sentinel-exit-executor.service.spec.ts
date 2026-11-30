@@ -11,6 +11,9 @@ import { parseExitDisciplineConfig } from '../../exit-discipline/config';
 import type { GateRecordV1 } from '../../exit-discipline/types';
 import { ExitGateService } from './exit-gate.service';
 import * as opsAlert from '../../../common/utils/ops-alert';
+import { ExitAuthorityRouter } from './exit-authority-router.service';
+import { TradeAlarmsService } from '../../exit-authority/services/trade-alarms.service';
+import { TradeAlarmRepository } from '../../exit-authority/repositories/trade-alarm.repository';
 
 const NOW = new Date('2026-10-12T10:00:00Z');
 const V: PendingVerdict = {
@@ -32,7 +35,7 @@ const posRow = (netqty: string, ltp = '50.25', extra: Record<string, unknown> = 
 const env = (data: unknown) => ({ status: true, data });
 
 /** A trade_alarms row for the harness (F3). Missing fields: tracker t1, status OPEN, no snooze, unanswered. */
-type AlarmFixture = { rule: string; trackerId?: string; status?: string; snoozedUntil?: Date | null; answerVerdictId?: string | null };
+type AlarmFixture = { id?: string; rule: string; trackerId?: string; status?: string; snoozedUntil?: Date | null; answerVerdictId?: string | null };
 type Where = Record<string, unknown>;
 /** A tiny Prisma where evaluator: equality, { in }, { lte }, null, nested OR — enough for the executor's alarm query. */
 function matches(row: Record<string, unknown>, where: Where): boolean {
@@ -2020,6 +2023,47 @@ describe('SentinelExitExecutor — trade agent exit authority (TRADE_AGENT_AUTHO
       const h = harness({ tracker: TRK, authority: { live: true }, alarms: answered, positions: [pos('40'), pos('40'), pos('0')], books: [env([sl()]), slGone, slGone, filled] });
       await expect(run(h, 'AI')).resolves.toEqual({ status: 'FILLED' });
       expect(h.session.cancelOrderClassified).toHaveBeenCalledTimes(1);
+    });
+
+    // Final review 2026-12-01: the router's answerAll answers OPEN *and* SNOOZED alarms (OPEN_STATUSES), so the
+    // owner's Hold (SNOOZED, snoozedUntil in the future) became ANSWERED by this verdict and the answered branch
+    // cancelled the owner's order anyway. The answered branch now carries the same snooze condition.
+    it('a HARD_LOSS alarm this verdict answered while the owner\'s Hold still runs (snoozedUntil > now) → no cancel, OPEN_ORDER_EXISTS', async () => {
+      const held = [{ rule: 'HARD_LOSS', status: 'ANSWERED', answerVerdictId: SV.id, snoozedUntil: new Date(NOW.getTime() + 5 * 60_000) }];
+      const h = harness({ tracker: TRK, authority: { live: true }, alarms: held, positions: [pos('40')], books: [env([sl()])] });
+      await expect(run(h, 'AI')).resolves.toEqual({ status: 'SKIPPED', reason: 'OPEN_ORDER_EXISTS' });
+      expect(h.session.cancelOrderClassified).not.toHaveBeenCalled();
+      expect(h.session.placeOrderClassified).not.toHaveBeenCalled();
+    });
+
+    it('router answerAll over the owner\'s SNOOZED hard-loss alarm, then the executor → no cancel (the Hold survives)', async () => {
+      // One in-memory trade_alarms table shared by the real TradeAlarmRepository (router side) and the executor harness.
+      const store: AlarmFixture[] = [{ id: 'al1', rule: 'HARD_LOSS', status: 'SNOOZED', snoozedUntil: new Date(NOW.getTime() + 5 * 60_000) }];
+      const full = (r: AlarmFixture) => ({
+        userId: 'owner', symbol: SV.symbol, urgency: 'urgent', reason: 'loss past the limit', wouldHave: 'EXIT_NOW HARD_LOSS',
+        deadline: null, severityN: null, sourceRef: null, payload: null, raisedAt: NOW, lastRaisedAt: NOW, answeredAt: null,
+        answer: null, alertedAt: null, alertCount: 1, telegramMessageId: null, trackerId: 't1', answerVerdictId: null, ...r,
+      });
+      const alarmPrisma = {
+        tradeAlarm: {
+          findMany: jest.fn(async (q: { where: Where }) => store.map(full).filter((r) => matches(r as unknown as Record<string, unknown>, q.where))),
+          updateMany: jest.fn(async (q: { where: Where; data: Record<string, unknown> }) => {
+            const hit = store.filter((r) => matches(full(r) as unknown as Record<string, unknown>, q.where));
+            hit.forEach((r) => Object.assign(r, q.data));
+            return { count: hit.length };
+          }),
+        },
+      };
+      const alarms = new TradeAlarmsService(new TradeAlarmRepository(alarmPrisma as never));
+      const supreme = { confirm: jest.fn(async () => ({ decision: 'CONFIRM' as const, reason: 'agreed', latencyMs: 5 })) };
+      const router = new ExitAuthorityRouter({ claim: jest.fn(), update: jest.fn() } as never, { isLive: () => true }, alarms, supreme);
+      await expect(router.route({ ...SV, promptVersion: 'sentinel/v9' }, PROD)).resolves.toEqual({ kind: 'EXECUTE' });
+      expect(store[0]).toEqual(expect.objectContaining({ status: 'ANSWERED', answerVerdictId: SV.id }));
+
+      const h = harness({ tracker: TRK, authority: { live: true }, alarms: store, positions: [pos('40')], books: [env([sl()])] });
+      await expect(run(h, 'AI')).resolves.toEqual({ status: 'SKIPPED', reason: 'OPEN_ORDER_EXISTS' });
+      expect(h.session.cancelOrderClassified).not.toHaveBeenCalled();
+      expect(h.session.placeOrderClassified).not.toHaveBeenCalled();
     });
   });
 });

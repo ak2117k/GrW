@@ -46,6 +46,8 @@ function harness(opts: {
   gate?: { enabled: () => boolean; load: jest.Mock; decide: jest.Mock };
   /** Exit authority ports (absent ⇒ today's 6-arg constructor). */
   authority?: { live: boolean };
+  /** trade_alarms rows prisma.tradeAlarm.findMany answers (F3: the exit's hard-loss alarm); default none. */
+  alarms?: Array<{ rule: string }> | Error;
 } = {}) {
   const calls: string[] = [];
   const queue = <T>(xs: T[] | undefined, dflt: T) => {
@@ -83,6 +85,9 @@ function harness(opts: {
       findFirst: jest.fn(async () => (opts.tick === null
         ? null
         : { tickSize: opts.tick === undefined ? 10 : opts.tick, lotSize: opts.lotSize ?? null })),
+    },
+    tradeAlarm: {
+      findMany: jest.fn(async () => answer(opts.alarms ?? [])),
     },
   };
   const sessions = {
@@ -1826,6 +1831,138 @@ describe('SentinelExitExecutor — trade agent exit authority (TRADE_AGENT_AUTHO
       expect(h.session.cancelOrderClassified).toHaveBeenCalledWith('NORMAL', 'OWN1');
       await flush();
       expect(h.escalation.blockedExit).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('F3 (owner OK 2026-11-30): a hard-risk exit may cancel the owner\'s exit-side resting order under live', () => {
+    // Prod 2026-11-30 GOLDM29DEC26140000CE: 12 exits (HARD_LOSS ×5, SUPREME_EXIT ×7) SKIPPED OPEN_ORDER_EXISTS 09:37–09:48.
+    const SV: PendingVerdict = { ...V, symbol: 'SENSEX26NOV83600PE', reason: 'exit: loss past the limit' };
+    const TRK = { id: 't1', userId: 'owner', status: 'OPEN', kind: 'POSITION', exchange: 'BFO', token: '1171', symbol: 'SENSEX26NOV83600PE', qty: 40 };
+    const pos = (netqty: string) => env([{ tradingsymbol: 'SENSEX26NOV83600PE', symboltoken: '1171', exchange: 'BFO', producttype: 'CARRYFORWARD', netqty, ltp: '453.2' }]);
+    // The owner's exit-side SL-LIMIT (bigger than the position, so the owner path — not the protective scan — takes it).
+    const sl = (x: Record<string, unknown> = {}) => ({
+      orderid: 'SL1', variety: 'STOPLOSS', ordertype: 'STOPLOSS_LIMIT', transactiontype: 'SELL', producttype: 'CARRYFORWARD',
+      quantity: '80', price: '399', triggerprice: '400', status: 'trigger pending', symboltoken: '1171', exchange: 'BFO', ordertag: '', ...x,
+    });
+    // Prod: EXIT_CANCEL_OWNER_ORDERS unset (default ON), AI_AUTO_EXIT_CANCEL_PROTECTIVE=true.
+    const PROD = parseAutoExitConfig({ AI_AUTO_EXIT_ENABLED: 'true', AI_AUTO_EXIT_MODE: 'live', AI_AUTO_EXIT_USER_IDS: 'owner', AI_AUTO_EXIT_CANCEL_PROTECTIVE: 'true' });
+    const slGone = env([sl({ status: 'cancelled' })]);
+    const filled = env([sl({ status: 'cancelled' }), { orderid: 'O1', status: 'complete', symboltoken: '1171', exchange: 'BFO' }]);
+    const HARD = [{ rule: 'HARD_LOSS' }];
+    let alert: jest.SpyInstance;
+    beforeEach(() => { alert = jest.spyOn(opsAlert, 'sendOpsAlert').mockResolvedValue(true); });
+    afterEach(() => alert.mockRestore());
+
+    const run = (h: ReturnType<typeof harness>, trigger: 'AI' | 'MANUAL', v: PendingVerdict = SV) =>
+      trigger === 'AI' ? h.ex.process(v, PROD, NOW) : h.ex.execute('row1', { ...v, id: 'man_t1_1' }, PROD, NOW, 'MANUAL');
+
+    it.each(['AI', 'MANUAL'] as const)('hard-loss %s exit cancels one exit-side owner SL-LIMIT on the same contract, re-reads the book (cancelled), then places the exit', async (trigger) => {
+      const h = harness({ tracker: TRK, authority: { live: true }, alarms: HARD, positions: [pos('40'), pos('40'), pos('0')], books: [env([sl()]), slGone, slGone, filled] });
+      await expect(run(h, trigger)).resolves.toEqual({ status: 'FILLED' });
+      expect(h.session.cancelOrderClassified).toHaveBeenCalledTimes(1);
+      expect(h.session.cancelOrderClassified).toHaveBeenCalledWith('STOPLOSS', 'SL1');
+      const cancel = h.calls.indexOf('cancel:STOPLOSS:SL1');
+      const place = h.calls.findIndex((c) => c.startsWith('place'));
+      expect(h.calls[cancel + 1]).toBe('book');
+      expect(place).toBeGreaterThan(cancel);
+      expect(h.session.placeOrderClassified).toHaveBeenCalledTimes(1);
+      expect(h.session.placeOrderClassified.mock.calls[0][0]).toEqual(expect.objectContaining({ side: 'SELL', quantity: 40, orderType: 'MARKET' }));
+      // The alarm is read for this tracker: an open/snoozed hard-loss alarm, or the one this verdict answered.
+      const q = h.prisma.tradeAlarm.findMany.mock.calls[0] as unknown as [{ where: Record<string, unknown> }];
+      expect(q[0].where).toEqual(expect.objectContaining({ trackerId: 't1', rule: { in: ['HARD_LOSS', 'HARD_LOSS_FAST'] } }));
+      expect(JSON.stringify(q[0].where)).toContain(trigger === 'AI' ? SV.id : 'man_t1_1');
+      await flush();
+      expect(h.escalation.blockedExit).not.toHaveBeenCalled();
+    });
+
+    it('HARD_LOSS_FAST counts as hard risk too', async () => {
+      const h = harness({ tracker: TRK, authority: { live: true }, alarms: [{ rule: 'HARD_LOSS_FAST' }], positions: [pos('40'), pos('40'), pos('0')], books: [env([sl()]), slGone, slGone, filled] });
+      await expect(run(h, 'MANUAL')).resolves.toEqual({ status: 'FILLED' });
+      expect(h.session.cancelOrderClassified).toHaveBeenCalledTimes(1);
+    });
+
+    it('hard-loss exit with an entry-side owner order → OPEN_ORDER_EXISTS, no cancel', async () => {
+      const h = harness({ tracker: TRK, authority: { live: true }, alarms: HARD, positions: [pos('40')], books: [env([sl({ transactiontype: 'BUY' })])] });
+      await expect(run(h, 'MANUAL')).resolves.toEqual({ status: 'SKIPPED', reason: 'OPEN_ORDER_EXISTS' });
+      expect(h.session.cancelOrderClassified).not.toHaveBeenCalled();
+      expect(h.session.placeOrderClassified).not.toHaveBeenCalled();
+      await flush();
+      expect(h.escalation.blockedExit).toHaveBeenCalledTimes(1);
+    });
+
+    it('hard-loss exit with an owner order on another contract → no cancel (the exit goes)', async () => {
+      const other = sl({ orderid: 'OTH', symboltoken: '9999', tradingsymbol: 'SENSEX26NOV83700PE' });
+      const h = harness({ tracker: TRK, authority: { live: true }, alarms: HARD, positions: [pos('40'), pos('0')], books: [env([other]), env([other, { orderid: 'O1', status: 'complete', symboltoken: '1171', exchange: 'BFO' }])] });
+      await expect(run(h, 'MANUAL')).resolves.toEqual({ status: 'FILLED' });
+      expect(h.session.cancelOrderClassified).not.toHaveBeenCalled();
+      expect(h.session.placeOrderClassified).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['AI, alarm FLOOR', 'AI', [{ rule: 'FLOOR' }]],
+      ['AI, alarm LADDER', 'AI', [{ rule: 'LADDER' }]],
+      ['AI, no alarm', 'AI', []],
+      ['MANUAL supreme exit, alarm SUPREME_EXIT', 'MANUAL', [{ rule: 'SUPREME_EXIT' }]],
+    ] as const)('discretionary exit (%s) → OPEN_ORDER_EXISTS, no cancel (unchanged)', async (_n, trigger, alarms) => {
+      const h = harness({ tracker: TRK, authority: { live: true }, alarms: [...alarms], positions: [pos('40')], books: [env([sl()])] });
+      await expect(run(h, trigger)).resolves.toEqual({ status: 'SKIPPED', reason: 'OPEN_ORDER_EXISTS' });
+      expect(h.session.cancelOrderClassified).not.toHaveBeenCalled();
+      expect(h.session.placeOrderClassified).not.toHaveBeenCalled();
+    });
+
+    it('an unreadable alarm table → not hard risk (fail closed to today\'s no-cancel), OPEN_ORDER_EXISTS', async () => {
+      const h = harness({ tracker: TRK, authority: { live: true }, alarms: new Error('db down'), positions: [pos('40')], books: [env([sl()])] });
+      await expect(run(h, 'MANUAL')).resolves.toEqual({ status: 'SKIPPED', reason: 'OPEN_ORDER_EXISTS' });
+      expect(h.session.cancelOrderClassified).not.toHaveBeenCalled();
+    });
+
+    it('a price-trigger exit is never hard risk, even with a hard-loss alarm open', async () => {
+      const h = harness({ tracker: TRK, authority: { live: true }, alarms: HARD, positions: [pos('40')], books: [env([sl()])] });
+      await expect(h.ex.execute('row1', { ...SV, id: 'trg_x' }, PROD, NOW, 'PRICE_TRIGGER')).resolves.toEqual({ status: 'SKIPPED', reason: 'OPEN_ORDER_EXISTS' });
+      expect(h.session.cancelOrderClassified).not.toHaveBeenCalled();
+    });
+
+    it('HOLD-list position: a hard-loss exit still cancels nothing', async () => {
+      const held = { ...PROD, hold: ['SENSEX26NOV83600PE'] };
+      const h = harness({ tracker: TRK, authority: { live: true }, alarms: HARD, positions: [pos('40')], books: [env([sl({ quantity: '40' })])] });
+      await expect(h.ex.execute('row1', { ...SV, id: 'man_t1_1' }, held, NOW, 'MANUAL')).resolves.toEqual({ status: 'SKIPPED', reason: 'OPEN_ORDER_EXISTS' });
+      expect(h.session.cancelOrderClassified).not.toHaveBeenCalled();
+    });
+
+    it('cancel never shows as cancelled in the book → OWNER_ORDER_CANCEL_FAILED, no exit sent', async () => {
+      const h = harness({ tracker: TRK, authority: { live: true }, alarms: HARD, positions: [pos('40')], books: [env([sl()])] });
+      await expect(run(h, 'MANUAL')).resolves.toEqual({ status: 'SKIPPED', reason: 'OWNER_ORDER_CANCEL_FAILED' });
+      expect(h.session.cancelOrderClassified).toHaveBeenCalledTimes(1);
+      expect(h.session.placeOrderClassified).not.toHaveBeenCalled();
+    });
+
+    it('5 blocked attempts on one tracker within 10 min → escalateBlocked sends 1 owner message (another tracker still gets its own)', async () => {
+      const h = harness({ tracker: TRK, authority: { live: true }, positions: [pos('40')], books: [env([sl()])] });
+      for (let n = 1; n <= 5; n++) {
+        await expect(h.ex.execute(`row${n}`, { ...SV, id: `cm9verdict00000000000000${n}` }, PROD, NOW, 'AI')).resolves.toEqual({ status: 'SKIPPED', reason: 'OPEN_ORDER_EXISTS' });
+      }
+      await flush();
+      expect(h.escalation.blockedExit).toHaveBeenCalledTimes(1);
+      await h.ex.execute('row9', { ...SV, id: 'cm9verdict000000000000009', trackerId: 't2' }, PROD, NOW, 'AI');
+      await flush();
+      expect(h.escalation.blockedExit).toHaveBeenCalledTimes(2);
+    });
+
+    it('a blocked tracker is told again once 10 min have passed', async () => {
+      const h = harness({ tracker: TRK, authority: { live: true }, positions: [pos('40')], books: [env([sl()])] });
+      const t0 = Date.now();
+      const clock = jest.spyOn(Date, 'now').mockReturnValue(t0);
+      try {
+        await h.ex.execute('row1', { ...SV, id: 'cm9verdict000000000000001' }, PROD, NOW, 'AI');
+        clock.mockReturnValue(t0 + 9 * 60_000);
+        await h.ex.execute('row2', { ...SV, id: 'cm9verdict000000000000002' }, PROD, NOW, 'AI');
+        clock.mockReturnValue(t0 + 10 * 60_000 + 1);
+        await h.ex.execute('row3', { ...SV, id: 'cm9verdict000000000000003' }, PROD, NOW, 'AI');
+      } finally {
+        clock.mockRestore();
+      }
+      await flush();
+      expect(h.escalation.blockedExit).toHaveBeenCalledTimes(2);
     });
   });
 });

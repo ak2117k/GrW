@@ -2,6 +2,7 @@
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { AUTHORITY_STATE, OWNER_ESCALATION, type AuthorityStatePort, type OwnerEscalationPort } from '../../exit-authority/exit-authority.tokens';
 import { isPaperTrackerId } from '../domain/exit-authority';
+import { HARD_RISK_ALARM_RULES, isHardRiskExit } from '../domain/hard-risk-exit';
 import { sendOpsAlert } from '../../../common/utils/ops-alert';
 import { ExitFailureAlerts, exitFailStreakFrom, scrubBrokerMessage } from '../domain/exit-failure-alert';
 import { PrismaService } from '../../../common/prisma/prisma.service';
@@ -100,6 +101,8 @@ export interface FloorStopSyncConfig { limitTicks: number; modifyMinSec: number;
 /** An exit waits at most this long for a floor-stop change in flight on its position (then goes anyway). */
 export const STOP_IDLE_WAIT_MS = 20_000;
 const STOP_IDLE_POLL_MS = 250;
+/** F3: one blocked-exit (OPEN_ORDER_EXISTS) owner message per tracker per 10 min. */
+export const BLOCKED_ALERT_COOLDOWN_MS = 10 * 60_000;
 /** Spacing between two floor-stop writes in one pass (Angel: ≤ 10 req/s overall). */
 const STOP_WRITE_SPACING_MS = 250;
 
@@ -246,6 +249,8 @@ export class SentinelExitExecutor {
   private readonly ceilingBlockWarned = new Set<string>();
   /** Exit authority: execution rows whose OPEN_ORDER_EXISTS block already went to the owner (once per row; bounded). */
   private readonly blockedEscalated = new Set<string>();
+  /** F3: trackerId → wall-clock ms of its last blocked-exit owner message (one per tracker per BLOCKED_ALERT_COOLDOWN_MS; bounded). */
+  private readonly blockedAlertedAt = new Map<string, number>();
 
   constructor(
     private readonly repo: AiExitExecutionRepository,
@@ -268,6 +273,41 @@ export class SentinelExitExecutor {
     } catch {
       return false;
     }
+  }
+
+  /**
+   * F3: is this exit hard-risk (isHardRiskExit)? Its alarm rule is read from trade_alarms: a HARD_LOSS / HARD_LOSS_FAST
+   * alarm on the tracker that is still active (OPEN, or SNOOZED with the snooze run out — what the hard-loss backstop
+   * exits on) or that THIS verdict answered (the exit router answers the open alarms with the agent's EXIT before it
+   * executes). Never on a HOLD-list position or a price trigger. Never throws: an unreadable alarm table is not hard
+   * risk (today's no-cancel, OPEN_ORDER_EXISTS → the owner is told).
+   */
+  private async hardRiskExit(v: PendingVerdict, trigger: ExitTrigger, cfg: AutoExitConfig, now: Date): Promise<boolean> {
+    if (trigger === 'PRICE_TRIGGER' || isHeld(cfg.hold, { id: v.trackerId, symbol: v.symbol })) return false;
+    let alarmRule: string | null = null;
+    try {
+      const rows = (await this.prisma.tradeAlarm.findMany({
+        where: {
+          trackerId: v.trackerId,
+          rule: { in: [...HARD_RISK_ALARM_RULES] },
+          OR: [
+            { status: 'OPEN' },
+            { status: 'SNOOZED', OR: [{ snoozedUntil: null }, { snoozedUntil: { lte: now } }] },
+            { answerVerdictId: v.id },
+          ],
+        },
+        select: { rule: true },
+        take: 1,
+      })) as Array<{ rule: string }>;
+      alarmRule = rows[0]?.rule ?? null;
+    } catch (err) {
+      this.logger.warn(`[ai-exit] alarms of ${v.symbol} (${v.trackerId}) unreadable — not treated as hard risk: ${errText(err)}`);
+    }
+    const hard = isHardRiskExit({ promptVersion: v.promptVersion ?? null, reason: v.reason, trigger, alarmRule });
+    if (hard) {
+      this.logger.warn(`[ai-exit] hard-risk exit (${alarmRule ?? 'rule stamp'}) on ${v.symbol} — may cancel the owner's exit-side order (owner OK 2026-11-30) — verdict ${v.id}`);
+    }
+    return hard;
   }
 
   async process(v: PendingVerdict, cfg: AutoExitConfig, now: Date = new Date()): Promise<AiExitOutcome> {
@@ -314,8 +354,12 @@ export class SentinelExitExecutor {
     // exit — AI, price trigger, and MANUAL without ownerInitiated (backstops, supreme exits, the desk manager's direct
     // fallback) — ignores EXIT_CANCEL_OWNER_ORDERS and AI_AUTO_EXIT_CANCEL_PROTECTIVE, so OPEN_ORDER_EXISTS goes to the
     // owner (blockedExit). Off ⇒ unchanged for every caller.
+    // F3 (owner OK 2026-11-30): a HARD-RISK exit (alarm rule HARD_LOSS / HARD_LOSS_FAST: a hard money limit is already
+    // breached) keeps both switches, so it cancels the owner's EXIT-SIDE order on the same contract (the exit-side-only
+    // filters of domain/owner-orders.ts unchanged; a HOLD-list position never cancels).
     const ownerAction = trigger === 'MANUAL' && ownerInitiated;
-    if (!ownerAction && (cfg.cancelOwnerOrders === true || cfg.cancelProtective) && this.authorityLive(v.trackerId)) {
+    if (!ownerAction && (cfg.cancelOwnerOrders === true || cfg.cancelProtective) && this.authorityLive(v.trackerId)
+      && !(await this.hardRiskExit(v, trigger, cfg, now))) {
       cfg = { ...cfg, cancelOwnerOrders: false, cancelProtective: false };
     }
 
@@ -500,13 +544,23 @@ export class SentinelExitExecutor {
 
   /**
    * TRADE_AGENT_AUTHORITY=live, spec §4.5b: a confirmed exit refused OPEN_ORDER_EXISTS goes to the owner at once
-   * (Telegram Exit / Hold) — the owner's order is never cancelled for them. Once per execution row; never awaited,
-   * never throws (an alert problem cannot change the attempt's outcome).
+   * (Telegram Exit / Hold) — the owner's order is never cancelled for them. Once per execution row, and (F3, prod
+   * 2026-11-30: 12 alerts in 11 min on one GOLDM position) at most once per tracker per BLOCKED_ALERT_COOLDOWN_MS;
+   * never awaited, never throws (an alert problem cannot change the attempt's outcome).
    */
   private escalateBlocked(id: string, v: PendingVerdict, detail: string | undefined): void {
     if (!this.escalation || this.blockedEscalated.has(id)) return;
     this.blockedEscalated.add(id);
     if (this.blockedEscalated.size > 1_000) this.blockedEscalated.delete(this.blockedEscalated.values().next().value as string);
+    const nowMs = Date.now();
+    const last = this.blockedAlertedAt.get(v.trackerId);
+    if (last !== undefined && nowMs - last < BLOCKED_ALERT_COOLDOWN_MS) {
+      this.logger.warn(`[ai-exit] blocked exit on ${v.symbol} (execution ${id}): owner already told ${Math.round((nowMs - last) / 1000)} s ago — not re-sent`);
+      return;
+    }
+    this.blockedAlertedAt.delete(v.trackerId);
+    this.blockedAlertedAt.set(v.trackerId, nowMs);
+    if (this.blockedAlertedAt.size > 1_000) this.blockedAlertedAt.delete(this.blockedAlertedAt.keys().next().value as string);
     const escalation = this.escalation;
     void Promise.resolve()
       .then(() => escalation.blockedExit({

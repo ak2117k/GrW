@@ -344,6 +344,102 @@ const signalClassified: HealthContract = {
   },
 };
 
+// ---------------------------------------------------------------- outcome contracts (M0 F10, 2026-11-30)
+// Correct code that silently does nothing: the re-entry watcher signalled every session from 11-23 and opened 0 trades
+// for 6 sessions, unnoticed. These contracts watch OUTCOMES (entries per signal, blocks per underlying), not liveness.
+
+/** RED when an IST session has more than this many re-entry SIGNAL decisions and no entry. */
+export const REENTRY_SIGNALS_MAX_WITHOUT_ENTRY = 10;
+/** AMBER (DATA severity: digest, not a page) when one underlying collects more than this many limit_hit rows in a session. */
+export const GATE_BLOCKS_MAX_PER_UNDERLYING = 20;
+
+const REENTRY_FILES = [
+  'apps/api/src/modules/reentry-watch/reentry-watch.service.ts',
+  'apps/api/src/modules/reentry-watch/domain/reentry-rules.ts',
+  'apps/api/src/modules/trade-sentinel/services/entry-judge.service.ts',
+];
+
+/**
+ * Re-entry signals that never become entries. "Entry" = a reentry_watch_decisions row of the session with trade_id
+ * (paper/live trade) or signal_order_id (live broker order) set. Brief severity RED → TRADING (paged at once).
+ */
+const reentrySignalsNoEntries: HealthContract = {
+  id: 'trading.reentry-signals-no-entries',
+  module: 'reentry-watch',
+  files: REENTRY_FILES,
+  purpose: `an IST session with > ${REENTRY_SIGNALS_MAX_WITHOUT_ENTRY} re-entry SIGNAL decisions opens at least one entry (trade_id or signal_order_id set)`,
+  when: 'any-venue',
+  severity: 'TRADING',
+  realertMin: REALERT_MIN.TRADING,
+  repairs: [],
+  async probe({ prisma, now }: ProbeDeps) {
+    const day = istYmd(now);
+    const from = istMidnight(day);
+    const rows = await prisma.$queryRaw<Array<{ signals: unknown; entries: unknown; underlyings: unknown; lastSignalAt: unknown }>>`
+      /* ops:reentry-signals */
+      SELECT count(*) FILTER (WHERE action = 'SIGNAL') AS signals,
+             count(*) FILTER (WHERE trade_id IS NOT NULL OR signal_order_id IS NOT NULL) AS entries,
+             count(DISTINCT underlying) FILTER (WHERE action = 'SIGNAL') AS underlyings,
+             max(at) FILTER (WHERE action = 'SIGNAL') AS "lastSignalAt"
+      FROM "reentry_watch_decisions" WHERE at >= ${from} AND at <= ${now}`;
+    const signals = asNum(rows[0]?.signals);
+    const entries = asNum(rows[0]?.entries);
+    const numbers = {
+      session: day,
+      signals,
+      entries,
+      underlyings: asNum(rows[0]?.underlyings),
+      lastSignalAt: iso(asDate(rows[0]?.lastSignalAt)),
+      maxSignalsWithoutEntry: REENTRY_SIGNALS_MAX_WITHOUT_ENTRY,
+    };
+    if (signals > REENTRY_SIGNALS_MAX_WITHOUT_ENTRY && entries === 0) {
+      return red(numbers, `${signals} re-entry SIGNALs on ${numbers.underlyings} underlying(s) this session and 0 entries — every signal is being refused`);
+    }
+    return green(numbers, `${signals} re-entry SIGNAL(s), ${entries} entr${entries === 1 ? 'y' : 'ies'} this session`);
+  },
+};
+
+/**
+ * One underlying blocked by a re-entry limit (limit_hit set: MAX_PER_DAY, RISK_OVER_LIMIT, JUDGE …) again and again in a
+ * session: the gate, not the market, is deciding. Brief severity AMBER → DATA (digest, 120-min re-alert).
+ */
+const gateBlocksHigh: HealthContract = {
+  id: 'trading.gate-blocks-high',
+  module: 'reentry-watch',
+  files: REENTRY_FILES,
+  purpose: `no underlying collects more than ${GATE_BLOCKS_MAX_PER_UNDERLYING} limit_hit re-entry decisions in one IST session`,
+  when: 'any-venue',
+  severity: 'DATA',
+  realertMin: REALERT_MIN.DATA,
+  repairs: [],
+  async probe({ prisma, now }: ProbeDeps) {
+    const day = istYmd(now);
+    const from = istMidnight(day);
+    const rows = await prisma.$queryRaw<Array<{ underlying: unknown; blocks: unknown; limits: unknown }>>`
+      /* ops:gate-blocks */
+      SELECT underlying, count(*) AS blocks, string_agg(DISTINCT limit_hit, ',') AS limits
+      FROM "reentry_watch_decisions" WHERE at >= ${from} AND at <= ${now} AND limit_hit IS NOT NULL
+      GROUP BY underlying ORDER BY count(*) DESC`;
+    const all = rows
+      .map((r) => ({ underlying: String(r.underlying), blocks: asNum(r.blocks), limits: r.limits == null ? '' : String(r.limits) }))
+      .sort((a, b) => b.blocks - a.blocks);
+    const heavy = all.filter((r) => r.blocks > GATE_BLOCKS_MAX_PER_UNDERLYING);
+    const numbers = {
+      session: day,
+      underlyingsBlocked: all.length,
+      totalBlocks: all.reduce((s, r) => s + r.blocks, 0),
+      worstUnderlying: all[0]?.underlying ?? null,
+      worstBlocks: all[0]?.blocks ?? 0,
+      heavy: heavy.length,
+      heavyNames: heavy.map((h) => `${h.underlying} ${h.blocks} (${h.limits})`).join(', ') || null,
+      maxPerUnderlying: GATE_BLOCKS_MAX_PER_UNDERLYING,
+    };
+    return heavy.length === 0
+      ? green(numbers, `${numbers.totalBlocks} limit_hit decision(s) this session; none over ${GATE_BLOCKS_MAX_PER_UNDERLYING} on one underlying`)
+      : red(numbers, `gate blocking heavily this session (> ${GATE_BLOCKS_MAX_PER_UNDERLYING} limit_hit rows): ${numbers.heavyNames}`);
+  },
+};
+
 /** The TRADING freshness contracts (last run / look / post age) get the boot grace; the rest are judged at once. */
 export const TRADING_CONTRACTS: HealthContract[] = [
   withBootGrace(deskRunRecent),
@@ -354,4 +450,6 @@ export const TRADING_CONTRACTS: HealthContract[] = [
   exitStuck,
   withBootGrace(telegramFresh),
   signalClassified,
+  reentrySignalsNoEntries,
+  gateBlocksHigh,
 ];

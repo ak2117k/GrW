@@ -54,6 +54,27 @@ const WEEKDAYS = [1, 2, 3, 4, 5];
 /** A Mon–Fri 08:00 job over the 30-day learning window, last run Friday 11-27. */
 const weekdayDaily = (name: string): Rows => datesFrom('2026-11-02', 26, WEEKDAYS).map((d) => jobSlot(name, `${d}T08:00:30`));
 
+/**
+ * candles_1m rows of one line: a bar per minute from `startIst` (IST wall clock), one per close.
+ * `name` is set only for MCX rows (the MCX query joins the instrument name; index names come from the token).
+ */
+const lineBars = (exchange: string, token: string, startIst: string, closes: number[], name?: string): Rows =>
+  closes.map((close, i) => ({
+    exchange,
+    token,
+    ...(name ? { name } : {}),
+    ts: new Date(ist(startIst).getTime() + i * 60_000),
+    close,
+  }));
+/** n closes that move every minute. */
+const moving = (n: number, base = 100) => Array.from({ length: n }, (_, i) => base + (i % 2 === 0 ? i : -i) * 0.05);
+const flat = (n: number, at = 25971.55) => Array.from({ length: n }, () => at);
+const IDX = (name: 'NIFTY' | 'BANKNIFTY' | 'FINNIFTY' | 'SENSEX') => INDEX_UNDERLYINGS[name];
+/** Every pinned index line moving 10:30–10:59 IST (30 bars). */
+const indexMoving = (startIst = '2026-12-02T10:30:00', n = 30): Rows =>
+  PINNED_INDEX_NAMES.flatMap((nm) => lineBars(IDX(nm).exchange, IDX(nm).token, startIst, moving(n, 1000 + nm.length)));
+const GOLD_FUT = '495213';
+
 /** Rows each tagged query returns, per scenario. */
 const FIXTURES: Record<string, Record<Scenario, Rows>> = {
   'candles-1m-index': { fresh: [{ last: ago(4) }], stale: [{ last: ago(20) }] },
@@ -146,6 +167,27 @@ const FIXTURES: Record<string, Record<Scenario, Rows>> = {
   'telegram-outbox': {
     fresh: [{ total: BigInt(10), failed: BigInt(0), lastFailedAt: null, lastError: null }],
     stale: [{ total: BigInt(10), failed: BigInt(2), lastFailedAt: ago(30), lastError: 'ETIMEDOUT' }],
+  },
+  // F10 outcome contracts
+  'reentry-signals': {
+    fresh: [{ signals: BigInt(14), entries: BigInt(1), underlyings: BigInt(3), lastSignalAt: ago(5) }],
+    stale: [{ signals: BigInt(14), entries: BigInt(0), underlyings: BigInt(3), lastSignalAt: ago(5) }],
+  },
+  'gate-blocks': {
+    fresh: [{ underlying: 'GOLD', blocks: BigInt(20), limits: 'JUDGE' }, { underlying: 'NIFTY', blocks: BigInt(3), limits: 'MAX_PER_DAY' }],
+    stale: [{ underlying: 'GOLD', blocks: BigInt(21), limits: 'JUDGE,MAX_PER_DAY' }, { underlying: 'NIFTY', blocks: BigInt(3), limits: 'MAX_PER_DAY' }],
+  },
+  'flat-feed-index': {
+    fresh: indexMoving(),
+    // NIFTY's closes identical 10:50–10:59 IST (10 consecutive minutes, continuous session)
+    stale: [
+      ...indexMoving().filter((r) => r.token !== IDX('NIFTY').token),
+      ...lineBars(IDX('NIFTY').exchange, IDX('NIFTY').token, '2026-12-02T10:30:00', [...moving(20, 25900), ...flat(10)]),
+    ],
+  },
+  'flat-feed-mcx': {
+    fresh: lineBars('MCX', GOLD_FUT, '2026-12-02T10:30:00', moving(30, 131000), 'GOLD'),
+    stale: lineBars('MCX', GOLD_FUT, '2026-12-02T10:30:00', moving(30, 131000), 'GOLD'),
   },
 };
 
@@ -240,6 +282,9 @@ describe('HEALTH_CONTRACTS registry', () => {
       'trading.exit-daily-cap-skips',
       'infra.telegram-outbox-delivered',
       'infra.holiday-calendar-present',
+      'trading.reentry-signals-no-entries',
+      'trading.gate-blocks-high',
+      'data.flat-feed-continuous',
     ];
     for (const id of required) expect(ids).toContain(id);
   });
@@ -669,6 +714,125 @@ describe('probe edge cases', () => {
       expect(lists.length).toBe(4);
       for (const l of lists) expect(l).toEqual([...AI_SKIP_ERROR_CLASSES]);
     }
+  });
+});
+
+describe('F10 outcome contracts', () => {
+  const reentry = () => byId('trading.reentry-signals-no-entries');
+  const gate = () => byId('trading.gate-blocks-high');
+  const flatFeed = () => byId('data.flat-feed-continuous');
+  const signalsRow = (signals: number, entries: number) => [{ signals: BigInt(signals), entries: BigInt(entries), underlyings: BigInt(2), lastSignalAt: ago(5) }];
+
+  it('severities: signals-without-entries RED → TRADING, gate blocks AMBER → DATA, flat feed RED → TRADING; judged while a venue is open', () => {
+    expect({ s: reentry().severity, w: reentry().when }).toEqual({ s: 'TRADING', w: 'any-venue' });
+    expect({ s: gate().severity, w: gate().when }).toEqual({ s: 'DATA', w: 'any-venue' });
+    expect({ s: flatFeed().severity, w: flatFeed().when }).toEqual({ s: 'TRADING', w: 'any-venue' });
+  });
+
+  it('reentry-signals-no-entries: > 10 SIGNALs and 0 entries fires; exactly 10, or any entry, does not', async () => {
+    const at = (s: number, e: number) => reentry().probe(deps('fresh', [], NOW, { 'reentry-signals': signalsRow(s, e) }));
+    const fired = await at(11, 0);
+    expect(fired.status).toBe('RED');
+    expect(fired.numbers).toMatchObject({ signals: 11, entries: 0, session: '2026-12-02' });
+    expect(fired.note).toMatch(/11 re-entry SIGNAL/);
+    expect((await at(10, 0)).status).toBe('GREEN');
+    expect((await at(40, 1)).status).toBe('GREEN');
+    expect((await at(0, 0)).status).toBe('GREEN');
+  });
+
+  it('reentry-signals-no-entries counts the IST session (from IST midnight) and entries by trade_id or signal_order_id', async () => {
+    const seen: string[] = [];
+    const d = deps('fresh', seen);
+    await reentry().probe(d);
+    expect(seen[0]).toMatch(/reentry_watch_decisions/);
+    expect(seen[0]).toMatch(/action = 'SIGNAL'/);
+    expect(seen[0]).toMatch(/trade_id IS NOT NULL OR signal_order_id IS NOT NULL/);
+    const params = (d.prisma as unknown as { $queryRaw: jest.Mock }).$queryRaw.mock.calls[0].slice(1);
+    expect(params).toContainEqual(ist('2026-12-02T00:00:00'));
+  });
+
+  it('gate-blocks-high: > 20 limit_hit rows on ONE underlying fires and names it; 20, or many spread thin, does not', async () => {
+    const r = await gate().probe(deps('stale'));
+    expect(r.status).toBe('RED');
+    expect(r.numbers).toMatchObject({ worstUnderlying: 'GOLD', worstBlocks: 21, heavy: 1 });
+    expect(r.note).toMatch(/GOLD 21/);
+    expect((await gate().probe(deps('fresh'))).status).toBe('GREEN'); // GOLD exactly 20
+    const thin = [
+      { underlying: 'GOLD', blocks: BigInt(15), limits: 'JUDGE' },
+      { underlying: 'SILVER', blocks: BigInt(15), limits: 'JUDGE' },
+    ];
+    expect((await gate().probe(deps('fresh', [], NOW, { 'gate-blocks': thin }))).status).toBe('GREEN');
+    expect((await gate().probe(deps('fresh', [], NOW, { 'gate-blocks': [] }))).status).toBe('GREEN');
+  });
+
+  it('gate-blocks-high reads only limit_hit rows of the session, per underlying', async () => {
+    const seen: string[] = [];
+    await gate().probe(deps('fresh', seen));
+    expect(seen[0]).toMatch(/limit_hit IS NOT NULL/);
+    expect(seen[0]).toMatch(/GROUP BY underlying/);
+  });
+
+  describe('data.flat-feed-continuous', () => {
+    const nifty = IDX('NIFTY');
+    const others = (startIst: string, n: number) => indexMoving(startIst, n).filter((r) => r.token !== nifty.token);
+    const probeAt = (now: Date, index: Rows, mcx: Rows = []) =>
+      flatFeed().probe(deps('fresh', [], now, { 'flat-feed-index': index, 'flat-feed-mcx': mcx }));
+
+    it('fires on 10 identical consecutive closes, not on 9', async () => {
+      const ten = await probeAt(NOW, [...others('2026-12-02T10:30:00', 30), ...lineBars(nifty.exchange, nifty.token, '2026-12-02T10:30:00', [...moving(20, 25900), ...flat(10)])]);
+      expect(ten.status).toBe('RED');
+      expect(ten.numbers).toMatchObject({ flatLines: 1, worstLine: 'NIFTY', worstBars: 10 });
+      expect(ten.note).toMatch(/NIFTY/);
+      const nine = await probeAt(NOW, [...others('2026-12-02T10:30:00', 30), ...lineBars(nifty.exchange, nifty.token, '2026-12-02T10:30:00', [...moving(21, 25900), ...flat(9)])]);
+      expect(nine.status).toBe('GREEN');
+    });
+
+    it('the NSE closing auction 15:15–15:29 frozen print does NOT fire', async () => {
+      // 11-30: NIFTY flat at 25971.55 from 15:15 to 15:29; MCX still open at 15:31.
+      const index = [
+        ...others('2026-12-02T15:00:00', 30),
+        ...lineBars(nifty.exchange, nifty.token, '2026-12-02T15:00:00', [...moving(15, 25900), ...flat(15)]),
+      ];
+      const r = await probeAt(ist('2026-12-02T15:31:00'), index, lineBars('MCX', GOLD_FUT, '2026-12-02T15:01:00', moving(30, 131000), 'GOLD'));
+      expect(r.status).toBe('GREEN');
+    });
+
+    it('a flat run that starts before 15:15 counts only its continuous-session part', async () => {
+      // flat 15:10–15:29: 5 continuous minutes + the auction → GREEN
+      const r = await probeAt(ist('2026-12-02T15:31:00'), lineBars(nifty.exchange, nifty.token, '2026-12-02T15:00:00', [...moving(10, 25900), ...flat(20)]));
+      expect(r.status).toBe('GREEN');
+      // flat 15:05–15:14: 10 continuous minutes → RED
+      const r2 = await probeAt(ist('2026-12-02T15:20:00'), lineBars(nifty.exchange, nifty.token, '2026-12-02T14:55:00', [...moving(10, 25900), ...flat(10), ...moving(5, 26000)]));
+      expect(r2.status).toBe('RED');
+    });
+
+    it('the post-close tail (15:30 onwards) does not fire', async () => {
+      const r = await probeAt(ist('2026-12-02T15:50:00'), lineBars(nifty.exchange, nifty.token, '2026-12-02T15:30:00', flat(20)));
+      expect(r.status).toBe('GREEN');
+    });
+
+    it('MCX keeps its venue hours: a flat GOLD 15:15–15:24 fires, and so does a flat evening', async () => {
+      const day = await probeAt(ist('2026-12-02T15:26:00'), [], lineBars('MCX', GOLD_FUT, '2026-12-02T15:00:00', [...moving(15, 131000), ...flat(10, 131250)], 'GOLD'));
+      expect(day.status).toBe('RED');
+      expect(day.numbers).toMatchObject({ worstLine: 'GOLD' });
+      const evening = await probeAt(ist('2026-12-02T21:11:00'), [], lineBars('MCX', GOLD_FUT, '2026-12-02T20:50:00', [...moving(11, 131000), ...flat(10, 131250)], 'GOLD'));
+      expect(evening.status).toBe('RED');
+    });
+
+    it('a missing minute breaks the run (staleness is the freshness contract’s job)', async () => {
+      const a = lineBars(nifty.exchange, nifty.token, '2026-12-02T10:40:00', flat(5));
+      const b = lineBars(nifty.exchange, nifty.token, '2026-12-02T10:46:00', flat(5));
+      expect((await probeAt(ist('2026-12-02T10:52:00'), [...a, ...b])).status).toBe('GREEN');
+    });
+
+    it('reads only the pinned index tokens and the near-month MCX line futures', async () => {
+      const seen: string[] = [];
+      await flatFeed().probe(deps('fresh', seen));
+      expect(seen).toHaveLength(2);
+      const mcx = seen.find((s) => /ops:flat-feed-mcx/.test(s)) ?? '';
+      expect(mcx).toMatch(/DISTINCT ON \(i\.name\)/);
+      expect(mcx).toMatch(/ORDER BY i\.name, i\.expiry/);
+    });
   });
 });
 

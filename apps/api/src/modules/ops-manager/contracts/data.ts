@@ -9,7 +9,7 @@ import { liveSessionClock } from '../../trade-sentinel/overnight/overnight-calen
 import { newsEngineModeFrom } from '../../news-engine/domain/news-engine.types';
 import type { HealthContract, ProbeDeps, ProbeResult } from '../domain/ops.types';
 import { DAY_MS, HOUR_MS, MIN_MS, REALERT_MIN, ageMin, asDate, asNum, green, iso, red, rerunJobId, withBootGrace } from './probe-kit';
-import { istMidnight, istYmd, lastDueTradingDay, minutesSinceOpen } from './window';
+import { istMidnight, istMinutes, istYmd, lastDueTradingDay, minutesSinceOpen } from './window';
 
 /** Index lines the hub pins for the whole session (always subscribed, not on demand). */
 export const PINNED_INDEX_NAMES = ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'SENSEX'] as const;
@@ -452,6 +452,125 @@ const newsEngineGrades: HealthContract = {
   },
 };
 
+// ---------------------------------------------------------------- flat feed (M0 F10, 2026-11-30)
+
+/** RED when a pinned line's 1m closes are identical for at least this many consecutive minutes in the continuous session. */
+export const FLAT_FEED_MIN_BARS = 10;
+/** How far back the flat-feed probe reads (bounded scan of candles_1m by ts). */
+export const FLAT_FEED_LOOKBACK_MIN = 30;
+/** NSE/BSE continuous trading ends here (IST minutes); 15:15–15:29 is the closing auction (frozen index / F&O-stock prints). */
+export const NSE_CONTINUOUS_END_MIN = 15 * 60 + 15;
+
+type FlatBar = { exchange: string; token: string; name?: unknown; ts: unknown; close: unknown };
+
+/** Is a bar starting at `ts` inside `venue`'s continuous session? NSE/BSE: open and before 15:15; MCX: venue hours. */
+export function inContinuousSession(venue: Venue, ts: Date, clock = liveSessionClock()): boolean {
+  if (!clock.isOpen(venue, ts)) return false;
+  return venue === 'MCX' || istMinutes(ts) < NSE_CONTINUOUS_END_MIN;
+}
+
+/**
+ * Longest run of identical closes over consecutive minute bars of one line, counting only continuous-session bars.
+ * A bar outside the continuous session (auction, post-close) or a missing minute ends the run.
+ */
+export function longestFlatRun(venue: Venue, bars: ReadonlyArray<{ ts: Date; close: number }>): { bars: number; close: number | null; from: Date | null } {
+  const clock = liveSessionClock();
+  let best = { bars: 0, close: null as number | null, from: null as Date | null };
+  let run = 0;
+  let runFrom: Date | null = null;
+  let prev: { ts: Date; close: number } | null = null;
+  for (const b of bars) {
+    if (!inContinuousSession(venue, b.ts, clock)) {
+      run = 0;
+      prev = null;
+      continue;
+    }
+    const continues = prev !== null && b.ts.getTime() - prev.ts.getTime() === MIN_MS && b.close === prev.close;
+    if (continues) run++;
+    else {
+      run = 1;
+      runFrom = b.ts;
+    }
+    if (run > best.bars) best = { bars: run, close: b.close, from: runFrom };
+    prev = b;
+  }
+  return best;
+}
+
+const flatFeed: HealthContract = {
+  id: 'data.flat-feed-continuous',
+  module: 'market-hub',
+  files: [...CANDLE_FILES, 'apps/api/src/modules/market-hub/quote-poller.ts', 'apps/api/src/modules/market-hub/hub-engine.ts'],
+  purpose: `no pinned line's 1m closes stay identical for >= ${FLAT_FEED_MIN_BARS} consecutive minutes in the continuous session (NSE/BSE 09:15–15:15, MCX venue hours; NSE closing auction excluded)`,
+  when: 'any-venue',
+  severity: 'TRADING',
+  realertMin: REALERT_MIN.TRADING,
+  // No repair: the poller keeps flat lines 'fresh', so the hub never lists them stale and a resubscribe would only SKIP.
+  repairs: [],
+  async probe({ prisma, now }: ProbeDeps) {
+    const since = new Date(now.getTime() - FLAT_FEED_LOOKBACK_MIN * MIN_MS);
+    const today = istMidnight(istYmd(now));
+    const index = PINNED_INDEX_NAMES.map((n) => ({ name: n, ...indexRef(n) }));
+    const tokens = Prisma.join(index.map((r) => r.token));
+    const mcxNames = mcxLineNames();
+    const idxRows = await prisma.$queryRaw<FlatBar[]>`
+      /* ops:flat-feed-index */
+      SELECT exchange, token, ts, close FROM "candles_1m"
+      WHERE exchange IN ('NSE', 'BSE') AND token IN (${tokens}) AND ts >= ${since} AND ts <= ${now}
+      ORDER BY exchange, token, ts`;
+    // The hub's own line pick: the nearest active FUT of each name expiring on/after today's IST midnight.
+    const mcxRows = mcxNames.length
+      ? await prisma.$queryRaw<FlatBar[]>`
+          /* ops:flat-feed-mcx */
+          SELECT c.exchange, c.token, l.name, c.ts, c.close FROM "candles_1m" c
+          JOIN (SELECT DISTINCT ON (i.name) i.name, i.token FROM "instruments" i
+                WHERE i.exchange = 'MCX' AND i.name IN (${Prisma.join(mcxNames)}) AND i."isActive" AND i.symbol LIKE '%FUT'
+                  AND i.expiry >= (${today}::timestamptz AT TIME ZONE 'UTC')
+                ORDER BY i.name, i.expiry) l ON l.token = c.token
+          WHERE c.exchange = 'MCX' AND c.ts >= ${since} AND c.ts <= ${now}
+          ORDER BY c.token, c.ts`
+      : [];
+    const nameOf = new Map(index.map((r) => [`${r.exchange}:${r.token}`, r.name]));
+    const lines = new Map<string, { name: string; venue: Venue; bars: Array<{ ts: Date; close: number }> }>();
+    for (const r of [...idxRows, ...mcxRows]) {
+      const ts = asDate(r.ts);
+      if (!ts || r.close === null || r.close === undefined) continue;
+      const key = `${r.exchange}:${r.token}`;
+      const venue: Venue = r.exchange === 'MCX' ? 'MCX' : r.exchange === 'BSE' ? 'BSE' : 'NSE';
+      const name = nameOf.get(key) ?? (r.name ? String(r.name) : key);
+      const line = lines.get(key) ?? { name, venue, bars: [] };
+      line.bars.push({ ts, close: Number(r.close) });
+      lines.set(key, line);
+    }
+    const flat: Array<{ name: string; bars: number; close: number | null; from: Date | null }> = [];
+    let worst: { name: string; bars: number; close: number | null; from: Date | null } | null = null;
+    for (const line of lines.values()) {
+      line.bars.sort((a, b) => a.ts.getTime() - b.ts.getTime());
+      const run = longestFlatRun(line.venue, line.bars);
+      const hit = { name: line.name, ...run };
+      if (!worst || run.bars > worst.bars) worst = hit;
+      if (run.bars >= FLAT_FEED_MIN_BARS) flat.push(hit);
+    }
+    flat.sort((a, b) => b.bars - a.bars);
+    const numbers = {
+      linesRead: lines.size,
+      flatLines: flat.length,
+      worstLine: worst?.name ?? null,
+      worstBars: worst?.bars ?? 0,
+      worstClose: worst?.close ?? null,
+      worstFrom: iso(worst?.from ?? null),
+      minBars: FLAT_FEED_MIN_BARS,
+      lookbackMin: FLAT_FEED_LOOKBACK_MIN,
+    };
+    return flat.length === 0
+      ? green(numbers, `${lines.size} pinned line(s) read; longest identical-close run ${numbers.worstBars} min (limit ${FLAT_FEED_MIN_BARS})`)
+      : red(
+          numbers,
+          `feed flat in the continuous session: ${flat.map((f) => `${f.name} ${f.bars} min at ${f.close} from ${iso(f.from)}`).join(', ')}`,
+        );
+  },
+};
+
 export const DATA_CONTRACTS: HealthContract[] = [
   ...PINNED_INDEX_NAMES.map(indexFreshness),
   ...mcxLineNames().map(mcxFreshness),
@@ -465,4 +584,5 @@ export const DATA_CONTRACTS: HealthContract[] = [
   newsIngest,
   newsSentiment,
   newsEngineGrades,
+  flatFeed,
 ];

@@ -249,7 +249,7 @@ export class SentinelExitExecutor {
   private readonly ceilingBlockWarned = new Set<string>();
   /** Exit authority: execution rows whose OPEN_ORDER_EXISTS block already went to the owner (once per row; bounded). */
   private readonly blockedEscalated = new Set<string>();
-  /** F3: trackerId → wall-clock ms of its last blocked-exit owner message (one per tracker per BLOCKED_ALERT_COOLDOWN_MS; bounded). */
+  /** F3: trackerId → ms (the attempt's `now`) of its last blocked-exit owner message (one per tracker per BLOCKED_ALERT_COOLDOWN_MS; bounded). */
   private readonly blockedAlertedAt = new Map<string, number>();
 
   constructor(
@@ -423,7 +423,7 @@ export class SentinelExitExecutor {
         if (first.kind === 'skip' && first.reason === OWNER_ORDER_CANCEL_FAILED) return this.ownerCancelFailed(run, first.detail ?? '');
         if (first.kind === 'skip' && first.reason === 'OPEN_ORDER_EXISTS' && !ownerAction && this.escalation && this.authorityLive(v.trackerId)) {
           const out = await this.finish(id, v, 'SKIPPED', first.reason);
-          this.escalateBlocked(id, v, first.detail);
+          this.escalateBlocked(id, v, first.detail, now);
           return out;
         }
         if (first.kind === 'skip' || first.kind === 'fail') {
@@ -548,11 +548,12 @@ export class SentinelExitExecutor {
    * 2026-11-30: 12 alerts in 11 min on one GOLDM position) at most once per tracker per BLOCKED_ALERT_COOLDOWN_MS;
    * never awaited, never throws (an alert problem cannot change the attempt's outcome).
    */
-  private escalateBlocked(id: string, v: PendingVerdict, detail: string | undefined): void {
+  private escalateBlocked(id: string, v: PendingVerdict, detail: string | undefined, now: Date): void {
     if (!this.escalation || this.blockedEscalated.has(id)) return;
     this.blockedEscalated.add(id);
     if (this.blockedEscalated.size > 1_000) this.blockedEscalated.delete(this.blockedEscalated.values().next().value as string);
-    const nowMs = Date.now();
+    // The attempt's injected `now` (the executor's clock), not the wall clock.
+    const nowMs = now.getTime();
     const last = this.blockedAlertedAt.get(v.trackerId);
     if (last !== undefined && nowMs - last < BLOCKED_ALERT_COOLDOWN_MS) {
       this.logger.warn(`[ai-exit] blocked exit on ${v.symbol} (execution ${id}): owner already told ${Math.round((nowMs - last) / 1000)} s ago — not re-sent`);

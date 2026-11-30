@@ -31,6 +31,26 @@ const posRow = (netqty: string, ltp = '50.25', extra: Record<string, unknown> = 
 });
 const env = (data: unknown) => ({ status: true, data });
 
+/** A trade_alarms row for the harness (F3). Missing fields: tracker t1, status OPEN, no snooze, unanswered. */
+type AlarmFixture = { rule: string; trackerId?: string; status?: string; snoozedUntil?: Date | null; answerVerdictId?: string | null };
+type Where = Record<string, unknown>;
+/** A tiny Prisma where evaluator: equality, { in }, { lte }, null, nested OR — enough for the executor's alarm query. */
+function matches(row: Record<string, unknown>, where: Where): boolean {
+  return Object.entries(where).every(([k, cond]) => {
+    if (k === 'OR') return (cond as Where[]).some((w) => matches(row, w));
+    const val = row[k];
+    if (cond === null) return val == null;
+    if (cond instanceof Date) return val instanceof Date && val.getTime() === cond.getTime();
+    if (typeof cond === 'object') {
+      const c = cond as { in?: unknown[]; lte?: Date };
+      if (c.in) return c.in.includes(val);
+      if (c.lte) return val instanceof Date && val.getTime() <= c.lte.getTime();
+      throw new Error(`harness where: unsupported condition on ${k}`);
+    }
+    return val === cond;
+  });
+}
+
 function harness(opts: {
   positions?: unknown[];         // successive getPositionsEnvelope answers (an Error is thrown)
   books?: unknown[];             // successive getOrderBookEnvelope answers (an Error is thrown)
@@ -46,8 +66,11 @@ function harness(opts: {
   gate?: { enabled: () => boolean; load: jest.Mock; decide: jest.Mock };
   /** Exit authority ports (absent ⇒ today's 6-arg constructor). */
   authority?: { live: boolean };
-  /** trade_alarms rows prisma.tradeAlarm.findMany answers (F3: the exit's hard-loss alarm); default none. */
-  alarms?: Array<{ rule: string }> | Error;
+  /**
+   * trade_alarms rows on the tracker (F3: the exit's hard-loss alarm); default none. prisma.tradeAlarm.findMany
+   * applies the query's where clause to them (status OPEN when absent).
+   */
+  alarms?: AlarmFixture[] | Error;
 } = {}) {
   const calls: string[] = [];
   const queue = <T>(xs: T[] | undefined, dflt: T) => {
@@ -87,7 +110,11 @@ function harness(opts: {
         : { tickSize: opts.tick === undefined ? 10 : opts.tick, lotSize: opts.lotSize ?? null })),
     },
     tradeAlarm: {
-      findMany: jest.fn(async () => answer(opts.alarms ?? [])),
+      findMany: jest.fn(async (q: { where: Where }) => {
+        const rows = answer(opts.alarms ?? []) as AlarmFixture[];
+        return rows.map((r) => ({ trackerId: 't1', status: 'OPEN', snoozedUntil: null, answerVerdictId: null, ...r }))
+          .filter((r) => matches(r as unknown as Record<string, unknown>, q.where));
+      }),
     },
   };
   const sessions = {
@@ -1948,21 +1975,51 @@ describe('SentinelExitExecutor — trade agent exit authority (TRADE_AGENT_AUTHO
       expect(h.escalation.blockedExit).toHaveBeenCalledTimes(2);
     });
 
-    it('a blocked tracker is told again once 10 min have passed', async () => {
+    it('a blocked tracker is told again once 10 min have passed (by the attempt\'s injected now)', async () => {
       const h = harness({ tracker: TRK, authority: { live: true }, positions: [pos('40')], books: [env([sl()])] });
-      const t0 = Date.now();
-      const clock = jest.spyOn(Date, 'now').mockReturnValue(t0);
-      try {
-        await h.ex.execute('row1', { ...SV, id: 'cm9verdict000000000000001' }, PROD, NOW, 'AI');
-        clock.mockReturnValue(t0 + 9 * 60_000);
-        await h.ex.execute('row2', { ...SV, id: 'cm9verdict000000000000002' }, PROD, NOW, 'AI');
-        clock.mockReturnValue(t0 + 10 * 60_000 + 1);
-        await h.ex.execute('row3', { ...SV, id: 'cm9verdict000000000000003' }, PROD, NOW, 'AI');
-      } finally {
-        clock.mockRestore();
-      }
+      const at = (ms: number) => new Date(NOW.getTime() + ms);
+      const vAt = (n: number, ms: number) => ({ ...SV, id: `cm9verdict00000000000000${n}`, createdAt: new Date(at(ms).getTime() - 5_000) });
+      await h.ex.execute('row1', vAt(1, 0), PROD, at(0), 'AI');
+      await h.ex.execute('row2', vAt(2, 9 * 60_000), PROD, at(9 * 60_000), 'AI');
+      await flush();
+      expect(h.escalation.blockedExit).toHaveBeenCalledTimes(1);
+      await h.ex.execute('row3', vAt(3, 10 * 60_000), PROD, at(10 * 60_000), 'AI');
       await flush();
       expect(h.escalation.blockedExit).toHaveBeenCalledTimes(2);
+    });
+
+    it('owner snoozed the HARD_LOSS alarm (Hold, snoozedUntil > now) → no cancel, OPEN_ORDER_EXISTS', async () => {
+      const snoozed = [{ rule: 'HARD_LOSS', status: 'SNOOZED', snoozedUntil: new Date(NOW.getTime() + 5 * 60_000) }];
+      const h = harness({ tracker: TRK, authority: { live: true }, alarms: snoozed, positions: [pos('40')], books: [env([sl()])] });
+      await expect(run(h, 'MANUAL')).resolves.toEqual({ status: 'SKIPPED', reason: 'OPEN_ORDER_EXISTS' });
+      expect(h.session.cancelOrderClassified).not.toHaveBeenCalled();
+      expect(h.session.placeOrderClassified).not.toHaveBeenCalled();
+    });
+
+    it('the HARD_LOSS snooze has expired (snoozedUntil ≤ now) → the owner order is cancelled and the exit sent', async () => {
+      const expired = [{ rule: 'HARD_LOSS', status: 'SNOOZED', snoozedUntil: new Date(NOW.getTime() - 60_000) }];
+      const h = harness({ tracker: TRK, authority: { live: true }, alarms: expired, positions: [pos('40'), pos('40'), pos('0')], books: [env([sl()]), slGone, slGone, filled] });
+      await expect(run(h, 'MANUAL')).resolves.toEqual({ status: 'FILLED' });
+      expect(h.session.cancelOrderClassified).toHaveBeenCalledTimes(1);
+    });
+
+    it('a HARD_LOSS alarm answered by ANOTHER verdict, or already closed, is not this exit\'s → no cancel', async () => {
+      for (const row of [
+        { rule: 'HARD_LOSS', status: 'ANSWERED', answerVerdictId: 'cm9verdictOTHER' },
+        { rule: 'HARD_LOSS', status: 'CLOSED' },
+        { rule: 'HARD_LOSS', trackerId: 't2' },
+      ]) {
+        const h = harness({ tracker: TRK, authority: { live: true }, alarms: [row], positions: [pos('40')], books: [env([sl()])] });
+        await expect(run(h, 'AI')).resolves.toEqual({ status: 'SKIPPED', reason: 'OPEN_ORDER_EXISTS' });
+        expect(h.session.cancelOrderClassified).not.toHaveBeenCalled();
+      }
+    });
+
+    it('a HARD_LOSS alarm this AI verdict answered (router answered it before executing) → cancel', async () => {
+      const answered = [{ rule: 'HARD_LOSS', status: 'ANSWERED', answerVerdictId: SV.id }];
+      const h = harness({ tracker: TRK, authority: { live: true }, alarms: answered, positions: [pos('40'), pos('40'), pos('0')], books: [env([sl()]), slGone, slGone, filled] });
+      await expect(run(h, 'AI')).resolves.toEqual({ status: 'FILLED' });
+      expect(h.session.cancelOrderClassified).toHaveBeenCalledTimes(1);
     });
   });
 });

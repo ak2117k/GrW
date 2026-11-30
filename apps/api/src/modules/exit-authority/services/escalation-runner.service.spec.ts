@@ -576,6 +576,46 @@ describe('EscalationRunner.pass', () => {
       expect(ownerExit.exitAsOwner).not.toHaveBeenCalled();
     });
 
+    it('F5: 5 tracked alarms on one tracker that is no longer open → alarmRepo.update ×5, telegram.editMessage ×1', async () => {
+      const { db, telegram, runner } = setup();
+      for (let i = 1; i <= 5; i++) {
+        db.alarms.push(
+          alarm({ id: `a${i}`, rule: 'HARD_LOSS', status: i % 2 ? 'ANSWERED' : 'OPEN', answeredAt: i % 2 ? at(10_000) : null, answer: i % 2 ? 'HOLD' : null, answerVerdictId: i % 2 ? 'v1' : null, telegramMessageId: 43, lastRaisedAt: at(i * 1000) }),
+        );
+      }
+      db.openTrackers.clear();
+      const updateSpy = jest.spyOn(db, 'update');
+      await runner.pass(at(60_000));
+      expect(updateSpy).toHaveBeenCalledTimes(5);
+      expect(db.alarms.every((a) => a.status === 'CLOSED')).toBe(true);
+      expect(telegram.editMessage).toHaveBeenCalledTimes(1);
+      expect(telegram.editMessage.mock.calls[0][0]).toBe(43);
+      expect(telegram.editMessage.mock.calls[0][1]).toContain('trade closed');
+    });
+
+    it('F5: two gone trackers → 2 edits (one per tracker)', async () => {
+      const { db, telegram, runner } = setup();
+      db.alarms.push(alarm({ id: 'a1', trackerId: 'trkA', telegramMessageId: 50 }));
+      db.alarms.push(alarm({ id: 'a2', trackerId: 'trkA', telegramMessageId: 50 }));
+      db.alarms.push(alarm({ id: 'a3', trackerId: 'trkB', symbol: 'GOLDM', telegramMessageId: 60 }));
+      db.alarms.push(alarm({ id: 'a4', trackerId: 'trkB', symbol: 'GOLDM', telegramMessageId: 60 }));
+      db.openTrackers.clear();
+      await runner.pass(at(60_000));
+      expect(db.alarms.every((a) => a.status === 'CLOSED')).toBe(true);
+      expect(telegram.editMessage).toHaveBeenCalledTimes(2);
+      expect(telegram.editMessage.mock.calls.map((c) => c[0]).sort()).toEqual([50, 60]);
+    });
+
+    it('F5: the once-per-tracker edit is per sweep — a later sweep may edit again', async () => {
+      const { db, telegram, runner } = setup();
+      db.alarms.push(alarm({ id: 'a1', telegramMessageId: 43 }));
+      db.openTrackers.clear();
+      await runner.pass(at(60_000));
+      db.alarms.push(alarm({ id: 'a2', telegramMessageId: 43 })); // raised late, after the close
+      await runner.pass(at(75_000));
+      expect(telegram.editMessage).toHaveBeenCalledTimes(2);
+    });
+
     it('an ANSWERED alarm on an open tracker is left alone', async () => {
       const { db, runner } = setup();
       db.alarms.push(alarm({ status: 'ANSWERED', answeredAt: at(10_000), answer: 'HOLD', answerVerdictId: 'v1' }));

@@ -122,6 +122,8 @@ export class EscalationRunner {
   private warnedNoProbe = false;
   /** This pass's alarms grouped by tracker. */
   private byTracker = new Map<string, AlarmRow[]>();
+  /** Trackers whose "trade closed" message was already edited this pass (F5: one edit per tracker, not per alarm row). */
+  private closedEdited = new Set<string>();
 
   constructor(
     private readonly alarmRepo: TradeAlarmRepository,
@@ -154,6 +156,7 @@ export class EscalationRunner {
       const open = await this.esc.openTrackerIds([...new Set(all.map((a) => a.trackerId))]);
       const aiDown = this.aiDown();
       this.byTracker = new Map();
+      this.closedEdited = new Set();
       for (const a of all) {
         const list = this.byTracker.get(a.trackerId) ?? [];
         list.push(a);
@@ -246,8 +249,11 @@ export class EscalationRunner {
     await this.alarmRepo.update(a.id, { status: 'CLOSED' });
     this.log.log(`${LOG} alarm ${a.id} ${a.symbol} ${a.rule} CLOSED: tracker ${a.trackerId} is no longer open`);
     this.messages.clear(a.trackerId);
-    // Same text for every alarm of the trade, so a second edit of the same message is a harmless "not modified".
-    if (messageId != null) await this.edit(messageId, `${a.symbol}: trade closed. Alarms closed, nothing to do.`);
+    // Every row is closed, but the trade's message is edited ONCE per tracker per pass (F5: 2026-11-30 GOLDM got 5
+    // identical edits of message 43, one per tracked alarm row). A row with no message id does not use up the edit.
+    if (messageId == null || this.closedEdited.has(a.trackerId)) return;
+    this.closedEdited.add(a.trackerId);
+    await this.edit(messageId, `${a.symbol}: trade closed. Alarms closed, nothing to do.`);
   }
 
   /**

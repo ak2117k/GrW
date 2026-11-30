@@ -70,6 +70,7 @@ import {
   EXIT_CONFIRM_MAX_RELOOKS,
   EXIT_DISCIPLINE_CONFIG,
   FLOOR_HARD_REFIRE_SEC,
+  floorConfirmBasisOf,
   parseExitDisciplineConfig,
   type ExitDisciplineConfig,
 } from '../../exit-discipline/config';
@@ -84,7 +85,7 @@ import {
 import { EMPTY_SPIKE, solveCycleSpike, type SpikeMemory } from './cycle-spike';
 import { exposureOf } from '../../exit-discipline/exposure';
 import { classCeilingFor, hardLossNoiseUnit, lossLimitForTrade, usesN15Band } from '../../../common/utils/loss-limit';
-import { defaultLadderStop, ladderReading, ladderTargets, parseProfitLockConfig, profitLockMinMove, type LadderReading, type PacketLadder } from '../../exit-discipline/target-ladder';
+import { defaultLadderStop, ladderReading, ladderTargets, parseProfitLockConfig, profitLockMinMove, type LadderReading, type LadderUnderlyingConfirm, type PacketLadder } from '../../exit-discipline/target-ladder';
 import { LADDER_PLANS, type LadderPlan, type LadderPlanReader } from '../ports/ladder-plans.port';
 import { NEWS_EVENTS_CONFIG, type NewsEventsConfig } from '../../news-events/config';
 import { instrumentKeysOf, newsPositionOf } from '../../news-events/keys';
@@ -611,6 +612,18 @@ interface TrackerState {
   drillAlarmId?: string;
 }
 
+/**
+ * FLOOR_CONFIRM_BASIS (M0 F8): the unit the hard floor's underlying confirm is read in. `1m` (default): the
+ * underlying's 1-minute N, exactly as before. `n15`: the underlying's N15 (tick.underlyingN15 — the source the hard
+ * loss band reads); a tick without one keeps the 1-minute unit, so the flag can never fall back to the price-only rule.
+ */
+export function floorConfirmUnit(cfg: ExitDisciplineConfig | null | undefined, tick: Pick<TickReading, 'noise' | 'underlyingN15'>): { n: number | null; label: 'N' | 'N15' } {
+  const n1 = tick.noise?.underlying1m?.n ?? null;
+  if (floorConfirmBasisOf(cfg) !== 'n15') return { n: n1, label: 'N' };
+  const n15 = tick.underlyingN15;
+  return typeof n15 === 'number' && Number.isFinite(n15) && n15 > 0 ? { n: n15, label: 'N15' } : { n: n1, label: 'N' };
+}
+
 /** TARGET_LADDER: the per-position memory (see `TrackerState.ladder`). */
 interface LadderMemo {
   /** The entry the plan was set against: a repaired cost basis voids it (targets are re-set). */
@@ -621,6 +634,8 @@ interface LadderMemo {
   stop: number | null;
   confirm?: HardFloorMemo;
   heldLoggedAt?: number;
+  /** FLOOR_CONFIRM_BASIS=n15: cycle-clock ms the profit lock's noise hold was last logged. */
+  noiseLoggedAt?: number;
   /** EXECUTABLE-PRICE CONFIRM: the contract's day volume at the first read of the current confirmation run. */
   execVol?: number | null;
   /** EXECUTABLE-PRICE CONFIRM: `confirm.firedAt` before the latest fire — restored when the fire is held. */
@@ -1285,7 +1300,7 @@ export class SentinelCycleService {
     if (anchorSolve) this.stateFor(entry).anchors = anchorSolve.memory;
     // TARGET_LADDER: the position's targets, stage and ladder stop — on the packet (display, the exit gate,
     // restart memory) and read by the ladder exit below. Null when no ladder applies (paper, observe-only…).
-    const ladder = await this.ladderFor(entry, this.stateFor(entry), tick, last, now);
+    const ladder = await this.ladderFor(entry, this.stateFor(entry), tick, last, now, anchorSolve?.anchors.best?.underlying ?? null);
     const tickF: TickReading = {
       ...tick,
       noiseFloor: floorSolve.noiseFloor,
@@ -1797,6 +1812,7 @@ export class SentinelCycleService {
     const floor = noiseFloor
       ? { price: noiseFloor.armed ? noiseFloor.level : null, armed: noiseFloor.armed }
       : { price: greenFloorArmedLatched ? green.floorPrice : null, armed: greenFloorArmedLatched };
+    const unit = floorConfirmUnit(cfg, tick);
     const input: HardFloorInput = {
       side: tick.side,
       exposure: exposureOf(entry.symbol, tick.side),
@@ -1805,7 +1821,8 @@ export class SentinelCycleService {
       netPnl: green.netPnl,
       underlying: tick.underlyingLtp,
       bestUnderlying: tick.anchors.best?.underlying ?? null,
-      nUnderlying: tick.noise?.underlying1m?.n ?? null,
+      // FLOOR_CONFIRM_BASIS: the 1-minute unit today; the underlying's N15 with `n15` (M0 F8).
+      nUnderlying: unit.n,
       k: cfg.floorHardExitN,
       lockGreen: cfg.floorLockGreen,
       // The classifier plug (NoiseOpinion): nothing supplies one yet ⇒ the green lock trips.
@@ -1818,7 +1835,7 @@ export class SentinelCycleService {
       state.hardFloorNoiseLoggedAt = now.getTime();
       this.logger.log(
         `[floor-hard-exit] NOISE — ${entry.symbol} (tracker ${entry.trackerId}): ltp ${tick.ltp} below the floor ${floor.price}, ` +
-          `but the underlying is only ${reading.adverseFromBest} pts (${reading.adverseFromBestN} N) against from its best — held, not sold`,
+          `but the underlying is only ${reading.adverseFromBest} pts (${reading.adverseFromBestN} ${unit.label}) against from its best — held, not sold`,
       );
     }
     const hold = this.gateCfg?.hold ?? this.futileCfg?.hold;
@@ -1984,6 +2001,8 @@ export class SentinelCycleService {
     tick: TickReading,
     last: SentinelVerdictLike | undefined,
     now: Date,
+    /** The underlying at the position's best point (this pass's anchors); null when the hard floor is off. */
+    bestUnderlying: number | null = null,
   ): Promise<{ block: PacketLadder; reading: LadderReading } | null> {
     const reader = this.ladderPlans;
     // Paper too (2026-11-16, F4): the paper cycle passes its own reader (paper-ladder.reader.ts); the live
@@ -2035,7 +2054,12 @@ export class SentinelCycleService {
               minMove: profitLockMinMove(entryPrice, floorNoiseUnit(tick.noise?.contract?.n, tick.noise?.underlying1m?.n, entry.symbol).n),
             }
           : null,
+        confirm: this.ladderConfirm(entry, tick, bestUnderlying),
       });
+      if (reading.noiseHeld && now.getTime() - (memo.noiseLoggedAt ?? Number.NEGATIVE_INFINITY) >= HELD_LOG_EVERY_MS) {
+        memo.noiseLoggedAt = now.getTime();
+        this.logger.log(`[target-ladder] NOISE — ${entry.symbol} (tracker ${entry.trackerId}): ${reading.detail}`);
+      }
       if (reading.stop !== memo.stop && reading.stop !== null) {
         this.logger.log(`[target-ladder] ${entry.symbol} (tracker ${entry.trackerId}): stop ${memo.stop ?? 'none'} → ${reading.stop} — ${reading.detail}`);
       }
@@ -2067,6 +2091,19 @@ export class SentinelCycleService {
    * FLOOR_HARD_CONFIRM_SEC apart, one fire per FLOOR_HARD_REFIRE_SEC — the hard floor's rule). A HELD position
    * (AI_AUTO_EXIT_HOLD) is read but never fired; the suppressed trip is logged once per 30 min.
    */
+  /**
+   * FLOOR_CONFIRM_BASIS=n15 (M0 F8): the profit lock's underlying confirm — the hard floor's own test (confirmN × N15
+   * against from the best point). Null (today's premium-only lock) with the basis 1m, discipline off, no N15 on the
+   * tick, or no best point.
+   */
+  private ladderConfirm(entry: RosterEntry, tick: TickReading, bestUnderlying: number | null): LadderUnderlyingConfirm | null {
+    const cfg = this.discipline;
+    if (!cfg?.enabled || floorConfirmBasisOf(cfg) !== 'n15') return null;
+    const unit = floorConfirmUnit(cfg, tick);
+    if (unit.label !== 'N15' || bestUnderlying === null) return null;
+    return { exposure: exposureOf(entry.symbol, tick.side), underlying: tick.underlyingLtp, bestUnderlying, nUnderlying: unit.n, confirmN: cfg.floorNoiseConfirmN, unit: 'N15' };
+  }
+
   private ladderExitFor(entry: RosterEntry, state: TrackerState, tick: TickReading, block: PacketLadder, reading: LadderReading, now: Date): LadderReading | null {
     const memo = state.ladder;
     if (!memo) return null;

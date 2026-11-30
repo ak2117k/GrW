@@ -311,3 +311,20 @@ describe('the noise test (FLOOR_NOISE_CONFIRM_N, 2026-11-05 SUZLON 40 CE)', () =
     expect(hardFloorReading({ ...SUZ, lockGreen: false, underlying: 38.43 })).toMatchObject({ trip: true, rule: 'HWM_UNDERLYING_MOVE' });
   });
 });
+
+describe('FLOOR_CONFIRM_BASIS=n15: the cycle passes the underlying N15 as the unit (M0 F8, 2026-11-30 NIFTY 25950CE)', () => {
+  // Expiry eve CE: floor armed at 84.18 (best 88.9 with NIFTY 25857). N15 40 pts; the 1-minute unit was ~23 (47 pts = 2.03 N).
+  const CE: HardFloorInput = {
+    side: 'LONG', exposure: 'BULLISH', ltp: 67.3, floor: { price: 84.18, armed: true },
+    netPnl: -330, underlying: 25841, bestUnderlying: 25857, nUnderlying: 40, k: 2, lockGreen: true, noiseConfirmN: 1,
+  };
+  it('premium 20% under the floor, underlying 0.4 N15 against → no trip (noiseHeld)', () => {
+    expect(hardFloorReading(CE)).toMatchObject({ trip: false, rule: null, belowFloor: true, noiseHeld: true, adverseFromBestN: 0.4 });
+  });
+  it('underlying 1.2 N15 against → GREEN_TO_RED', () => {
+    expect(hardFloorReading({ ...CE, underlying: 25809 })).toMatchObject({ trip: true, rule: 'GREEN_TO_RED', adverseFromBestN: 1.2 });
+  });
+  it('the same 47-pt move read in the 1-minute unit (23) is 2.04 N — today it sells', () => {
+    expect(hardFloorReading({ ...CE, underlying: 25810, nUnderlying: 23 })).toMatchObject({ trip: true, rule: 'GREEN_TO_RED' });
+  });
+});

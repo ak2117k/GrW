@@ -162,3 +162,46 @@ describe('profit lock minimum move (prod 2026-11-12, IDEA 15 CE × 71,475)', () 
     expect(profitLockMinMove(291.4, 6)).toBe(12);
   });
 });
+
+describe('FLOOR_CONFIRM_BASIS=n15: the profit-lock trip needs the underlying to confirm (M0 F8, 2026-11-30 NIFTY 25950CE)', () => {
+  // Expiry eve: entry 71.5, best 88.9 with NIFTY 25857, 75 qty → +₹1,305 open, the lock stop keeps half at 80.2.
+  // 09:45 the premium printed 76.95 (decay) while NIFTY was a fraction of its 15-minute noise unit off its best.
+  const LOCK = { armRupees: 750, keep: 0.5, rupeesPerPoint: 75 };
+  const N15 = 40;
+  const CE = (over: Partial<LadderInput>): LadderInput =>
+    L({ entry: 71.5, targets: [95, 110], best: 88.9, ltp: 76.95, lock: LOCK, ...over });
+  const confirm = (underlying: number) => ({ exposure: 'BULLISH' as const, underlying, bestUnderlying: 25857, nUnderlying: N15, confirmN: 1, unit: 'N15' });
+
+  it('without a confirm (today, basis 1m) the premium alone crosses the lock: TARGET_TRAIL', () => {
+    expect(ladderReading(CE({}))).toMatchObject({ stop: 80.2, trip: 'TARGET_TRAIL' });
+  });
+
+  it('lock broken on the premium with the underlying 0.3 N15 against: no trip, held as noise', () => {
+    const r = ladderReading(CE({ confirm: confirm(25845) }));
+    expect(r).toMatchObject({ stop: 80.2, trip: null, noiseHeld: true });
+    expect(r.detail).toMatch(/profit lock .*held.*0\.3 N15/);
+  });
+
+  it('the underlying 1.2 N15 against confirms it: TARGET_TRAIL', () => {
+    const r = ladderReading(CE({ confirm: confirm(25809) }));
+    expect(r).toMatchObject({ stop: 80.2, trip: 'TARGET_TRAIL' });
+    expect(r.noiseHeld).toBeUndefined();
+  });
+
+  it('a lock stop carried from memory (prevStop) is confirmed the same way', () => {
+    expect(ladderReading(CE({ lock: null, prevStop: 80.2, confirm: confirm(25845) }))).toMatchObject({ stop: 80.2, trip: null, noiseHeld: true });
+  });
+
+  it('a TARGET-stage stop crossed is never held: the ladder itself is not the premium-decay rule', () => {
+    // T1 80 reached (best 88.9): the stage stop is the entry 71.5; the premium went through it.
+    expect(ladderReading(CE({ targets: [80, 120], ltp: 70, confirm: confirm(25845) }))).toMatchObject({ trip: 'TARGET_TRAIL' });
+    // The last target still exits.
+    expect(ladderReading(CE({ targets: [80, 85], confirm: confirm(25845) }))).toMatchObject({ trip: 'TARGET' });
+  });
+
+  it('an unmeasurable underlying (no N15 / no best point / confirmN 0) keeps the premium-only trip', () => {
+    expect(ladderReading(CE({ confirm: { ...confirm(25845), nUnderlying: null } })).trip).toBe('TARGET_TRAIL');
+    expect(ladderReading(CE({ confirm: { ...confirm(25845), bestUnderlying: null } })).trip).toBe('TARGET_TRAIL');
+    expect(ladderReading(CE({ confirm: { ...confirm(25845), confirmN: 0 } })).trip).toBe('TARGET_TRAIL');
+  });
+});

@@ -1,5 +1,6 @@
+import { underlyingAgainst } from './hard-floor';
 import { DEFAULT_SESSION_MINUTES } from './noise';
-import type { PositionSide } from './types';
+import type { Exposure, PositionSide } from './types';
 
 /**
  * TARGET LADDER FOR REAL POSITIONS (owner 2026-11-03, signal trading live: "same rules as paper"). Pure.
@@ -85,6 +86,27 @@ export interface LadderInput {
    * Null/absent = no lock (the ladder alone).
    */
   lock?: ProfitLock | null;
+  /**
+   * FLOOR_CONFIRM_BASIS=n15 (M0 F8, 2026-11-30 NIFTY 25950CE expiry eve): a crossing of the PROFIT-LOCK stop is an
+   * exit only once the underlying has moved at least `confirmN` of its own noise units (N15) against the position
+   * from its best point — premium decay alone is held. A TARGET-stage stop (entry / T(n−1) / the one-target trail
+   * recomputed this pass) and the last target are never held. Null/absent, or the move unmeasurable ⇒ today's
+   * premium-only trip.
+   */
+  confirm?: LadderUnderlyingConfirm | null;
+}
+
+export interface LadderUnderlyingConfirm {
+  exposure: Exposure | null;
+  underlying: number | null;
+  /** The underlying at the position's best point (FloorAnchors.best.underlying). */
+  bestUnderlying: number | null;
+  /** The underlying's noise unit the confirm is read in (N15). */
+  nUnderlying: number | null;
+  /** FLOOR_NOISE_CONFIRM_N. */
+  confirmN: number;
+  /** The unit's label for the detail (default `N`). */
+  unit?: string;
 }
 
 export interface ProfitLock {
@@ -130,6 +152,8 @@ export interface LadderReading {
   /** The exit this read calls for (unconfirmed — the cycle confirms it); null = hold. */
   trip: LadderRule | null;
   detail: string;
+  /** FLOOR_CONFIRM_BASIS=n15: the profit-lock stop is crossed but the underlying has not confirmed it — held. */
+  noiseHeld?: boolean;
 }
 
 export function ladderReading(i: LadderInput): LadderReading {
@@ -153,6 +177,8 @@ export function ladderReading(i: LadderInput): LadderReading {
     computed = k === 1 ? i.entry : ts[k - 2];
     how = `T${k} ${ts[k - 1]} reached (best ${r2(best)}): stop at ${k === 1 ? 'the entry' : `T${k - 1}`}`;
   }
+  // The target-stage stop alone (entry / T(n−1) / the one-target trail), before the profit lock tightens it.
+  const stageStop = computed;
   const locked = profitLockStop(i.side, i.entry, best, i.lock);
   if (locked !== null && tighter(locked, computed)) {
     const L = i.lock as ProfitLock;
@@ -163,17 +189,32 @@ export function ladderReading(i: LadderInput): LadderReading {
   const prev = fin(i.prevStop) && i.prevStop > 0 ? i.prevStop : null;
   const stop = computed !== null && tighter(computed, prev) ? computed : prev;
   const lastHit = ts.length >= 2 && k === ts.length;
-  const crossed = stop !== null && (long ? i.ltp <= stop + 1e-9 : i.ltp >= stop - 1e-9);
-  const trip: LadderRule | null = lastHit ? 'TARGET' : crossed ? 'TARGET_TRAIL' : null;
-  const detail =
-    trip === 'TARGET'
+  const crossesAt = (level: number | null) => level !== null && (long ? i.ltp <= level + 1e-9 : i.ltp >= level - 1e-9);
+  const crossed = crossesAt(stop);
+  // FLOOR_CONFIRM_BASIS=n15: a crossing the TARGET-stage stop (recomputed this pass from the durable best) does not
+  // explain is the profit lock's (this pass's or one ratcheted into prevStop) — it needs the underlying to confirm.
+  const held = !lastHit && crossed && !crossesAt(stageStop) ? lockNoise(i.confirm) : null;
+  const trip: LadderRule | null = lastHit ? 'TARGET' : crossed && !held ? 'TARGET_TRAIL' : null;
+  const detail = held
+    ? `LTP ${i.ltp} crossed the profit lock stop ${stop} but held: the underlying is only ${held.adverse} pts (${held.adverseN} ${held.unit}) ` +
+      `against from its best (< ${held.confirmN} ${held.unit}) — premium noise/decay, not the move`
+    : trip === 'TARGET'
       ? `last target T${ts.length} ${ts[ts.length - 1]} reached (best ${r2(best)}, LTP ${i.ltp}) — exit`
       : trip === 'TARGET_TRAIL'
       ? `LTP ${i.ltp} crossed the ladder stop ${stop}${how ? ` (${how})` : ''}`
       : k === 0 && locked === null
       ? `no target reached yet (best ${r2(best)}; T1 ${ts[0] ?? 'none'})`
       : `${how}${stop !== computed ? ` — kept the tighter stop ${stop}` : ''}`;
-  return { stage: k, stop, best: r2(best), lastHit, trailing, trip, detail };
+  return { stage: k, stop, best: r2(best), lastHit, trailing, trip, detail, ...(held ? { noiseHeld: true } : {}) };
+}
+
+/** The confirm's reading when the underlying is measurably LESS than confirmN units against from its best; else null (trip). */
+function lockNoise(c: LadderUnderlyingConfirm | null | undefined): { adverse: number; adverseN: number; confirmN: number; unit: string } | null {
+  if (!c || !fin(c.confirmN) || c.confirmN <= 0) return null;
+  const n = fin(c.nUnderlying) && c.nUnderlying > 0 ? c.nUnderlying : null;
+  const adverse = underlyingAgainst(c.exposure, c.bestUnderlying, c.underlying);
+  if (n === null || adverse === null || adverse >= c.confirmN * n - 1e-9) return null;
+  return { adverse, adverseN: r2(adverse / n), confirmN: c.confirmN, unit: c.unit ?? 'N' };
 }
 
 /**

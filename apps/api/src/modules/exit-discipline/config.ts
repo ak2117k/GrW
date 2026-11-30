@@ -84,6 +84,15 @@ export interface ExitDisciplineConfig {
    */
   floorNoiseConfirmN: number;
   /**
+   * FLOOR_CONFIRM_BASIS (`1m` | `n15`, default `1m`; M0 fix F8, 2026-11-30). The unit the hard floor's underlying
+   * confirm (FLOOR_NOISE_CONFIRM_N and the K·N move) is read in. `n15`: the underlying's 15-minute noise unit
+   * (tick.underlyingN15, the hard-loss band's source), and the target ladder's PROFIT-LOCK trip needs the same
+   * underlying confirm. Prod 2026-11-30 NIFTY 25950CE (expiry eve): the premium fell 31 % on decay while NIFTY moved
+   * ~0.2 % and the 1-minute unit called it 2 N. A missing N15 keeps today's 1-minute behaviour. Absent = `1m`
+   * (the field is set only for `n15`, so a default config is byte-identical). MAX_LOSS / hard loss untouched.
+   */
+  floorConfirmBasis?: FloorConfirmBasis;
+  /**
    * FLOOR_SPIKE_BANK (ON unless exactly `false`; owner-approved 2026-11-04): a fast new best latches the
    * tighter SPIKE_BANK_TRAIL_N trail (spike.ts). Off: the trail is floorTrailN, as before. Acts only with floorHardExit.
    */
@@ -98,6 +107,14 @@ export interface ExitDisciplineConfig {
 }
 
 type Env = Record<string, string | undefined>;
+
+/** FLOOR_CONFIRM_BASIS: the floor / profit-lock underlying confirm's noise unit. */
+export type FloorConfirmBasis = '1m' | 'n15';
+
+/** The basis in force: `n15` only when the config says so. */
+export function floorConfirmBasisOf(c: Pick<ExitDisciplineConfig, 'floorConfirmBasis'> | null | undefined): FloorConfirmBasis {
+  return c?.floorConfirmBasis === 'n15' ? 'n15' : '1m';
+}
 
 function num(env: Env, key: string, fallback: number, ok: (n: number) => boolean, problems: string[]): number {
   const raw = env[key];
@@ -130,6 +147,11 @@ export function parseExitDisciplineConfig(env: Env): ExitDisciplineConfig {
   if (spike !== '' && spike !== 'true' && spike !== 'false') {
     problems.push(`FLOOR_SPIKE_BANK=${spike} is not true|false — keeping the spike bank ON`);
   }
+  // A typo keeps today's 1-minute confirm (the flag can only ever hold MORE trades, so it must be asked for exactly).
+  const basis = (env.FLOOR_CONFIRM_BASIS ?? '').trim().toLowerCase();
+  if (basis !== '' && basis !== '1m' && basis !== 'n15') {
+    problems.push(`FLOOR_CONFIRM_BASIS=${env.FLOOR_CONFIRM_BASIS} is not 1m|n15 — keeping 1m`);
+  }
   const d = EXIT_DISCIPLINE_DEFAULTS;
   return {
     enabled: raw !== 'false',
@@ -146,6 +168,7 @@ export function parseExitDisciplineConfig(env: Env): ExitDisciplineConfig {
     floorHardExitN: num(env, 'FLOOR_HARD_EXIT_N', d.floorHardExitN, real(1, 6), problems),
     floorLockGreen: lock !== 'false',
     floorNoiseConfirmN: num(env, 'FLOOR_NOISE_CONFIRM_N', d.floorNoiseConfirmN, real(0, 3), problems),
+    ...(basis === 'n15' ? { floorConfirmBasis: 'n15' as const } : {}),
     spikeBank: spike !== 'false',
     problems,
   };
@@ -157,6 +180,7 @@ export function describeExitDiscipline(c: ExitDisciplineConfig): string {
     `persist=${c.persistWindowSec}s/${c.persistMinSec}s openingGuard=${c.openingGuardMin}m outcomeWindow=${c.outcomeWindowMin}m ` +
     `floorHardExit=${c.floorHardExit ? `ON K=${c.floorHardExitN}` : 'off'} ` +
     `lockGreen=${c.floorLockGreen ? 'ON' : 'off'} ` +
+    (c.floorConfirmBasis === 'n15' ? `floorConfirm=${c.floorNoiseConfirmN}×N15 ` : '') +
     `spikeBank=${c.spikeBank ? `ON ${SPIKE_BANK_RISE_N}N/${SPIKE_BANK_WINDOW_MIN}m→trail ${SPIKE_BANK_TRAIL_N}N` : 'off'}`;
 }
 

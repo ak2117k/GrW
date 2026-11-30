@@ -1,4 +1,4 @@
-import { EXIT_DISCIPLINE_DEFAULTS, describeExitDiscipline, parseExitDisciplineConfig } from './config';
+import { EXIT_DISCIPLINE_DEFAULTS, describeExitDiscipline, floorConfirmBasisOf, parseExitDisciplineConfig } from './config';
 
 describe('parseExitDisciplineConfig', () => {
   it('empty env = spec §10 defaults, ON', () => {
@@ -74,5 +74,20 @@ describe('parseExitDisciplineConfig', () => {
     expect(describeExitDiscipline(parseExitDisciplineConfig({ FLOOR_HARD_EXIT: 'false' }))).toMatch(/ floorHardExit=off /);
     expect(describeExitDiscipline(parseExitDisciplineConfig({ FLOOR_LOCK_GREEN: 'false', FLOOR_SPIKE_BANK: 'false' }))).toMatch(/ lockGreen=off spikeBank=off$/);
     expect(describeExitDiscipline(parseExitDisciplineConfig({ EXIT_DISCIPLINE_ENABLED: 'false' }))).toMatch(/^OFF /);
+  });
+});
+
+describe('FLOOR_CONFIRM_BASIS (M0 F8)', () => {
+  it('absent / 1m: no field (byte-identical default); n15 sets it; a typo keeps 1m and is reported', () => {
+    expect(parseExitDisciplineConfig({}).floorConfirmBasis).toBeUndefined();
+    expect(parseExitDisciplineConfig({ FLOOR_CONFIRM_BASIS: '1m' }).floorConfirmBasis).toBeUndefined();
+    expect(parseExitDisciplineConfig({ FLOOR_CONFIRM_BASIS: 'n15' }).floorConfirmBasis).toBe('n15');
+    expect(parseExitDisciplineConfig({ FLOOR_CONFIRM_BASIS: ' N15 ' }).floorConfirmBasis).toBe('n15');
+    const typo = parseExitDisciplineConfig({ FLOOR_CONFIRM_BASIS: '15m' });
+    expect(typo.floorConfirmBasis).toBeUndefined();
+    expect(typo.problems).toEqual([expect.stringMatching(/FLOOR_CONFIRM_BASIS=15m/)]);
+    expect(floorConfirmBasisOf(parseExitDisciplineConfig({ FLOOR_CONFIRM_BASIS: 'n15' }))).toBe('n15');
+    expect(floorConfirmBasisOf(undefined)).toBe('1m');
+    expect(describeExitDiscipline(parseExitDisciplineConfig({ FLOOR_CONFIRM_BASIS: 'n15' }))).toMatch(/floorConfirm=1×N15/);
   });
 });

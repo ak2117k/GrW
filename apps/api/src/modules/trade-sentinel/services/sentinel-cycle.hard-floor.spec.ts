@@ -1,5 +1,6 @@
 import { Logger } from '@nestjs/common';
-import { FLOOR_HARD_EXIT_FIRE, FLOOR_HARD_EXIT_REASON_PREFIX, FLOOR_HARD_EXIT_STAMP, SentinelCycleService, type TickReading } from './sentinel-cycle.service';
+import { FLOOR_HARD_EXIT_FIRE, FLOOR_HARD_EXIT_REASON_PREFIX, FLOOR_HARD_EXIT_STAMP, SentinelCycleService, TARGET_LADDER_STAMP, type TickReading } from './sentinel-cycle.service';
+import type { LadderPlanReader } from '../ports/ladder-plans.port';
 import type { RosterEntry } from './roster.service';
 import { parseExitDisciplineConfig, type ExitDisciplineConfig } from '../../exit-discipline/config';
 import { parseJudgeGateConfig, type JudgeGateConfig } from './judge-gate';
@@ -31,7 +32,7 @@ const tick = (ltp: number, underlying: number, high = 380.4): TickReading => ({
   factorValues: {}, factorsReason: null, noise: noise('2026-10-29T15:30:00.000Z'),
 });
 
-function makeSvc(discipline: ExitDisciplineConfig | undefined, gate?: JudgeGateConfig, manager?: { managerTrackerIds(ids: readonly string[]): Promise<ReadonlySet<string>> }) {
+function makeSvc(discipline: ExitDisciplineConfig | undefined, gate?: JudgeGateConfig, manager?: { managerTrackerIds(ids: readonly string[]): Promise<ReadonlySet<string>> }, ladder?: LadderPlanReader) {
   const build = jest.fn().mockResolvedValue([entry()]);
   const evaluate = jest.fn().mockReturnValue({ fires: [], heartbeat: false, shouldEvaluate: false, trigger: null });
   const buildPacket = jest.fn().mockImplementation((_e, t) =>
@@ -47,7 +48,7 @@ function makeSvc(discipline: ExitDisciplineConfig | undefined, gate?: JudgeGateC
     { build } as never, { evaluate } as never, { build: buildPacket } as never, { ensureFor: jest.fn().mockResolvedValue({ direction: 'SHORT', reason: 'long put', levelPrice: 9560, targetPrice: 9480, invalidation: 9650, source: 'INFERRED' }) } as never,
     { judge, promptVersion: 'v9/t1' } as never, { record, recentForTracker } as never,
     { captureAndCompare: jest.fn().mockResolvedValue({ now: null, prev: null }) } as never, { tickFor } as never,
-    undefined, discipline, undefined, undefined, undefined, undefined, undefined, undefined, gate, undefined, undefined, undefined, manager,
+    undefined, discipline, undefined, undefined, undefined, undefined, undefined, undefined, gate, undefined, ladder, undefined, manager,
   );
   /** One cycle pass at `hms` IST over `t`; resolves once its work (judgement or rule verdict) is recorded. */
   const pass = async (hms: string, t: TickReading) => {
@@ -411,5 +412,100 @@ describe('SentinelCycleService — judge gate: at most one judgement a minute pe
     t.evaluate.mockReturnValue({ fires: [fire('oi-wall-shift')], heartbeat: false, shouldEvaluate: true, trigger: 'FIRE' });
     await t.pass('21:00:50', tick(375, 9545));
     expect(t.judge).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('SentinelCycleService — FLOOR_CONFIRM_BASIS=n15 (M0 F8): the floor / profit-lock confirm reads the underlying N15', () => {
+  const ENV = { ...process.env };
+  beforeEach(() => {
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+    jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    jest.spyOn(Logger.prototype, 'debug').mockImplementation(() => undefined);
+    delete process.env.HARD_LOSS_EXIT_RUPEES;
+  });
+  afterEach(() => {
+    process.env = { ...ENV };
+    jest.restoreAllMocks();
+  });
+  const N15 = () => parseExitDisciplineConfig({ FLOOR_CONFIRM_BASIS: 'n15' });
+  // CRUDE 9531 → 9547 = 16 pts: 1.28 N1 (12.5) — sold today by FLOOR_BREAK_GREEN — but 0.4 N15 (40).
+  const withN15 = (t: TickReading, n15: number | null | 'absent' = 40): TickReading => ({ ...t, ...(n15 !== 'absent' ? { underlyingN15: n15 } : {}) });
+
+  it('cycle input uses underlyingN15: the green break 0.4 N15 from the best is held (no rule verdict)', async () => {
+    const t = makeSvc(N15());
+    await t.pass('21:00:00', withN15(tick(380.4, 9531)));
+    await t.pass('21:10:00', withN15(tick(376, 9545)));
+    await t.pass('21:10:30', withN15(tick(375.5, 9547)));
+    await t.pass('21:11:00', withN15(tick(375.4, 9547)));
+    expect(ruleRows(t.record)).toHaveLength(0);
+  });
+
+  it('the same break with the underlying 1.2 N15 against from the best fires FLOOR_BREAK_GREEN', async () => {
+    const t = makeSvc(N15());
+    await t.pass('21:00:00', withN15(tick(380.4, 9531)));
+    await t.pass('21:10:00', withN15(tick(376, 9579)));
+    await t.pass('21:10:30', withN15(tick(375.5, 9579)));
+    const rows = ruleRows(t.record);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].reason).toMatch(/FLOOR_BREAK_GREEN: premium 375.5 below the armed floor 376.8/);
+  });
+
+  it('default basis (1m): the 1-minute unit is read even when the tick carries an N15 — fires exactly as today', async () => {
+    const t = makeSvc(parseExitDisciplineConfig({}));
+    await t.pass('21:00:00', withN15(tick(380.4, 9531)));
+    await t.pass('21:10:00', withN15(tick(376, 9545)));
+    await t.pass('21:10:30', withN15(tick(375.5, 9547)));
+    expect(ruleRows(t.record)).toHaveLength(1);
+  });
+
+  it('n15 with no N15 on the tick (not read / null) keeps the 1-minute confirm — never the price-only rule', async () => {
+    for (const n15 of ['absent', null] as const) {
+      const t = makeSvc(N15());
+      await t.pass('21:00:00', withN15(tick(380.4, 9531), n15));
+      // 9531 → 9536 = 0.4 N1: the 1-minute confirm holds it (a price-only rule would sell).
+      await t.pass('21:10:00', withN15(tick(376, 9536), n15));
+      await t.pass('21:10:30', withN15(tick(375.5, 9536), n15));
+      expect(ruleRows(t.record)).toHaveLength(0);
+      // 1.28 N1 against: the 1-minute confirm passes, exactly as today.
+      await t.pass('21:11:00', withN15(tick(375.5, 9547), n15));
+      await t.pass('21:11:30', withN15(tick(375.4, 9547), n15));
+      expect(ruleRows(t.record)).toHaveLength(1);
+    }
+  });
+
+  describe('profit lock (target ladder) — prod 2026-11-30 NIFTY 25950CE expiry eve: entry 71.5, best 88.9, lock stop 80.2', () => {
+    const CE = 'NIFTY01DEC2625950CE';
+    const ce = (ltp: number, underlying: number): TickReading => ({
+      segment: 'OPT', side: 'LONG', entryPrice: 71.5, qty: 75, ltp, underlyingLtp: underlying, underlyingLtpAt: null,
+      underlyingLtpSource: 'hub', underlyingLtpReason: null, structureSymbol: 'NIFTY', nearestSupport: 25607.2, nearestResistance: 26000,
+      structureReason: null, structureAt: null, structureSource: 'level book', holdingHigh: 88.9, holdingLow: 70,
+      entryTime: new Date('2026-10-29T03:50:00.000Z'), expiry: '2026-12-01', volumeRatio: null, freshNewsCount: null,
+      factorValues: {}, factorsReason: null, underlyingN15: 40,
+    });
+    const reader = (): LadderPlanReader => ({ mode: 'on', planFor: jest.fn().mockResolvedValue({ targets: [95, 110], riskStop: 60, source: 'signal', detail: 'signal plan' }) });
+    const ladderRows = (record: jest.Mock) => record.mock.calls.map((c) => c[0]).filter((r) => r.promptVersion === TARGET_LADDER_STAMP);
+    const run = async (cfg: ExitDisciplineConfig, u: number) => {
+      const t = makeSvc(cfg, undefined, undefined, reader());
+      t.build.mockResolvedValue([entry({ symbol: CE, exchange: 'NFO', trackerId: 't-ce' })]);
+      await t.pass('21:00:00', ce(88.9, 25857));
+      await t.pass('21:10:00', ce(76.95, u));
+      await t.pass('21:10:30', ce(76.9, u));
+      return ladderRows(t.record);
+    };
+
+    it('lock broken on the premium with NIFTY 0.3 N15 against: no ladder exit', async () => {
+      expect(await run(N15(), 25845)).toHaveLength(0);
+    });
+
+    it('NIFTY 1.2 N15 against: the lock exits (TARGET_TRAIL)', async () => {
+      const rows = await run(N15(), 25809);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].reason).toMatch(/TARGET_TRAIL: LTP 76.9 crossed the ladder stop 80.2 \(profit lock/);
+    });
+
+    it('default basis: the premium alone exits, exactly as today', async () => {
+      expect(await run(parseExitDisciplineConfig({}), 25845)).toHaveLength(1);
+    });
   });
 });

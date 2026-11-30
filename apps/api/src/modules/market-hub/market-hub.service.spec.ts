@@ -749,4 +749,25 @@ describe('MarketHubService — recent exits keep streaming (M0 F1)', () => {
     expect(svc['engine']!.lineRefs().map((r) => `${r.exchange}:${r.token}`)).toContain('NSE:19234');
     svc.onModuleDestroy();
   });
+
+  it('when the recent-exit read fails while a new position opens, the kept recent-exit pins are trimmed to the new open budget', async () => {
+    let open: Array<typeof LAURUS_CE> = [];
+    const recentExitRefsByUser = jest.fn().mockResolvedValue(new Map([['owner', [LUPIN_CE]]]));
+    const positions = {
+      openTrackerRefsByUser: jest.fn(),
+      openPositionRefsByUser: jest.fn(async () => new Map([['owner', open]])),
+      recentExitRefsByUser,
+    };
+    // cap 6 = 4 index lines + 2: the exit's underlying fits while nothing is open.
+    const svc = await boot(positions, { 'hub.slotCap': 6 });
+    const keys = () => svc['engine']!.lineRefs().map((r) => `${r.exchange}:${r.token}`);
+    expect(keys()).toContain('NSE:10440');
+
+    open = [LAURUS_CE];
+    recentExitRefsByUser.mockRejectedValue(new Error('db down'));
+    await svc['refreshPositions']('owner');
+    expect(keys()).toContain('NSE:19234'); // the new open position's underlying wins the slot
+    expect(keys()).not.toContain('NSE:10440');
+    svc.onModuleDestroy();
+  });
 });

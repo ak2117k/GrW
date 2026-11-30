@@ -427,10 +427,11 @@ export class MarketHubService implements OnModuleInit, OnModuleDestroy, HubCandl
       const openBase = mergeLines(base, pinned);
       const openTaken = new Set(openBase.map(refKey));
       const openOthers = new Set([...refs, ...underlyings].map(refKey).filter((k) => !openTaken.has(k)));
-      const recentPinned =
-        pinPositionUnderlyings() && recent
-          ? positionUnderlyingLines(recent.underlyings, { base: openBase, positions: openOthers.size, cap })
-          : this.recentExitLines;
+      // A failed read keeps the previous pins, but re-trimmed to the new open budget: a position
+      // opened meanwhile always wins the slot.
+      const recentPinned = pinPositionUnderlyings()
+        ? positionUnderlyingLines(recent ? recent.underlyings : this.recentExitLines, { base: openBase, positions: openOthers.size, cap })
+        : [];
       const key = (rs: readonly InstrumentRef[]) => rs.map(refKey).join(',');
       if (key(pinned) !== key(this.positionLines) || key(recentPinned) !== key(this.recentExitLines)) {
         this.positionLines = pinned;

@@ -24,6 +24,7 @@ import { OwnSessionUnavailableError, withOwnAccountSession } from '../../auto-ex
 import type { TokenRef } from '../../market-data/services/user-feed.types';
 import { MARKET_HOLIDAYS } from '../../market-data/services/market-holidays.service';
 import { SessionClock, parseLateClose } from '../../market-hub/session-clock';
+import { isHubExchange } from '../../market-hub/hub.types';
 import {
   DailyOhlcDto,
   SoldTradeDto,
@@ -1129,6 +1130,8 @@ export class TradeTrackerService implements OnModuleDestroy {
       if (!row.userId || !row.token || !row.exchange || !row.exitTime) continue;
       // Defensive: the query bounds it, but a row outside today must never be held.
       if (row.exitTime.getTime() < midnight.getTime() || row.exitTime.getTime() > now.getTime()) continue;
+      // Only exchanges the hub can watch, filtered BEFORE the cap: a CDS exit must not crowd out an NFO one.
+      if (!isHubExchange(row.exchange.toUpperCase())) continue;
       if (!isOpen(row.exchange.toUpperCase(), now)) continue;
       const refs = out.get(row.userId) ?? [];
       if (refs.length >= cap) continue;

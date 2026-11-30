@@ -1026,6 +1026,16 @@ describe('TradeTrackerService', () => {
       expect(out.get('owner')!.map((r) => r.token)).toEqual(['99', '97', '96', '95', '94', '93']);
       expect(closedCall().orderBy).toEqual({ exitTime: 'desc' });
     });
+
+    it('a non-hub exit never crowds out a hub one: 6 hub exits are returned when the newest is CDS', async () => {
+      const now = at('2026-11-30T08:00:00Z');
+      const hub = Array.from({ length: 6 }, (_, i) =>
+        closed(`8${i}`, 'NFO', new Date(Date.parse('2026-11-30T05:00:00Z') - i * 60_000).toISOString()),
+      );
+      rows([], [closed('1', 'CDS', '2026-11-30T07:59:00Z'), ...hub]);
+      const out = await service.recentExitRefsByUser(now, 6, () => true);
+      expect(out.get('owner')!.map((r) => r.token)).toEqual(['80', '81', '82', '83', '84', '85']);
+    });
   });
 
   describe('list → DTO mapping', () => {

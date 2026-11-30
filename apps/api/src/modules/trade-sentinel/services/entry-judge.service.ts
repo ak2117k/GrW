@@ -14,7 +14,7 @@ import { entryRoom, oiQuality, ENTRY_JUDGE_SCHEMA, ENTRY_JUDGE_SYSTEM, parseEntr
 
 /**
  * THE AI ENTRY JUDGE (owner 2026-11-16, correctness review F4). The entry engine and the re-entry watch
- * used to open on their own rule checks only — none of the review's findings (5-timeframe method, full OI
+ * used to open on their own rule checks only — none of the review's findings (multi-timeframe method with 15m the smallest, full OI
  * read, news & event outcomes, room to levels, the AI's own recent exits) reached an ENTRY. Now, before
  * either opens a trade, this judge reads the SAME market read the exit judge gets and decides
  * ENTER / WAIT / SKIP.

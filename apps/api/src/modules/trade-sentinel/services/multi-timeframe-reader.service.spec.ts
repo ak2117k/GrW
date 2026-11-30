@@ -76,6 +76,7 @@ describe('F9 (2026-11-30): no 1m bars are loaded — 15m is the smallest frame',
     const tfs = prisma.candle.findMany.mock.calls.map((c) => (c[0] as { where: { timeframe: string } }).where.timeframe);
     expect(tfs).not.toContain('1m');
     // every candles_1m read is a 15m or daily roll-up (bucket_s / ist_date), never raw 1m bars
+    expect(prisma.$queryRaw).toHaveBeenCalled();
     for (const c of prisma.$queryRaw.mock.calls) expect((c[0] as string[]).join('?')).toMatch(/bucket_s|ist_date/);
     expect(Object.keys(v!.timeframes)).not.toContain('3m');
   });

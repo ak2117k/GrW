@@ -2,6 +2,8 @@
 
 **Verdict: NO-GO.** Over 83 November trips, n15 would have lost **−₹23,632 net after charges** compared with what
 actually happened. The spec §9a.8 pass rule (≥ 30 trips and net saved ≥ ₹0) fails on the money test, not the count.
+A sensitivity run that checks the band and the n15 trip at every bar close, as the live code does on every pass, gives
+**−₹21,673. That is also NO-GO.**
 `FLOOR_CONFIRM_BASIS` stays at its default `1m`. The code ships dark in commit c57530d0.
 
 - **Script:** `apps/api/scripts/floor-n15-replay.ts`. `--print-sql` prints the export SQL; the export ran read-only
@@ -45,7 +47,11 @@ The replay used prod's own ceiling table. It was passed straight into the script
 - The floor and the best point stay fixed during the walk. In reality a new best would ratchet both up.
 - The 20-s two-read confirm is not modelled.
 - An AI EXIT_NOW during the walk is not modelled.
-- The MARK_60 and SESSION_END wins are unrealised marks. The held trade could still have given them back, so the replay is if anything **generous** to n15.
+- **The bias runs both ways.**
+  - **Generous to n15:** the MARK_60 and SESSION_END wins are unrealised marks, and the held trade could still have given them back.
+  - **Harsh on n15:** the headline run checks steps 2–3 only at each 15-minute window close. The cap (step 1) is checked on every bar, but the live code checks the band and the n15 trip on every ~30-s cycle pass. So a held loser can fall through to the ₹ cap inside a window before the run ever looks at the ₹2k band or the earlier N15 confirm.
+  - **The sensitivity run** (`--check-every bar`) measures the second effect. It checks steps 2–3 at every bar close inside the window. This models the per-pass check; the rule itself is still read in N15, so it is not a 1-minute decision rule.
+  - The sensitivity result is in the next section. Both runs are NO-GO.
 
 ## Result
 
@@ -57,6 +63,26 @@ The replay used prod's own ceiling table. It was passed straight into the script
   - Hard-loss cap or band exits: 9 held trips, each one worse than the actual exit.
   - Later N15-confirmed exits, at a lower premium: 12 trips, every one worse.
 - **Where the wins come from:** mostly MARK_60 marks, which are unrealised.
+
+### Both runs
+
+| Run | When the band and the n15 trip are checked | Trips | Held | Better / worse | Net saved incl. charges | Verdict |
+|---|---|---|---|---|---|---|
+| Headline (`--check-every window`) | each 15-minute window close | 83 | 56 | 21 / 34 | **−₹23,632** | **NO-GO** |
+| Sensitivity (`--check-every bar`) | every bar close (the live per-pass check) | 83 | 56 | 20 / 35 | **−₹21,673** | **NO-GO** |
+
+**How the held trips ended in the sensitivity run:**
+
+| Exit | Trips |
+|---|---|
+| HARD_LOSS_CAP | 7 |
+| N15_CONFIRMED | 20 |
+| MARK_60 | 23 |
+| SESSION_END | 6 |
+
+- Checking every pass moves exits away from the cap to earlier N15 confirms: 7 cap exits instead of 9, and 20 confirmed exits instead of 12.
+- That recovers about ₹2k, but the result stays well below ₹0.
+- The headline table below is the window run. The script reproduces either run from the same fixture.
 
 **The 25950CE case from the root-cause doc.** It is not in the table, and this is expected. Its exit on 11-30 09:54 was an
 **AI judge EXIT_NOW**, not a code-rule trip: prod has no FILLED floor or ladder rule row for it. So F8 as built would not

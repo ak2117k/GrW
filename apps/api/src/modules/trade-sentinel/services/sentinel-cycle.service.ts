@@ -2087,11 +2087,6 @@ export class SentinelCycleService {
   }
 
   /**
-   * TARGET_LADDER: the ladder's trip folded into the position's confirmation run (two reads ≥
-   * FLOOR_HARD_CONFIRM_SEC apart, one fire per FLOOR_HARD_REFIRE_SEC — the hard floor's rule). A HELD position
-   * (AI_AUTO_EXIT_HOLD) is read but never fired; the suppressed trip is logged once per 30 min.
-   */
-  /**
    * FLOOR_CONFIRM_BASIS=n15 (M0 F8): the profit lock's underlying confirm — the hard floor's own test (confirmN × N15
    * against from the best point). Null (today's premium-only lock) with the basis 1m, discipline off, no N15 on the
    * tick, or no best point.
@@ -2104,6 +2099,11 @@ export class SentinelCycleService {
     return { exposure: exposureOf(entry.symbol, tick.side), underlying: tick.underlyingLtp, bestUnderlying, nUnderlying: unit.n, confirmN: cfg.floorNoiseConfirmN, unit: 'N15' };
   }
 
+  /**
+   * TARGET_LADDER: the ladder's trip folded into the position's confirmation run (two reads ≥
+   * FLOOR_HARD_CONFIRM_SEC apart, one fire per FLOOR_HARD_REFIRE_SEC — the hard floor's rule). A HELD position
+   * (AI_AUTO_EXIT_HOLD) is read but never fired; the suppressed trip is logged once per 30 min.
+   */
   private ladderExitFor(entry: RosterEntry, state: TrackerState, tick: TickReading, block: PacketLadder, reading: LadderReading, now: Date): LadderReading | null {
     const memo = state.ladder;
     if (!memo) return null;

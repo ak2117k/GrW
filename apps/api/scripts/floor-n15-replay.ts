@@ -129,7 +129,15 @@ function priceAtLoss(seg: Segment, side: 'LONG' | 'SHORT', entry: number, qty: n
   return Math.max(0, r2(p));
 }
 
-export function replayTrip(t: TripFixture, env: Env): TripResult {
+/**
+ * `checkEvery`: when steps 2–3 (the hard-loss band, the n15 trip) are evaluated. `window` (the default, the headline
+ * result): at each 15-minute window close. `bar` (SENSITIVITY, review 2026-12-01): at every 1-minute bar close inside
+ * the window — it models the live code checking on every ~30-s cycle pass (the rule itself is still read in N15; this
+ * is not a 1-minute decision rule). Step 1 (the cap) is checked on every bar in both.
+ */
+export type CheckEvery = 'window' | 'bar';
+
+export function replayTrip(t: TripFixture, env: Env, checkEvery: CheckEvery = 'window'): TripResult {
   const rule = ruleOf(t.reason);
   const vf = contractValueFactor(t.exchange, t.symbol);
   const seg = segmentFor({ exchange: t.exchange, symbol: t.symbol, kind: 'POSITION' });
@@ -177,21 +185,9 @@ export function replayTrip(t: TripFixture, env: Env): TripResult {
     }
     return v;
   };
-  for (let w = 0; w * 15 < N15_REPLAY_HORIZON_MIN; w++) {
-    const from = t0 + w * 15 * 60_000;
-    const to = from + 15 * 60_000;
-    const bars = inHorizon.filter((b) => b.ts >= from && b.ts < to);
-    if (bars.length === 0) continue;
-    // 1. the absolute cap, touched inside the window.
-    if (capRupees !== null) {
-      const capPx = priceAtLoss(seg, t.side, t.entryPrice, qty, vf, capRupees);
-      const open = bars[0].open;
-      if (long ? open <= capPx : open >= capPx) return held(open, bars[0].ts, 'HARD_LOSS_CAP (gap)');
-      const hit = bars.find((b) => (long ? b.low <= capPx : b.high >= capPx));
-      if (hit) return held(capPx, hit.ts, 'HARD_LOSS_CAP');
-    }
-    const close = bars[bars.length - 1].close;
-    const closeAt = bars[bars.length - 1].ts + 60_000;
+  const capPx = capRupees !== null ? priceAtLoss(seg, t.side, t.entryPrice, qty, vf, capRupees) : null;
+  // Steps 2–3 at one close (the window's last bar, or — per-bar sensitivity — every bar's close).
+  const atClose = (close: number, closeAt: number): TripResult | null => {
     const uClose = uAt(closeAt);
     const nW = n15At(closeAt) ?? n15;
     const netClose = net(seg, t.side, t.entryPrice, close, qty, vf);
@@ -202,6 +198,25 @@ export function replayTrip(t: TripFixture, env: Env): TripResult {
     const through = long ? close < (stop as number) : close > (stop as number);
     const adv = underlyingAgainst(exposure, t.bestUnderlying, uClose);
     if (through && adv !== null && nW !== null && adv >= N15_REPLAY_CONFIRM_N * nW - 1e-9) return held(close, closeAt, 'N15_CONFIRMED');
+    return null;
+  };
+  for (let w = 0; w * 15 < N15_REPLAY_HORIZON_MIN; w++) {
+    const from = t0 + w * 15 * 60_000;
+    const to = from + 15 * 60_000;
+    const bars = inHorizon.filter((b) => b.ts >= from && b.ts < to);
+    if (bars.length === 0) continue;
+    for (let i = 0; i < bars.length; i++) {
+      const b = bars[i];
+      // 1. the absolute cap, touched inside the window (a gap: the window's open; per-bar mode: any bar's open).
+      if (capPx !== null) {
+        if ((i === 0 || checkEvery === 'bar') && (long ? b.open <= capPx : b.open >= capPx)) return held(b.open, b.ts, 'HARD_LOSS_CAP (gap)');
+        if (long ? b.low <= capPx : b.high >= capPx) return held(capPx, b.ts, 'HARD_LOSS_CAP');
+      }
+      if (checkEvery === 'bar' || i === bars.length - 1) {
+        const r = atClose(b.close, b.ts + 60_000);
+        if (r) return r;
+      }
+    }
   }
   const last = inHorizon[inHorizon.length - 1];
   const fullHorizon = last.ts + 60_000 >= horizon - 60_000;
@@ -304,20 +319,22 @@ SELECT coalesce(json_agg(json_build_object(
 FROM x;
 `;
 
-const USAGE = 'Usage: npx tsx apps/api/scripts/floor-n15-replay.ts (--print-sql | <fixture.json> [--ceilings CLASS:₹,...])';
+const USAGE = 'Usage: npx tsx apps/api/scripts/floor-n15-replay.ts (--print-sql | <fixture.json> [--ceilings CLASS:₹,...] [--check-every window|bar])';
 
 function main(argv: string[]): void {
   if (argv.includes('--print-sql')) {
     process.stdout.write(EXPORT_SQL);
     return;
   }
-  const file = argv.find((a) => !a.startsWith('--'));
+  const file = argv[0] && !argv[0].startsWith('--') ? argv[0] : undefined;
   if (!file) throw new Error(USAGE);
   const ci = argv.indexOf('--ceilings');
   const ceilings = ci >= 0 ? String(argv[ci + 1] ?? '') : N15_REPLAY_DEFAULT_CEILINGS;
   const env: Env = { HARD_LOSS_EXIT_RUPEES: '2000', HARD_LOSS_CEILING_BY_CLASS: ceilings };
   const trips = JSON.parse(readFileSync(file, 'utf8')) as TripFixture[];
-  process.stdout.write(renderMarkdown(trips.map((t) => replayTrip(t, env))) + '\n');
+  const ei = argv.indexOf('--check-every');
+  const every: CheckEvery = ei >= 0 && argv[ei + 1] === 'bar' ? 'bar' : 'window';
+  process.stdout.write(renderMarkdown(trips.map((t) => replayTrip(t, env, every))) + '\n');
 }
 
 if (require.main === module) main(process.argv.slice(2));

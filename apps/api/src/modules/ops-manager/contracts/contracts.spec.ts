@@ -187,7 +187,8 @@ const FIXTURES: Record<string, Record<Scenario, Rows>> = {
   },
   'flat-feed-mcx': {
     fresh: lineBars('MCX', GOLD_FUT, '2026-12-02T10:30:00', moving(30, 131000), 'GOLD'),
-    stale: lineBars('MCX', GOLD_FUT, '2026-12-02T10:30:00', moving(30, 131000), 'GOLD'),
+    // GOLD's closes identical 10:50–10:59 IST (so the generic stale → RED check covers the MCX query too)
+    stale: lineBars('MCX', GOLD_FUT, '2026-12-02T10:30:00', [...moving(20, 131000), ...flat(10, 131250)], 'GOLD'),
   },
 };
 
@@ -804,6 +805,12 @@ describe('F10 outcome contracts', () => {
       // flat 15:05–15:14: 10 continuous minutes → RED
       const r2 = await probeAt(ist('2026-12-02T15:20:00'), lineBars(nifty.exchange, nifty.token, '2026-12-02T14:55:00', [...moving(10, 25900), ...flat(10), ...moving(5, 26000)]));
       expect(r2.status).toBe('RED');
+    });
+
+    it('the NSE cut is dated (NSE_AUCTION_REGIME): flat 15:15–15:24 fires from 2026-12-07 (continuous to 15:30), not on 2026-12-01', async () => {
+      const bars = (ymd: string) => lineBars(nifty.exchange, nifty.token, `${ymd}T15:00:00`, [...moving(15, 25900), ...flat(10)]);
+      expect((await probeAt(ist('2026-12-07T15:26:00'), bars('2026-12-07'))).status).toBe('RED');
+      expect((await probeAt(ist('2026-12-01T15:26:00'), bars('2026-12-01'))).status).toBe('GREEN');
     });
 
     it('the post-close tail (15:30 onwards) does not fire', async () => {

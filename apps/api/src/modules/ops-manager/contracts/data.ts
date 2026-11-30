@@ -3,6 +3,7 @@
  * trading decision reads (seeded from docs/reviews/2026-11-29-full-check/data.md).
  */
 import { Prisma } from '@prisma/client';
+import { nseAnalysisToMin } from '../../exit-discipline/session-bars';
 import { futureExchangeFor, parseLineFutures } from '../../market-hub/hub-lines';
 import { INDEX_UNDERLYINGS } from '../../market-hub/underlying';
 import { liveSessionClock } from '../../trade-sentinel/overnight/overnight-calendar';
@@ -458,15 +459,16 @@ const newsEngineGrades: HealthContract = {
 export const FLAT_FEED_MIN_BARS = 10;
 /** How far back the flat-feed probe reads (bounded scan of candles_1m by ts). */
 export const FLAT_FEED_LOOKBACK_MIN = 30;
-/** NSE/BSE continuous trading ends here (IST minutes); 15:15–15:29 is the closing auction (frozen index / F&O-stock prints). */
-export const NSE_CONTINUOUS_END_MIN = 15 * 60 + 15;
-
 type FlatBar = { exchange: string; token: string; name?: unknown; ts: unknown; close: unknown };
 
-/** Is a bar starting at `ts` inside `venue`'s continuous session? NSE/BSE: open and before 15:15; MCX: venue hours. */
+/**
+ * Is a bar starting at `ts` inside `venue`'s continuous session? NSE/BSE: open and before the DATED auction cut
+ * (nseAnalysisToMin / NSE_AUCTION_REGIME: 15:15 from 2026-08-03, 15:30 from 2026-12-07), so the frozen closing-auction
+ * prints never count; MCX: its venue hours (late close and evening session included).
+ */
 export function inContinuousSession(venue: Venue, ts: Date, clock = liveSessionClock()): boolean {
   if (!clock.isOpen(venue, ts)) return false;
-  return venue === 'MCX' || istMinutes(ts) < NSE_CONTINUOUS_END_MIN;
+  return venue === 'MCX' || istMinutes(ts) < nseAnalysisToMin(ts.getTime());
 }
 
 /**
@@ -501,7 +503,7 @@ const flatFeed: HealthContract = {
   id: 'data.flat-feed-continuous',
   module: 'market-hub',
   files: [...CANDLE_FILES, 'apps/api/src/modules/market-hub/quote-poller.ts', 'apps/api/src/modules/market-hub/hub-engine.ts'],
-  purpose: `no pinned line's 1m closes stay identical for >= ${FLAT_FEED_MIN_BARS} consecutive minutes in the continuous session (NSE/BSE 09:15–15:15, MCX venue hours; NSE closing auction excluded)`,
+  purpose: `no pinned line's 1m closes stay identical for >= ${FLAT_FEED_MIN_BARS} consecutive minutes in the continuous session (NSE/BSE 09:15 to the dated auction cut — 15:15 from 2026-08-03, 15:30 from 2026-12-07; MCX venue hours; NSE closing auction excluded)`,
   when: 'any-venue',
   severity: 'TRADING',
   realertMin: REALERT_MIN.TRADING,

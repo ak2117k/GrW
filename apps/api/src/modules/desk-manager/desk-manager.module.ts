@@ -7,6 +7,8 @@ import { SETUP_WATCH_MARKET } from '../ai-setups/services/setup-watch.service';
 import { EntryEngineModule } from '../entry-engine/entry-engine.module';
 import { ExitAuthorityModule } from '../exit-authority/exit-authority.module';
 import { SUPREME_CONFIRM } from '../exit-authority/exit-authority.tokens';
+import { NewsDeskProvider } from '../news-engine/desk/news-desk.provider';
+import { NewsEngineModule } from '../news-engine/news-engine.module';
 import { SentinelExecutorModule } from '../sentinel-executor/sentinel-executor.module';
 import { SignalTraderModule } from '../signal-trader/signal-trader.module';
 import { TradeEngineModule } from '../trade-engine/trade-engine.module';
@@ -15,7 +17,7 @@ import { DeskMarketAdapter } from './adapters/desk-market.adapter';
 import { DeskManagerController } from './controllers/desk-manager.controller';
 import { DESK_MANAGER_CONFIG, type DeskManagerConfig } from './desk-manager.config';
 import { DeskGuardModule } from './desk-guard.module';
-import { DESK_ACTIONS, DESK_WAKE } from './domain/desk.types';
+import { DESK_ACTIONS, DESK_NEWS, DESK_WAKE } from './domain/desk.types';
 import { DeskActionsRepository } from './repositories/desk-actions.repository';
 import { DeskManagerRepository } from './repositories/desk-manager.repository';
 import { DeskStateRepository } from './repositories/desk-state.repository';
@@ -54,6 +56,9 @@ import { DESK_WAKE as TARGET_WATCH_WAKE, TargetWatchService } from './services/t
     // TargetWatchService, DeskActionsService, PendingEntryWatchService, DeskStateService and ManagerLlmService.
     // SUPREME_CONFIRM stays this module's own binding below (a local provider wins over the imported forwarder).
     ExitAuthorityModule,
+    // News engine (2026-11-29): NewsDeskProvider for DESK_NEWS. enabled() is false while NEWS_ENGINE=off, so the
+    // packet, the prompt and every OPEN route stay exactly as before (no news block, no news leads, no read).
+    NewsEngineModule,
   ],
   controllers: [DeskManagerController],
   providers: [
@@ -65,6 +70,8 @@ import { DESK_WAKE as TARGET_WATCH_WAKE, TargetWatchService } from './services/t
     { provide: DESK_STATE_GUARD, useExisting: DeskGuardService },
     // The health block's feed + agent status (audit 2026-11-27: was "unknown (status port not wired)" / {}).
     { provide: DESK_STATUS, useFactory: (ref: ModuleRef) => DeskStatusAdapter.fromModuleRef(ref), inject: [ModuleRef] },
+    // The news block + news leads (DeskStateRepository, DeskStateService) and act/fire-time acts (DeskActionsService).
+    { provide: DESK_NEWS, useExisting: NewsDeskProvider },
     // The manager (Task 4).
     DeskManagerRepository,
     ManagerLlmService,

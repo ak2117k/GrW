@@ -38,17 +38,19 @@ import { PromotionService, tradeIds } from './promotion';
  *    gradeAt = max(hold, the close of the next bar after the reference), so a horizon over a weekend/holiday still
  *    sees a session bar. Graded GRADE_DATA_LAG_MS after gradeAt.
  *
- * Revision in force (controller rulings), per (thread, underlying, backfilled), decided ONCE per gradeAt among the
- * revisions gradable at that gradeAt (unresolved, same gradeAt) — so it never closes all of them:
+ * Revision in force (controller rulings), per (thread, underlying, backfilled), decided ONCE per trading SESSION of
+ * gradeAt (sessionKeyOf: horizons 15:15 and 15:30 the same day are one call) among the unresolved revisions whose
+ * gradeAt falls in that session — so it never closes all of them. G* = the session's latest gradeAt; nothing in the
+ * session is graded before G* + lag, and the chosen one is graded at G*:
  *  - event-linked thread: the newest of them made BEFORE the event start; a revision made at/after the event start is
  *    closed 'post-event' (it could see the outcome). A thread whose only revisions are post-event therefore closes
  *    them all 'post-event' — intended: nothing was called before the event.
  *  - other threads: the newest of them made at least one trading session (the exchange's session length, counted in
- *    session time) before gradeAt; when none is that old, the newest of them.
- *  The others are closed 'superseded' (also early, before the hold ends, when a newer revision of the same gradeAt
- *  is already eligible). A revision with a different (e.g. shrunk) horizon has its own gradeAt and is decided at it.
- *  Grading runs in gradeAt order inside a tick and reads grades fresh, so a second revision of the same gradeAt is
- *  seen as already decided. A held view's due time is pushed to when it can next be graded (repo.deferView). No view
+ *    session time) before G*; when none is that old, the newest of them.
+ *  The others are closed 'superseded' (also early, before the hold ends, when a newer eligible revision in the same
+ *  session already exists). A revision whose (e.g. shrunk) horizon falls in another session is decided there.
+ *  Grading runs in gradeAt order inside a tick and reads grades fresh, so a second revision of an already-graded
+ *  session is seen as decided. A held view's due time is pushed to when it can next be graded (repo.deferView). No view
  *  stays open forever: 'bad-horizon', 'no-data' (prices / ATR missing 5 days after gradeAt), 'calendar-gap' (no
  *  session, 10 days after the horizon), 'no-event', 'no-thread'.
  *
@@ -137,6 +139,20 @@ function istMidnight(at: number, plusDays = 0): number {
 function sessionOn(clock: SessionClock, exchange: string, midnight: number): { open: number; close: number } | null {
   const w = clock.tradingWindow(exchange, new Date(midnight + 60_000));
   return w ? { open: midnight + w.openMin * 60_000, close: midnight + w.closeMin * 60_000 } : null;
+}
+
+/**
+ * The trading session an instant belongs to, as its IST date: the latest session that opened before `at` (a gradeAt
+ * after the close or over a weekend belongs to the last session it measures). null = none in 14 days.
+ */
+export function sessionKeyOf(clock: SessionClock, exchange: string, at: Date): string | null {
+  const t = at.getTime();
+  for (let d = 0; d <= 14; d++) {
+    const mid = istMidnight(t, -d);
+    const s = sessionOn(clock, exchange, mid);
+    if (s && s.open < t) return new Date(mid + IST_MS).toISOString().slice(0, 10);
+  }
+  return null;
 }
 
 /** Close of the first 15 m bar (aligned to the session open; the last bar ends at the close) that closes strictly after `at`. */
@@ -427,40 +443,50 @@ export class GraderService {
   private async earlySuperseded(view: NewsThreadViewRow, tv: ThreadView, t: Timing, now: Date, ctx: TickCtx): Promise<string | null> {
     if (t.event && view.madeAt.getTime() >= t.event.startsAt.getTime()) return 'post-event';
     const thread = (await ctx.thread(view.threadId)) as NewsThreadRow;
-    const g = t.gradeAt.getTime();
-    const limit = t.event ? t.event.startsAt.getTime() - 1 : (oneSessionBefore(this.clock, t.ex, t.gradeAt)?.getTime() ?? -Infinity);
-    const peers = await this.group(view, tv.underlying, thread, now, ctx);
-    const newer = peers.some(
-      (p) => p.r.id !== view.id && !ctx.closed.has(p.r.id) && !p.r.gradesComplete && p.r.revision > view.revision && p.timing?.gradeAt.getTime() === g && p.r.madeAt.getTime() <= limit,
+    const key = sessionKeyOf(this.clock, t.ex, t.gradeAt);
+    const peers = (await this.group(view, tv.underlying, thread, now, ctx)).filter(
+      (p) => p.r.id !== view.id && !ctx.closed.has(p.r.id) && !p.r.gradesComplete && !!p.timing && sessionKeyOf(this.clock, p.timing.ex, p.timing.gradeAt) === key,
     );
+    // The session's latest known gradeAt: later revisions can only push it (and the cutoff) later, never earlier.
+    const gStar = new Date(Math.max(t.gradeAt.getTime(), ...peers.map((p) => (p.timing as Timing).gradeAt.getTime())));
+    const limit = t.event ? t.event.startsAt.getTime() - 1 : (oneSessionBefore(this.clock, t.ex, gStar)?.getTime() ?? -Infinity);
+    const newer = peers.some((p) => p.r.revision > view.revision && p.r.madeAt.getTime() <= limit);
     return newer ? 'superseded' : null;
   }
 
-  /** Decide the revision in force for this entry's (thread, underlying, gradeAt) and grade it if it is this one. */
+  /**
+   * Decide the revision in force for this entry's (thread, underlying, trading session of gradeAt) — one call per
+   * session — and grade it, at the session's latest gradeAt, if it is this one.
+   */
   private async resolve(e: Entry, now: Date, ctx: TickCtx): Promise<Outcome> {
     const { view, tv, thread, timing } = e;
-    const g = timing.gradeAt.getTime();
+    const key = sessionKeyOf(this.clock, timing.ex, timing.gradeAt);
+    const inSession = (at: Date) => sessionKeyOf(this.clock, timing.ex, at) === key;
     const peers = await this.group(view, tv.underlying, thread, now, ctx);
     // Fresh grades (never cached in a tick): an earlier entry of this tick may have graded a peer just now.
     const gradesBy = new Map<string, NewsViewGradeRow | undefined>();
     for (const p of peers) gradesBy.set(p.r.id, (await this.repo.gradesOf(p.r.id)).find((x) => x.underlying === tv.underlying));
-    // Already decided at this gradeAt (a peer graded at the same instant): this one is superseded.
-    if (peers.some((p) => p.r.id !== view.id && gradesBy.get(p.r.id)?.horizonEnd.getTime() === g)) return { kind: 'close', reason: 'superseded' };
+    // Already decided for this session (a peer graded in it): this one is superseded.
+    if (peers.some((p) => p.r.id !== view.id && gradesBy.get(p.r.id) && inSession((gradesBy.get(p.r.id) as NewsViewGradeRow).horizonEnd))) {
+      return { kind: 'close', reason: 'superseded' };
+    }
     const epoch = peers.filter(
-      (p) => p.r.id === view.id || (!gradesBy.get(p.r.id) && !ctx.closed.has(p.r.id) && !p.r.gradesComplete && p.timing?.gradeAt.getTime() === g),
+      (p) => p.r.id === view.id || (!gradesBy.get(p.r.id) && !ctx.closed.has(p.r.id) && !p.r.gradesComplete && !!p.timing && inSession(p.timing.gradeAt)),
     );
+    const gStar = new Date(Math.max(timing.gradeAt.getTime(), ...epoch.flatMap((p) => (p.timing ? [p.timing.gradeAt.getTime()] : []))));
+    if (now.getTime() < gStar.getTime() + GRADE_DATA_LAG_MS) return { kind: 'held', until: gStar.getTime() + GRADE_DATA_LAG_MS };
     let chosen: NewsThreadViewRow | null;
     if (timing.event) {
       const start = timing.event.startsAt.getTime();
       if (view.madeAt.getTime() >= start) return { kind: 'close', reason: 'post-event' };
       chosen = newestOf(epoch.filter((p) => p.r.madeAt.getTime() < start).map((p) => p.r));
     } else {
-      const cutoff = oneSessionBefore(this.clock, timing.ex, timing.gradeAt);
+      const cutoff = oneSessionBefore(this.clock, timing.ex, gStar);
       const old = cutoff ? epoch.filter((p) => p.r.madeAt.getTime() <= cutoff.getTime()).map((p) => p.r) : [];
       chosen = newestOf(old.length ? old : epoch.map((p) => p.r));
     }
     if (chosen && chosen.id !== view.id) return { kind: 'close', reason: 'superseded' };
-    return this.grade(e, now, peers.map((p) => p.r), gradesBy);
+    return this.grade({ ...e, timing: { ...timing, gradeAt: gStar } }, now, peers.map((p) => p.r), gradesBy);
   }
 
   private async grade(e: Entry, now: Date, peers: NewsThreadViewRow[], gradesBy: Map<string, NewsViewGradeRow | undefined>): Promise<Outcome> {

@@ -358,6 +358,35 @@ describe('GraderService.tick', () => {
     expect(h.market.close15mAt).toHaveBeenCalledWith('NIFTY', ist('2026-12-02T15:30:00'), ist('2026-12-01T10:30:00'));
   });
 
+  it('session grouping: horizons 15:15 and 15:30 on the same session are ONE call — the in-force one, graded at the later gradeAt', async () => {
+    const h = harness({
+      threads: [thread()],
+      views: [
+        { id: 'early', threadId: 't1', madeAt: ist('2026-12-01T09:00:00'), views: [tv('NIFTY', ist('2026-12-02T15:15:00'), { probability: 0.6 })] },
+        { id: 'late', threadId: 't1', madeAt: ist('2026-12-01T11:00:00'), views: [tv('NIFTY', ist('2026-12-02T15:30:00'), { probability: 0.7 })] },
+      ],
+    });
+    // 15:40: the 15:15 one is past its lag but the session's later gradeAt (15:30) is not → nothing graded yet
+    expect((await h.svc.tick(ist('2026-12-02T15:40:00'))).graded).toBe(0);
+    expect(h.repo.markGradesComplete).toHaveBeenCalledWith('early', 'superseded');
+    await h.svc.tick(ist('2026-12-02T16:00:00'));
+    expect(h.grades.map((g) => [g.viewId, g.horizonEnd])).toEqual([['late', ist('2026-12-02T15:30:00')]]);
+  });
+
+  it('session grouping: when the older call is the one in force, it is graded at the later gradeAt of the session', async () => {
+    const h = harness({
+      threads: [thread()],
+      views: [
+        { id: 'old', threadId: 't1', madeAt: ist('2026-11-30T09:00:00'), views: [tv('NIFTY', ist('2026-12-02T15:30:00'))] },
+        // made inside the grading session: too young to be in force at 15:30
+        { id: 'young', threadId: 't1', madeAt: ist('2026-12-02T10:00:00'), views: [tv('NIFTY', ist('2026-12-02T15:15:00'))] },
+      ],
+    });
+    await h.svc.tick(ist('2026-12-02T16:00:00'));
+    expect(h.grades.map((g) => [g.viewId, g.horizonEnd])).toEqual([['old', ist('2026-12-02T15:30:00')]]);
+    expect(h.repo.markGradesComplete).toHaveBeenCalledWith('young', 'superseded');
+  });
+
   it('N1: a shrunk horizon is decided at its own gradeAt — both revisions graded, neither closed', async () => {
     const h = harness({
       threads: [thread()],

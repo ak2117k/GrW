@@ -36,7 +36,9 @@ describe('SignalContextService.trend — record-only trend tag block', () => {
     const b = await svc.trend({ signal: sig('BUY'), exchange: 'NFO', now: NOW });
     expect(b.status).toBe('present');
     const v = (b as { value: Record<string, unknown> }).value;
-    expect(v).toMatchObject({ tag: 'WITH', direction: 'BULL', trend: 'UP', timeframe: '15m', candleCount: 200, computedAt: NOW.toISOString() });
+    // 192 (2026-11-30 dated analysis cut): the fixture's 200 session buckets hold 8 closing-auction (15:15 IST)
+    // buckets, which the trend drops while the 15:15 auction applies (NSE_AUCTION_REGIME, 2026-11-10 fixture).
+    expect(v).toMatchObject({ tag: 'WITH', direction: 'BULL', trend: 'UP', timeframe: '15m', candleCount: 192, computedAt: NOW.toISOString() });
     expect(v.source).toContain('candles_1m Nifty 50');
     expect(repo.underlyingRef).toHaveBeenCalledWith('NIFTY', 'NFO', NOW);
     expect(feeds.fetchCandles).not.toHaveBeenCalled();
@@ -56,11 +58,11 @@ describe('SignalContextService.trend — record-only trend tag block', () => {
     const all = rising(200);
     const { svc } = make({ hub15mBars: jest.fn(async () => all.slice(150)), stored15mBars: jest.fn(async () => all.slice(0, 150)) });
     const b = await svc.trend({ signal: sig('BUY'), exchange: 'NFO', now: NOW });
-    expect((b as any).value).toMatchObject({ tag: 'WITH', candleCount: 200 });
+    expect((b as any).value).toMatchObject({ tag: 'WITH', candleCount: 192 }); // 200 − 8 closing-auction buckets (2026-11-30 cut)
     const thin = make({ hub15mBars: jest.fn(async () => all.slice(150)) });
     const u = await thin.svc.trend({ signal: sig('BUY'), exchange: 'NFO', now: NOW });
     expect(u.status).toBe('present');
-    expect((u as any).value).toMatchObject({ tag: 'UNKNOWN', candleCount: 50, reason: expect.stringContaining('need 120') });
+    expect((u as any).value).toMatchObject({ tag: 'UNKNOWN', candleCount: 48, reason: expect.stringContaining('need 120') }); // 50 − 2 closing-auction buckets (2026-11-30 cut)
   });
 
   it('the underlying line\'s session filters the bars: a pre-open 09:00 IST bucket and a post-close one are dropped', async () => {
@@ -68,7 +70,7 @@ describe('SignalContextService.trend — record-only trend tag block', () => {
     const junk = [Date.parse('2026-11-10T03:30:00Z'), Date.parse('2026-11-09T10:15:00Z')].map((ts) => ({ ts, open: 1, high: 999, low: 1, close: 999 }));
     const { svc } = make({ hub15mBars: jest.fn(async () => [...bars, ...junk]) });
     const v = (await svc.trend({ signal: sig('BUY'), exchange: 'NFO', now: NOW }) as any).value;
-    expect(v).toMatchObject({ candleCount: 200, lastBarAt: new Date(bars[199].ts).toISOString(), tag: 'WITH' });
+    expect(v).toMatchObject({ candleCount: 192 /* 200 − 8 closing-auction buckets (2026-11-30 cut) */, lastBarAt: new Date(bars[199].ts).toISOString(), tag: 'WITH' });
   });
 
   it('a failed read is unavailable with the reason; no price line is unavailable too', async () => {

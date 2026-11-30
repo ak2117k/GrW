@@ -12,16 +12,15 @@ describe('multi-timeframe staleness guard (F3, 2026-11-16)', () => {
     expect(expectedLatestBar(ist('2026-11-16', 8, 30), 'NSE')).toBe(ist('2026-11-13', 15, 30));
     expect(expectedLatestBar(ist('2026-11-16', 18, 0), 'NSE')).toBe(ist('2026-11-16', 15, 30));
   });
-  it('1m/15m bars from a previous session during market hours are stale; fresh ones are not', () => {
+  it('15m bars from a previous session during market hours are stale; fresh ones are not', () => {
     const now = ist('2026-11-16', 13, 0);
-    expect(staleReason('1m', [bar(ist('2026-11-13', 15, 29))], now, 'NSE')).toMatch(/^stale: newest 1m bar is 2026-11-13 15:29 IST/);
-    expect(staleReason('1m', [bar(ist('2026-11-16', 12, 55))], now, 'NSE')).toBeNull();
+    expect(staleReason('15m', [bar(ist('2026-11-13', 15, 15))], now, 'NSE')).toMatch(/^stale: newest 15m bar is 2026-11-13 15:15 IST/);
     expect(staleReason('15m', [bar(ist('2026-11-16', 12, 30))], now, 'NSE')).toBeNull();
     expect(staleReason('15m', [bar(ist('2026-11-11', 15, 15))], now, 'NSE')).toMatch(/^stale/);
   });
   it('pre-open Monday: Friday-close bars are fresh', () => {
     const now = ist('2026-11-16', 8, 30);
-    expect(staleReason('1m', [bar(ist('2026-11-13', 15, 29))], now, 'NSE')).toBeNull();
+    expect(staleReason('15m', [bar(ist('2026-11-13', 15, 15))], now, 'NSE')).toBeNull();
     expect(staleReason('1d', [bar(ist('2026-11-13', 0, 0))], now, 'NSE')).toBeNull();
   });
   it('daily: missing the previous session is stale', () => {
@@ -44,7 +43,7 @@ describe('multi-timeframe staleness guard (F3, 2026-11-16)', () => {
       expect(v.timeframes[tf]).toMatchObject({ available: false, reason: expect.stringMatching(/^stale/) });
     }
     expect(v.lastBarIst?.['15m']).toBeTruthy();
-    expect(v.alignment.unavailable).toBe(5);
+    expect(v.alignment.unavailable).toBe(4);
   });
   it('without now the view is exactly as before (no staleness, no lastBarIst)', () => {
     const v = multiTimeframeView({ exchange: 'NSE' });
@@ -53,16 +52,16 @@ describe('multi-timeframe staleness guard (F3, 2026-11-16)', () => {
 });
 
 describe('staleness is judged on session bars (2026-11-24)', () => {
-  it("Monday 09:20: Friday's close plus a 09:10 pre-open copy is stale (the copy is not a session bar)", () => {
+  it("Monday 09:20: Friday's close plus a 09:00 pre-open copy is stale (the copy is not a session bar)", () => {
     const now = ist('2026-11-16', 9, 20);
-    const one = [bar(ist('2026-11-13', 15, 29)), bar(ist('2026-11-16', 9, 10))];
-    const v = multiTimeframeView({ exchange: 'NSE', '1m': one, now });
-    expect(v.timeframes['3m']).toMatchObject({ available: false, reason: expect.stringMatching(/^stale: newest 1m bar is 2026-11-13 15:29/) });
+    const fifteen = [bar(ist('2026-11-13', 15, 15)), bar(ist('2026-11-16', 9, 0))];
+    const v = multiTimeframeView({ exchange: 'NSE', '15m': fifteen, now });
+    expect(v.timeframes['15m']).toMatchObject({ available: false, reason: expect.stringMatching(/^stale: newest 15m bar is 2026-11-13 15:15/) });
   });
-  it('18:00: flat post-close copies do not matter, the 15:29 bar is fresh', () => {
+  it('18:00: flat post-close copies do not matter, the 15:15 bar is fresh', () => {
     const now = ist('2026-11-16', 18, 0);
-    const one = [bar(ist('2026-11-16', 15, 29)), bar(ist('2026-11-16', 17, 59))];
-    const v = multiTimeframeView({ exchange: 'NSE', '1m': one, now });
-    expect(v.timeframes['3m']).not.toMatchObject({ reason: expect.stringMatching(/^stale/) });
+    const fifteen = [bar(ist('2026-11-16', 15, 15)), bar(ist('2026-11-16', 17, 45))];
+    const v = multiTimeframeView({ exchange: 'NSE', '15m': fifteen, now });
+    expect(v.timeframes['15m']).not.toMatchObject({ reason: expect.stringMatching(/^stale/) });
   });
 });

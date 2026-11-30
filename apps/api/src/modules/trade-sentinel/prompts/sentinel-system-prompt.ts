@@ -147,7 +147,7 @@ const VERSIONS_NEWS: Record<'off' | 'trg' | 'ed' | 'ed+trg', { cues: string; noC
 export function sentinelPromptVersion(o: SentinelPromptOptions): string {
   const key = o.discipline ? (o.triggers ? 'ed+trg' : 'ed') : o.triggers ? 'trg' : 'off';
   const table = o.news ? VERSIONS_NEWS : VERSIONS;
-  return `${o.cues ? table[key].cues : table[key].noCues}${o.lessons ? LESSONS_VERSION_SUFFIX : ''}${o.delta ? DELTA_VERSION_SUFFIX : ''}${o.equity ? EQUITY_VERSION_SUFFIX : ''}${o.squareOff ? SQUARE_OFF_VERSION_SUFFIX : ''}${o.anchors && o.discipline ? ANCHORS_VERSION_SUFFIX : ''}${o.authority ? AUTHORITY_VERSION_SUFFIX : ''}`;
+  return `${o.cues ? table[key].cues : table[key].noCues}${o.lessons ? LESSONS_VERSION_SUFFIX : ''}${o.delta ? DELTA_VERSION_SUFFIX : ''}${o.equity ? EQUITY_VERSION_SUFFIX : ''}${o.squareOff ? SQUARE_OFF_VERSION_SUFFIX : ''}${o.anchors && o.discipline ? ANCHORS_VERSION_SUFFIX : ''}${o.marketRead ? MARKET_READ_VERSION_SUFFIX : ''}${o.authority ? AUTHORITY_VERSION_SUFFIX : ''}`;
 }
 
 /** {@link sentinelPromptVersion} composed with the thesis prompt — what goes on the verdict row. */
@@ -276,15 +276,24 @@ export const V9_BLOCKS_INSERT = 'news.freshCount, news.asOf, events.upcoming, ev
 
 /**
  * Correctness review F2/F3 (2026-11-16): how to read flow.oiRead and indicators — the owner's top-down method
- * (trend, MACD agreement, five timeframes, OI confirmation, structure). Always rendered; the keys are present
- * only when the reads succeed. Ends with a newline.
+ * (trend, MACD agreement, four timeframes, OI confirmation, structure). Rendered with marketRead on; the keys are present
+ * only when the reads succeed. Ends with a newline. F9 (2026-11-30): 15m is the smallest timeframe — the 3m frame is
+ * gone from the text and the packet; the text is stamped {@link MARKET_READ_VERSION_SUFFIX} (+r2; the 3m text was the
+ * unstamped r1).
  */
 export const MARKET_READ_FIELD_LINE =
-  '- When present: flow.oiRead (the option chain of the underlying) and indicators (the chart of the underlying on five timeframes) — see below.\n';
+  '- When present: flow.oiRead (the option chain of the underlying) and indicators (the chart of the underlying on four timeframes, 15m the smallest) — see below.\n';
 export const MARKET_READ_LINES = [
   '- flow.oiRead, when present, is the option chain of the UNDERLYING (underlying scale, like flow.oiWalls). support and resistance are the strikes with the most put OI below spot and call OI above it — put writers defend support, call writers cap resistance, and price rarely breaks through a heavy wall without strong news or an unexpected event. Each wall has oiChg (today vs the previous session) and a trend: BUILT (writers adding — the wall is getting stronger), ABANDONED (writers leaving — the wall may give way) or STEADY. strikes lists the strikes near spot with buildUp per side: LONG_BUILDUP (OI up, premium up), SHORT_BUILDUP (OI up, premium down = fresh writing), SHORT_COVERING (OI down, premium up), LONG_UNWINDING (OI down, premium down). totals gives total call/put OI, their change and PCR; zone says where spot sits between support (0) and resistance (100). units says contracts or shares — never compare numbers across units. OI does not give direction by itself; use it to judge whether the chart\'s move has room or is running into a wall. Its read field is a plain summary.',
-  '- indicators, when present, reads the UNDERLYING\'s chart on 3m, 15m, 30m, 1h and 1d the way the owner does: for each timeframe the trend (EMA20 above EMA80 = UP), whether MACD agrees (histogram sign and whether it is rising or falling), where price sits against the two EMAs (and whether it is testing one — an EMA being tested is a level), the swing structure on 1d/1h/30m/15m (higher highs and higher lows = UPTREND, lower highs and lower lows = DOWNTREND, else RANGE, with the last swing high and low), and a verdict (BULLISH_CONFIRMED, BEARISH_CONFIRMED, BULLISH_WEAKENING, BEARISH_WEAKENING, MIXED). alignment counts the timeframes and names those that disagree with the daily; 1d is the higher-timeframe bias. Read top-down: a move with the daily and confirmed on most timeframes deserves room; a move against the daily, or a trend whose MACD is turning against it, is a warning. Then check flow.oiRead: does the option chain confirm the chart (no heavy wall just ahead in the trade\'s direction, the wall behind being BUILT)? Cite the timeframes and walls you used.',
+  '- indicators, when present, reads the UNDERLYING\'s chart on 15m, 30m, 1h and 1d the way the owner does (15m is the smallest timeframe; never judge on anything shorter):for each timeframe the trend (EMA20 above EMA80 = UP), whether MACD agrees (histogram sign and whether it is rising or falling), where price sits against the two EMAs (and whether it is testing one — an EMA being tested is a level), the swing structure on each (higher highs and higher lows = UPTREND, lower highs and lower lows = DOWNTREND, else RANGE, with the last swing high and low), and a verdict (BULLISH_CONFIRMED, BEARISH_CONFIRMED, BULLISH_WEAKENING, BEARISH_WEAKENING, MIXED). alignment counts the timeframes and names those that disagree with the daily; 1d is the higher-timeframe bias. Read top-down: a move with the daily and confirmed on most timeframes deserves room; a move against the daily, or a trend whose MACD is turning against it, is a warning. Then check flow.oiRead: does the option chain confirm the chart (no heavy wall just ahead in the trade\'s direction, the wall behind being BUILT)? Cite the timeframes and walls you used.',
 ].join('\n') + '\n';
+
+/**
+ * The stamp suffix for the market-read lines (SENTINEL_MARKET_READ exactly `true`), after +a* and before any +x1.
+ * r1 was the original (unstamped) text that read a 3m frame; r2 = F9 (2026-11-30), 15m the smallest.
+ * Market read off, every text and stamp is byte-identical.
+ */
+export const MARKET_READ_VERSION_SUFFIX = '+r2';
 
 /** The stamp suffix for the self-review lessons line (see the note on {@link SENTINEL_PROMPT_VERSION}). */
 export const LESSONS_VERSION_SUFFIX = '+l1';

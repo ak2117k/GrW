@@ -1,11 +1,14 @@
 /**
- * The owner's top-down read of a trade, one timeframe at a time (3m, 15m, 30m, 1h, 1d):
+ * The owner's top-down read of a trade, one timeframe at a time (15m, 30m, 1h, 1d):
  *   1. trend = EMA20 vs EMA80 on closes,
  *   2. does MACD(12,26,9) agree (histogram sign AND its slope over the last 3 bars),
  *   3. where price sits vs the two EMAs (and "testing" one within 0.25 x ATR14 of that timeframe),
  *   4. swing structure from pivots on 1d / 1h / 30m / 15m,
  * then an alignment summary. No single winner: every timeframe is reported; the daily is labelled the
  * higher-timeframe bias.
+ *
+ * F9 (2026-11-30): 15m is the smallest frame (the owner's standing rule: nothing is decided on 1m or 3m).
+ * The 3m frame built from 1m bars is gone, and so is the 1m input — the view reads 15m and daily bars only.
  *
  * PURE: no I/O, no clock. Bars are epoch-ms UTC, oldest first. Volume is ignored on purpose (15m
  * volumes in our DB are garbage).
@@ -21,9 +24,10 @@ export interface Bar {
   close: number;
 }
 
-export type Tf = '3m' | '15m' | '30m' | '1h' | '1d';
-export const TIMEFRAMES: readonly Tf[] = ['1d', '1h', '30m', '15m', '3m'];
-/** Timeframes that also get a swing-structure read. */
+export type Tf = '15m' | '30m' | '1h' | '1d';
+/** Top-down order; 15m is the smallest (F9 — no 3m, nothing built from 1m). */
+export const TIMEFRAMES: readonly Tf[] = ['1d', '1h', '30m', '15m'];
+/** Timeframes that also get a swing-structure read (all of them since F9 removed 3m). */
 const STRUCTURE_TFS: ReadonlySet<Tf> = new Set<Tf>(['1d', '1h', '30m', '15m']);
 
 export type Trend = 'UP' | 'DOWN' | 'FLAT';
@@ -80,7 +84,7 @@ export interface MultiTimeframeView {
   timeframes: Record<Tf, TimeframeResult>;
   alignment: Alignment;
   /** With `now` given: the newest bar of each source, IST text (null = none). Lets the reader see how fresh the read is. */
-  lastBarIst?: { '1m': string | null; '15m': string | null; '1d': string | null };
+  lastBarIst?: { '15m': string | null; '1d': string | null };
   /** With `now` given: the reference levels for a room check (null when unreadable). */
   levels?: DayLevels;
 }
@@ -96,7 +100,6 @@ export interface DayLevels {
 
 export interface MultiTimeframeInput {
   exchange: string;
-  '1m'?: readonly Bar[];
   '15m'?: readonly Bar[];
   '1d'?: readonly Bar[];
   /**
@@ -109,7 +112,7 @@ export interface MultiTimeframeInput {
 }
 
 /** Intraday source lag allowed past the latest expected bar (bars arrive late; 15m is stamped at its open). */
-export const STALE_LAG_MIN = { '1m': 10, '15m': 35 } as const;
+export const STALE_LAG_MIN = { '15m': 35 } as const;
 
 const istText = (ms: number) => new Date(ms + 330 * 60_000).toISOString().slice(0, 16).replace('T', ' ');
 const istDayStartUtc = (ms: number) => {
@@ -141,7 +144,7 @@ export function expectedLatestBar(now: number, exchange: string): number {
 }
 
 /** Null when fresh, else the reason. 1d must include the previous weekday's (or today's) bar. Pure. */
-export function staleReason(source: '1m' | '15m' | '1d', bars: readonly Bar[], now: number, exchange: string): string | null {
+export function staleReason(source: '15m' | '1d', bars: readonly Bar[], now: number, exchange: string): string | null {
   if (bars.length === 0) return null; // "no bars" is reported by the builder itself
   const last = bars[bars.length - 1].ts;
   if (source === '1d') {
@@ -424,7 +427,6 @@ function verdictOf(trend: Trend, h: number, slope: HistSlope, loc: Location): Ve
 export function multiTimeframeView(input: MultiTimeframeInput): MultiTimeframeView {
   const ex = input.exchange;
   const now = input.now;
-  const one = input['1m'];
   const fifteen = input['15m'];
   let daily = sanitizeBars(input['1d']);
 
@@ -435,7 +437,6 @@ export function multiTimeframeView(input: MultiTimeframeInput): MultiTimeframeVi
     const s = sessionBars(b, ex);
     return s.length ? s : sanitizeBars(b);
   };
-  const stale1m = now !== undefined && one ? staleReason('1m', judged(one), now, ex) : null;
   const stale15 = now !== undefined && fifteen ? staleReason('15m', judged(fifteen), now, ex) : null;
   if (now !== undefined && fifteen && !stale15) daily = withTodayDaily(daily, fifteen, ex, now);
   const stale1d = now !== undefined && input['1d'] ? staleReason('1d', daily, now, ex) : null;
@@ -448,7 +449,6 @@ export function multiTimeframeView(input: MultiTimeframeInput): MultiTimeframeVi
         : timeframeRead(bars, tf, { structure: STRUCTURE_TFS.has(tf) });
 
   const timeframes: Record<Tf, TimeframeResult> = {
-    '3m': build('3m', one ? aggregateBars(one, 3, ex) : null, 'no 1m bars', stale1m),
     '15m': build('15m', fifteen ? sessionBars(fifteen, ex) : null, 'no 15m bars', stale15),
     '30m': build('30m', fifteen ? aggregateBars(fifteen, 30, ex) : null, 'no 15m bars', stale15),
     '1h': build('1h', fifteen ? aggregateBars(fifteen, 60, ex) : null, 'no 15m bars', stale15),
@@ -461,7 +461,7 @@ export function multiTimeframeView(input: MultiTimeframeInput): MultiTimeframeVi
   return {
     timeframes,
     alignment: alignmentOf(timeframes),
-    ...(now !== undefined ? { lastBarIst: { '1m': lastOf(one), '15m': lastOf(fifteen), '1d': lastOf(daily) }, levels: dayLevels(daily, fifteen ?? [], ex, now) } : {}),
+    ...(now !== undefined ? { lastBarIst: { '15m': lastOf(fifteen), '1d': lastOf(daily) }, levels: dayLevels(daily, fifteen ?? [], ex, now) } : {}),
   };
 }
 

@@ -598,7 +598,7 @@ export type ContextPacket = {
     oiRead?: Block<Prisma.InputJsonValue>;
   };
   /**
-   * F3: the owner's top-down chart read of the UNDERLYING on 3m / 15m / 30m / 1h / 1d — trend (EMA20 vs
+   * F3: the owner's top-down chart read of the UNDERLYING on 15m / 30m / 1h / 1d (F9: 15m is the smallest; no 3m) — trend (EMA20 vs
    * EMA80), MACD agreement, price vs the EMAs, swing structure, and how many timeframes align.
    * Absent key ⇒ off or no candles.
    */
@@ -1150,7 +1150,7 @@ export class ContextPacketService {
 
   /**
    * The market read for an UNDERLYING with no position yet (2026-11-16, the AI entry judge): the same
-   * news & events v2 blocks, option-chain read (flow.oiRead) and 5-timeframe read (indicators) the exit
+   * news & events v2 blocks, option-chain read (flow.oiRead) and 4-timeframe read (indicators, 15m the smallest) the exit
    * judge sees, each bounded and fail-open (null / an absent block with its reason). Never throws.
    */
   async marketRead(
@@ -1193,7 +1193,7 @@ export class ContextPacketService {
     const ex = entry.exchange === 'MCX' ? 'MCX' : 'NSE';
     const v = await this.bounded('multi-timeframe', () => this.mtfReader!.read(tick.structureSymbol!, ex, entry.userId));
     if (!v) return null;
-    return present(v as unknown as Prisma.InputJsonValue, 'multi-timeframe (candles: 3m from 1m, 15m, 30m and 1h from 15m, 1d; EMA20/EMA80, MACD 12/26/9, swing pivots; volume ignored)', at);
+    return present(v as unknown as Prisma.InputJsonValue, 'multi-timeframe (candles: 15m, 30m and 1h from 15m, 1d; EMA20/EMA80, MACD 12/26/9, swing pivots; volume ignored)', at);
   }
 
   /**

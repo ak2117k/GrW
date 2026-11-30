@@ -7,14 +7,12 @@ import { multiTimeframeView, type Bar, type MultiTimeframeView } from './multi-t
 
 const CACHE_MS = 60_000;
 const CACHE_MAX = 200;
-/** Rows per timeframe: ~5 sessions of 1m, ~40 of 15m, ~250 daily (MCX sessions are 14.5 h, NSE 6.25 h). */
+/** Rows per timeframe: ~40 sessions of 15m, ~250 daily (MCX sessions are 14.5 h, NSE 6.25 h). No 1m (F9: 15m is the smallest frame). */
 const TAKE = {
-  NSE: { '1m': 2_000, '15m': 1_100 },
-  MCX: { '1m': 4_500, '15m': 2_400 },
+  NSE: { '15m': 1_100 },
+  MCX: { '15m': 2_400 },
   '1d': 250,
 } as const;
-/** Fewer `candles` 1m rows than this and the hub's candles_1m is read instead (it is the live writer). */
-const MIN_1M_ROWS = 300;
 
 /**
  * Broker history (correctness review F3, 2026-11-16): our `candles` / `candles_1m` tables are only
@@ -23,13 +21,13 @@ const MIN_1M_ROWS = 300;
  * per-user path, paced by the session's historical gate), each timeframe on its own refresh cadence:
  * a held symbol costs ~1 call a minute on average. The account is throttled at times (16 Nov), so a
  * partial or failed fetch keeps the previous bars and the staleness guard decides whether they still count.
- * Lookbacks give EMA80 room: 1m 4 days, 15m 30 days, 1d 400 days.
+ * Lookbacks give EMA80 room: 15m 30 days, 1d 400 days. No 1m is fetched (F9, 2026-11-30: 15m is the smallest frame;
+ * the 3m frame that needed it is gone, and every 1m call only spent the shared historical gate).
  */
-/** Angel's getCandleData interval per timeframe; one window per call stays inside Angel's per-interval range limits (1m 30 d, 15m 200 d, 1d 2000 d). */
-export const ANGEL_INTERVAL = { '1m': 'ONE_MINUTE', '15m': 'FIFTEEN_MINUTE', '1d': 'ONE_DAY' } as const;
+/** Angel's getCandleData interval per timeframe; one window per call stays inside Angel's per-interval range limits (15m 200 d, 1d 2000 d). */
+export const ANGEL_INTERVAL = { '15m': 'FIFTEEN_MINUTE', '1d': 'ONE_DAY' } as const;
 export const BROKER_FETCH = {
-  // 3m EMA80 needs ~300 1m bars (< 1 session); 1h EMA80 needs ~100 hours (~15 sessions) of 15m.
-  '1m': { days: 4, refreshMs: 2 * 60_000 },
+  // 1h EMA80 needs ~100 hours (~15 sessions) of 15m.
   '15m': { days: 30, refreshMs: 5 * 60_000 },
   '1d': { days: 400, refreshMs: 6 * 3_600_000 },
 } as const;
@@ -49,13 +47,13 @@ export const MTF_BAR_HISTORY = 'SENTINEL_MTF_BAR_HISTORY';
 type Candle = { timestamp: Date | string; open: number; high: number; low: number; close: number };
 
 /**
- * Loads an UNDERLYING's 1m / 15m / 1d bars and returns the pure {@link multiTimeframeView} read, with
+ * Loads an UNDERLYING's 15m / 1d bars and returns the pure {@link multiTimeframeView} read, with
  * the staleness guard on (`now`): a source whose newest bar is older than the session it should cover
  * is reported stale, never read as current.
  *
  * Source per timeframe: the broker (owner's session, cached per cadence) when a userId and the feed
- * manager are available and the fetch returns bars; else the `candles` table (1m falling back to the
- * hub's candles_1m; 15m and 1d also rolled up from candles_1m, whichever series ends newer). Resolution, as the overnight scorecard resolves underlyings:
+ * manager are available and the fetch returns bars; else the `candles` table (15m and 1d also rolled up from the
+ * hub's candles_1m, whichever series ends newer). Resolution, as the overnight scorecard resolves underlyings:
  *   - an index (NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY, SENSEX) → its index token row (INDEX_UNDERLYINGS),
  *   - exchange MCX → the nearest live future of that name (symbol ending FUT),
  *   - else the NSE cash line (`<SYM>-EQ`, then `<SYM>`), falling back to an MCX future when no cash line exists.
@@ -118,13 +116,11 @@ export class MultiTimeframeReaderService {
       }
       const take = inst.exchange === 'MCX' ? TAKE.MCX : TAKE.NSE;
       // Sequential: the owner's session paces historical calls anyway; a burst only queues behind the gate.
-      const b1 = await this.fromBroker(userId, inst, '1m');
       const b15 = await this.fromBroker(userId, inst, '15m');
       const bd = await this.fromBroker(userId, inst, '1d');
-      const m1 = b1 ?? (await this.dbOneMinute(inst, take['1m']));
       const m15 = b15 ?? fresher(await this.bars(inst.id, '15m', take['15m']), await this.hubFifteen(inst, take['15m']));
       const d1 = bd ?? fresher(await this.bars(inst.id, '1d', TAKE['1d']), await this.hubDaily(inst, TAKE['1d']));
-      return multiTimeframeView({ exchange: inst.exchange, '1m': m1, '15m': m15, '1d': d1, now: Date.now() });
+      return multiTimeframeView({ exchange: inst.exchange, '15m': m15, '1d': d1, now: Date.now() });
     } catch (e) {
       this.logger.warn(`multi-timeframe: read failed for ${sym} (${ex || '?'}): ${(e as Error)?.message ?? e}`);
       return null;
@@ -160,13 +156,6 @@ export class MultiTimeframeReaderService {
     }
   }
 
-  private async dbOneMinute(inst: Inst, take: number): Promise<Bar[]> {
-    const m1 = await this.bars(inst.id, '1m', take);
-    if (m1.length >= MIN_1M_ROWS) return m1;
-    const h = await this.hubBars(inst, take);
-    return h.length > m1.length ? h : m1;
-  }
-
   private async resolve(sym: string, ex: string): Promise<Inst | null> {
     const idx = INDEX_UNDERLYINGS[sym];
     if (idx) {
@@ -192,7 +181,7 @@ export class MultiTimeframeReaderService {
   }
 
   /** Newest `take` rows of one timeframe (index instrumentId+timeframe+timestamp), oldest first. Timestamps are UTC without zone. */
-  private async bars(instrumentId: string, timeframe: '1m' | '15m' | '1d', take: number): Promise<Bar[]> {
+  private async bars(instrumentId: string, timeframe: '15m' | '1d', take: number): Promise<Bar[]> {
     const rows = await this.prisma.candle.findMany({
       where: { instrumentId, timeframe },
       select: { timestamp: true, open: true, high: true, low: true, close: true },
@@ -200,22 +189,6 @@ export class MultiTimeframeReaderService {
       take,
     });
     return rows.reverse().map((r) => ({ ts: r.timestamp.getTime(), open: r.open, high: r.high, low: r.low, close: r.close }));
-  }
-
-  /**
-   * The hub's tick-built 1m bars (candles_1m), newest `take` SESSION minutes, oldest first. Empty on failure. Filtered in
-   * SQL (market-hub session-sql) so the LIMIT covers ~5 NSE sessions, not ~170 off-session rows a day of flat copies.
-   */
-  private async hubBars(inst: Inst, take: number): Promise<Bar[]> {
-    try {
-      const rows = await this.prisma.$queryRaw<Array<{ ts: Date; open: number; high: number; low: number; close: number }>>`
-        SELECT ts, open, high, low, close FROM "candles_1m"
-        WHERE exchange = ${inst.exchange} AND token = ${inst.token} AND ts >= ${new Date(Date.now() - 10 * 86_400_000)}${sessionMinuteFilter(inst.exchange)}
-        ORDER BY ts DESC LIMIT ${take}`;
-      return rows.reverse().map((r) => ({ ts: new Date(r.ts).getTime(), open: Number(r.open), high: Number(r.high), low: Number(r.low), close: Number(r.close) }));
-    } catch {
-      return [];
-    }
   }
 
   /**

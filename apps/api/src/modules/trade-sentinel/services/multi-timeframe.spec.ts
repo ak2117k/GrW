@@ -5,6 +5,7 @@ import {
   sessionBars,
   swingStructure,
   timeframeRead,
+  TIMEFRAMES,
   type Bar,
   type TimeframeRead,
 } from './multi-timeframe';
@@ -168,44 +169,65 @@ describe('swing structure', () => {
     expect(swingStructure(zig(0)).kind).toBe('RANGE');
   });
 
-  it('is attached on structure timeframes only', () => {
-    const up = sessionSeries(5, 1, (i) => 100 * 1.0002 ** i);
-    const v = multiTimeframeView({ exchange: 'NSE', '1m': up });
-    const r3 = read(v.timeframes['3m']);
-    expect(r3.structure).toBeUndefined();
+  it('is attached on every timeframe (15m is the smallest, and it gets one too)', () => {
+    const up = sessionSeries(40, 15, (i) => 100 * 1.001 ** i);
+    const v = multiTimeframeView({ exchange: 'NSE', '15m': up });
+    expect(read(v.timeframes['15m']).structure?.kind).toBeDefined();
+  });
+});
+
+describe('F9 (2026-11-30): 15m is the smallest timeframe — no 3m, nothing built from 1m', () => {
+  const up1m = sessionSeries(5, 1, (i) => 100 * 1.0002 ** i);
+  const up15 = sessionSeries(40, 15, (i) => 100 * 1.001 ** i).slice(0, -1);
+
+  it('timeframe list starts at 15m', () => {
+    expect([...TIMEFRAMES]).toEqual(['1d', '1h', '30m', '15m']);
+    expect(TIMEFRAMES[TIMEFRAMES.length - 1]).toBe('15m');
+  });
+
+  it('the view has no 3m frame even when 1m bars are passed in, and the summary never names one', () => {
+    const v = multiTimeframeView({ exchange: 'NSE', '1m': up1m, '15m': up15 } as never);
+    expect(Object.keys(v.timeframes).sort()).toEqual(['15m', '1d', '1h', '30m']);
+    expect(v.alignment.summary).not.toMatch(/\b3m\b/);
+    expect(JSON.stringify(v)).not.toMatch(/"3m"/);
+  });
+
+  it('with now: lastBarIst names only the 15m and daily sources (no 1m)', () => {
+    const now = up15[up15.length - 1].ts + 60_000;
+    const v = multiTimeframeView({ exchange: 'NSE', '1m': up1m, '15m': up15, now } as never);
+    expect(Object.keys(v.lastBarIst ?? {}).sort()).toEqual(['15m', '1d']);
   });
 });
 
 describe('multiTimeframeView', () => {
-  const up1m = sessionSeries(5, 1, (i) => 100 * 1.0002 ** i);
   // Ends at the 15:00 bar so the newest 30m / 1h buckets are complete (a partial 15:15 bucket moves less).
   const up15 = sessionSeries(40, 15, (i) => 100 * 1.001 ** i).slice(0, -1);
   const updaily = fromCloses(series(250, (i) => 100 * 1.003 ** i), 0.1, 0, 86_400_000);
   const downdaily = fromCloses(series(250, (i) => 100 * (2 - 1.002 ** i)), 0.1, 0, 86_400_000);
 
   it('all up: every timeframe bullish-confirmed and aligned', () => {
-    const v = multiTimeframeView({ exchange: 'NSE', '1m': up1m, '15m': up15, '1d': updaily });
-    for (const tf of ['3m', '15m', '30m', '1h', '1d'] as const) expect(read(v.timeframes[tf]).verdict).toBe('BULLISH_CONFIRMED');
+    const v = multiTimeframeView({ exchange: 'NSE', '15m': up15, '1d': updaily });
+    for (const tf of ['15m', '30m', '1h', '1d'] as const) expect(read(v.timeframes[tf]).verdict).toBe('BULLISH_CONFIRMED');
     expect(read(v.timeframes['1h']).structure?.kind).toBeDefined();
-    expect(v.alignment).toMatchObject({ bullish: 5, bearish: 0, mixed: 0, unavailable: 0, higherTimeframeBias: 'BULLISH_CONFIRMED', disagreeWithDaily: [] });
+    expect(v.alignment).toMatchObject({ bullish: 4, bearish: 0, mixed: 0, unavailable: 0, higherTimeframeBias: 'BULLISH_CONFIRMED', disagreeWithDaily: [] });
     expect(v.alignment.summary).toMatch(/timeframes aligned bullish$/);
   });
 
   it('daily down vs intraday up: reports both and names the disagreement', () => {
-    const v = multiTimeframeView({ exchange: 'NSE', '1m': up1m, '15m': up15, '1d': downdaily });
-    expect(v.alignment.bullish).toBe(4);
+    const v = multiTimeframeView({ exchange: 'NSE', '15m': up15, '1d': downdaily });
+    expect(v.alignment.bullish).toBe(3);
     expect(v.alignment.bearish).toBe(1);
     expect(v.alignment.higherTimeframeBias).toBe('BEARISH_CONFIRMED');
-    expect(v.alignment.disagreeWithDaily).toEqual(['1h', '30m', '15m', '3m']);
-    expect(v.alignment.summary).toMatch(/^1d down, 1h up, 30m up, 15m up, 3m up — timeframes disagree$/);
+    expect(v.alignment.disagreeWithDaily).toEqual(['1h', '30m', '15m']);
+    expect(v.alignment.summary).toMatch(/^1d down, 1h up, 30m up, 15m up — timeframes disagree$/);
   });
 
   it('missing inputs are unavailable with a reason, not errors', () => {
     const v = multiTimeframeView({ exchange: 'NSE', '1d': downdaily });
-    expect(v.timeframes['3m']).toEqual({ available: false, tf: '3m', reason: 'no 1m bars' });
+    expect(v.timeframes['15m']).toEqual({ available: false, tf: '15m', reason: 'no 15m bars' });
     expect(v.timeframes['1h']).toEqual({ available: false, tf: '1h', reason: 'no 15m bars' });
-    expect(v.alignment.unavailable).toBe(4);
-    expect(v.alignment.summary).toContain('3m n/a');
+    expect(v.alignment.unavailable).toBe(3);
+    expect(v.alignment.summary).toContain('15m n/a');
     expect(v.alignment.summary).toMatch(/timeframes aligned bearish$/);
   });
 

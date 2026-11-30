@@ -22,7 +22,7 @@ describe('MultiTimeframeReaderService (F3 data fix)', () => {
     const svc = new MultiTimeframeReaderService(prisma as never, feeds as never);
     const v = await svc.read('ADANIGREEN', 'NSE', 'owner');
     expect(v).not.toBeNull();
-    expect(feeds.fetchCandleWindow.mock.calls.map((c) => c[2])).toEqual(['ONE_MINUTE', 'FIFTEEN_MINUTE', 'ONE_DAY']);
+    expect(feeds.fetchCandleWindow.mock.calls.map((c) => c[2])).toEqual(['FIFTEEN_MINUTE', 'ONE_DAY']); // F9: no 1m — 15m is the smallest frame
     expect(feeds.fetchCandleWindow.mock.calls[0].slice(0, 2)).toEqual(['owner', { token: '3563', exchange: 'NSE' }]);
     expect(prisma.candle.findMany).not.toHaveBeenCalled();
     expect(v!.lastBarIst).toBeDefined();
@@ -41,7 +41,7 @@ describe('MultiTimeframeReaderService (F3 data fix)', () => {
     const svc = new MultiTimeframeReaderService(prismaFake(0) as never, feeds as never);
     await svc.read('ADANIGREEN', 'NSE', 'owner');
     await svc.read('ADANIGREEN', 'NSE', 'owner');
-    expect(feeds.fetchCandleWindow).toHaveBeenCalledTimes(3);
+    expect(feeds.fetchCandleWindow).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -61,7 +61,7 @@ describe('MultiTimeframeReaderService stale-while-revalidate', () => {
       expect(realNow() - t0).toBeLessThan(200);
       expect(second).toBe(first);
       await new Promise((r) => setImmediate(r));
-      expect(feeds.fetchCandleWindow).toHaveBeenCalledTimes(4); // one background refresh started
+      expect(feeds.fetchCandleWindow).toHaveBeenCalledTimes(3); // one background refresh started
     } finally {
       Date.now = realNow;
       release(candles(300, 60_000));
@@ -69,16 +69,15 @@ describe('MultiTimeframeReaderService stale-while-revalidate', () => {
   });
 });
 
-describe('MultiTimeframeReaderService hub 1m fallback: session minutes only (2026-11-24)', () => {
-  it('filters candles_1m to the session in SQL, before the LIMIT (NSE 09:15–15:30; MCX 09:00–23:55)', async () => {
-    const { capturedSql, sessionBounds } = await import('../../market-hub/testing/captured-sql');
-    const prisma = prismaFake(5); // fewer `candles` 1m rows than MIN_1M_ROWS → candles_1m is read
-    const svc = new MultiTimeframeReaderService(prisma as never);
-    await svc.read('ADANIGREEN', 'NSE', null);
-    const q = capturedSql(prisma.$queryRaw.mock.calls);
-    expect(q.text).toMatch(/FROM "candles_1m"/);
-    expect(sessionBounds(q)).toEqual({ from: '09:15', to: '15:30' });
-    expect(q.text.indexOf('AT TIME ZONE')).toBeLessThan(q.text.indexOf('LIMIT'));
+describe('F9 (2026-11-30): no 1m bars are loaded — 15m is the smallest frame', () => {
+  it('the database path reads only 15m and 1d (table + hub roll-ups), never 1m rows', async () => {
+    const prisma = prismaFake(5);
+    const v = await new MultiTimeframeReaderService(prisma as never).read('ADANIGREEN', 'NSE', null);
+    const tfs = prisma.candle.findMany.mock.calls.map((c) => (c[0] as { where: { timeframe: string } }).where.timeframe);
+    expect(tfs).not.toContain('1m');
+    // every candles_1m read is a 15m or daily roll-up (bucket_s / ist_date), never raw 1m bars
+    for (const c of prisma.$queryRaw.mock.calls) expect((c[0] as string[]).join('?')).toMatch(/bucket_s|ist_date/);
+    expect(Object.keys(v!.timeframes)).not.toContain('3m');
   });
 });
 

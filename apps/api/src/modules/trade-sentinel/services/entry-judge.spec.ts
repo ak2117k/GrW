@@ -1,10 +1,16 @@
-import { entryRoom, oiQuality, parseEntryVerdict } from './entry-judge';
+import { ENTRY_JUDGE_PROMPT_VERSION, ENTRY_JUDGE_SYSTEM, entryRoom, oiQuality, parseEntryVerdict } from './entry-judge';
 import { EntryJudgeService, parseEntryJudgeMode } from './entry-judge.service';
 
 const reply = (o: unknown) => ({ stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify(o) }] });
-const ok = { decision: 'WAIT', confidence: 'high', reason: 'Bouncing off the prior-day low; 3m higher lows against a PE.', checks: { topDown: 'a', room: 'b', oi: 'c', recentExit: 'd', newsEvents: 'e' } };
+const ok = { decision: 'WAIT', confidence: 'high', reason: 'Bouncing off the prior-day low; 15m higher lows against a PE.', checks: { topDown: 'a', room: 'b', oi: 'c', recentExit: 'd', newsEvents: 'e' } };
 
 describe('entry judge — pure parts (F4)', () => {
+  it('F9: entry-judge prompt text contains no "3m" (15m is the smallest frame) and its version is bumped', () => {
+    expect(ENTRY_JUDGE_SYSTEM).not.toMatch(/\b3m\b/);
+    expect(ENTRY_JUDGE_SYSTEM).toMatch(/1d, 1h, 30m, 15m/);
+    expect(ENTRY_JUDGE_PROMPT_VERSION).toBe('ej2');
+  });
+
   it('parses a verdict and refuses malformed replies', () => {
     expect(parseEntryVerdict(reply(ok)).decision).toBe('WAIT');
     expect(() => parseEntryVerdict(reply({ ...ok, decision: 'MAYBE' }))).toThrow(/decision/);

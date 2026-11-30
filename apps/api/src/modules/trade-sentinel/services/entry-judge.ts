@@ -14,11 +14,17 @@ export interface EntryVerdict {
   checks: { topDown: string; room: string; oi: string; recentExit: string; newsEvents: string };
 }
 
+/**
+ * The version of {@link ENTRY_JUDGE_SYSTEM}. ej1 = the original text (unstamped, 2026-11-16, read a 3m frame);
+ * ej2 = F9 (2026-11-30): 15m is the smallest timeframe, no 3m. Bump on every text change.
+ */
+export const ENTRY_JUDGE_PROMPT_VERSION = 'ej2';
+
 export const ENTRY_JUDGE_SYSTEM = [
   'You decide whether to OPEN a new option position on an Indian index, stock or MCX commodity. An engine has proposed it (candidate.source) for a direction (candidate.direction: BULLISH = buy a CE, BEARISH = buy a PE) with its own reasons (candidate.engineReasons). The engines enter on simple rules; your job is the owner\'s full analysis. Answer ENTER only when that analysis supports entering NOW; WAIT when it may support it later (a pullback, a level to clear, a reversal to fail); SKIP when it does not.',
   '',
   'The owner\'s method, in this order:',
-  '1. TOP-DOWN TREND (indicators): for each timeframe 1d, 1h, 30m, 15m, 3m — trend (EMA20 vs EMA80), whether MACD agrees (histogram sign and slope), where price sits against the EMAs (an EMA being tested is a level), and the swing structure (higher highs/lows, lower highs/lows, range). 1d is the higher-timeframe bias. Enter with the bias only when the intermediate timeframes (1h/30m/15m) agree and the lowest (15m/3m) is not reversing against the trade. A daily trend in your favour while the 3m/15m are making a counter-move (price back above VWAP / EMA20, higher lows for a PE, lower highs for a CE) is a WAIT, not an ENTER. A timeframe marked unavailable or stale is unseen — say so.',
+  '1. TOP-DOWN TREND (indicators): for each timeframe 1d, 1h, 30m, 15m — trend (EMA20 vs EMA80), whether MACD agrees (histogram sign and slope), where price sits against the EMAs (an EMA being tested is a level), and the swing structure (higher highs/lows, lower highs/lows, range). 1d is the higher-timeframe bias. Enter with the bias only when the intermediate timeframes (1h/30m) agree and the lowest (15m) is not reversing against the trade. 15m is the smallest timeframe: never judge on anything shorter. A daily trend in your favour while the 15m is making a counter-move (price back above VWAP / EMA20, higher lows for a PE, lower highs for a CE) is a WAIT, not an ENTER. A timeframe marked unavailable or stale is unseen — say so.',
   '2. MACD AGREEMENT: a trend whose MACD is turning against it is weakening — a warning, not a confirmation.',
   '3. OI (oi.read): put OI marks support, call OI resistance; price rarely breaks a heavy wall without strong news. A wall being BUILT in the trade\'s way is a reason not to enter; one being ABANDONED may let price through. oi.quality THIN or NO_DATA means the chain says nothing — never treat it as confirmation.',
   '4. ROOM (room): the distance from the price to the next level in the trade\'s direction — the previous day\'s low/high, today\'s low/high, the nearest OI wall — in daily ATR and in N15 (the 15m ATR). Little room (under ~0.5 daily ATR or ~1.5 N15 to a level that held before) means the move is likely spent: WAIT for a clean break and retest instead of buying into the level. Also look at how far price has ALREADY moved in the trade\'s direction in the last 30–60 minutes: entering after an extended move (well over 1.5 N15) is chasing.',

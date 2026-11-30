@@ -65,9 +65,12 @@ export function cutLossRealActs(env: Record<string, string | undefined> = proces
 
 export type N15Reading ={ n: number; bars: number; method: 'atr14-15m' | 'mean-tr-15m'; at: string };
 
-/** The IST session window (minutes after midnight) a 15-minute bar must START inside; null = keep every bar. */
+/**
+ * The IST ANALYSIS window (minutes after midnight) a 15-minute bar must START inside; null = keep every bar.
+ * 2026-11-30: NSE/BSE/NFO/BFO end 15:15 — the closing auction's frozen 15:15–15:29 bars are not 15-minute noise.
+ */
 function sessionWindow(exchange: string | null | undefined): [number, number] | null {
-  const s = venueSession(exchange); // exit-discipline/session-bars: the one source of truth
+  const s = venueSession(exchange, 'analysis'); // exit-discipline/session-bars: the one source of truth
   return s ? [s.fromMin, s.toMin] : null;
 }
 

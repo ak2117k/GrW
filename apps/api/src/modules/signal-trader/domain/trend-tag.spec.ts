@@ -92,8 +92,9 @@ describe('session bars only — 2026-11-23 BANKNIFTY pre-open (prod bug)', () =>
 
   it('after the fix at 09:21 (NSE line): no pre-open / off-hours bucket, the reading is from the previous session and says so', () => {
     const r = tag(at('09:21'), 'NSE');
-    expect(r.lastBarAt).toBe(new Date(fx.ist('2026-11-20 15:15')).toISOString());
-    expect(r.candleCount).toBe(125); // 5 sessions × 25 buckets — the 02:00 / post-close flat buckets are gone
+    // 15:00 (2026-11-30): the 15:15 closing-auction bucket is not a trend bar (analysis window ends 15:15).
+    expect(r.lastBarAt).toBe(new Date(fx.ist('2026-11-20 15:00')).toISOString());
+    expect(r.candleCount).toBe(120); // 5 sessions × 24 buckets — the 02:00 / auction / post-close flat buckets are gone
     expect(r.tag).not.toBe('UNKNOWN');
     expect(r.note).toContain(NO_SESSION_BAR_YET);
   });
@@ -110,7 +111,7 @@ describe('session bars only — 2026-11-23 BANKNIFTY pre-open (prod bug)', () =>
     const r = classifyTrend({ kind: 'CE', side: 'BUY', bars: few, now, source: 'fixture', exchange: 'NSE' });
     expect(r.tag).toBe('UNKNOWN');
     expect(r.reason).toContain(NO_SESSION_BAR_YET);
-    expect(r.reason).toContain('25 completed 15m bars, need 120');
+    expect(r.reason).toContain('24 completed 15m bars, need 120'); // 09:15–15:00 buckets; 15:15 auction dropped
   });
 
   it('MCX keeps its 09:00 bucket (session opens 09:00)', () => {

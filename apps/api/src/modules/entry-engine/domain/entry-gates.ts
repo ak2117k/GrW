@@ -1,6 +1,6 @@
 import { heikinCloses, lastEma, macdHistogram, rsi } from '../../overnight-scorecard/domain/indicators';
 import { classifyTrend, mergeTrendBars, TREND_MAX_BARS, type TrendBar, type TrendTag } from '../../signal-trader/domain/trend-tag';
-import { MCX_SESSION, NSE_SESSION } from '../../exit-discipline/session-bars';
+import { MCX_SESSION, NSE_ANALYSIS_SESSION } from '../../exit-discipline/session-bars';
 import { ENTRY_ENGINE, type Bar1m, type Direction } from './entry-decision';
 
 /**
@@ -37,10 +37,13 @@ const r4 = (x: number | null) => (x === null ? null : Math.round(x * 10_000) / 1
 
 // ───────────────────────────── session bars ─────────────────────────────
 
-/** The trading session's bucket-start window (IST minutes after midnight) by the price line's exchange. */
+/**
+ * The ANALYSIS bucket-start window (IST minutes after midnight) by the price line's exchange. NSE family ends 15:15
+ * (2026-11-30): the closing auction's frozen 15:15–15:29 prints are not bars for RSI / ATR / extension.
+ */
 export function sessionWindow(lineExchange: string): { fromMin: number; toMin: number } {
   // exit-discipline/session-bars is the one source of truth; anything but MCX reads as NSE here (this gate's old rule).
-  const s = String(lineExchange).toUpperCase() === 'MCX' ? MCX_SESSION : NSE_SESSION;
+  const s = String(lineExchange).toUpperCase() === 'MCX' ? MCX_SESSION : NSE_ANALYSIS_SESSION;
   return { fromMin: s.fromMin, toMin: s.toMin };
 }
 

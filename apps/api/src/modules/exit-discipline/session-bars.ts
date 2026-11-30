@@ -9,8 +9,8 @@
  * buckets a day that dilute EMAs / ATR.
  *
  * Windows ([fromMin, toMin), IST minutes after midnight; a bar or bucket must START inside):
- *   NSE / NFO / BSE / BFO  09:15–15:30
- *   MCX*                   09:00–23:55 (the late close; bars after the real close are rare)
+ *   NSE / NFO / BSE / BFO  09:15–15:30 (purpose 'analysis': 09:15–15:15, closing-auction bars dropped — 2026-11-30)
+ *   MCX*                 09:00–23:55 (the late close; bars after the real close are rare)
  *   anything else          null = no filter (callers keep every bar, today's behaviour)
  * An index option is NFO/BFO but its UNDERLYING line is NSE/BSE: same window either way.
  *
@@ -29,15 +29,30 @@ const DAY = 86_400_000;
 const IST_MS = 330 * MIN;
 
 export const NSE_SESSION: SessionMinutes = Object.freeze({ fromMin: 9 * 60 + 15, toMin: 15 * 60 + 30 });
+/**
+ * The NSE/BSE/NFO/BFO ANALYSIS window — OPT-IN, for N15 / ATR / trend math only. NSE's closing auction (since
+ * 2026-08-03) stops continuous trading in F&O-eligible stocks at 15:15, so index and F&O-stock prints freeze
+ * 15:15–15:29 (prod 2026-11-30: NIFTY flat 25971.55 for 15 bars, then the auction close 26150.55). Those bars never
+ * traded, so analysis drops bars stamped 15:15–15:29. Storage, coverage, charts and day closes keep the full
+ * session (venueSession / the default purpose). One window for every NSE/BSE venue so an option and its underlying
+ * share one grid.
+ */
+export const NSE_ANALYSIS_SESSION: SessionMinutes = Object.freeze({ fromMin: 9 * 60 + 15, toMin: 15 * 60 + 15 });
 export const MCX_SESSION: SessionMinutes = Object.freeze({ fromMin: 9 * 60, toMin: 23 * 60 + 55 });
 
-/** The venue's trading minutes (IST); null for a venue with no known session (keep every bar). */
-export function venueSession(exchange: string | null | undefined): SessionMinutes | null {
+/** 'session' (default) = the full venue session; 'analysis' = N15 / ATR / trend bars (NSE family ends 15:15). */
+export type SessionPurpose = 'session' | 'analysis';
+
+/** The venue's session minutes (IST) for `purpose`; null for a venue with no known session (keep every bar). */
+export function venueSession(exchange: string | null | undefined, purpose: SessionPurpose = 'session'): SessionMinutes | null {
   const ex = String(exchange ?? '').trim().toUpperCase();
-  if (ex === 'NSE' || ex === 'NFO' || ex === 'BSE' || ex === 'BFO') return NSE_SESSION;
+  if (ex === 'NSE' || ex === 'NFO' || ex === 'BSE' || ex === 'BFO') return purpose === 'analysis' ? NSE_ANALYSIS_SESSION : NSE_SESSION;
   if (ex.startsWith('MCX')) return MCX_SESSION;
   return null;
 }
+
+/** The ANALYSIS window (N15 / ATR / trend): NSE/BSE/NFO/BFO 09:15–15:15, MCX unchanged, unknown null. */
+export const analysisSession = (exchange: string | null | undefined): SessionMinutes | null => venueSession(exchange, 'analysis');
 
 /** IST minute of the day of an epoch-ms timestamp. */
 export const istMinuteOf = (ts: number): number => Math.floor((((ts + IST_MS) % DAY) + DAY) % DAY / MIN);
@@ -45,8 +60,8 @@ export const istMinuteOf = (ts: number): number => Math.floor((((ts + IST_MS) % 
 export const istDayOf = (ts: number): number => Math.floor((ts + IST_MS) / DAY);
 
 /** The bar (or bucket) STARTING at `ts` is inside the venue's session; true for an unknown venue. */
-export function inVenueSession(ts: number, exchange: string | null | undefined): boolean {
-  const s = venueSession(exchange);
+export function inVenueSession(ts: number, exchange: string | null | undefined, purpose: SessionPurpose = 'session'): boolean {
+  const s = venueSession(exchange, purpose);
   if (!s) return true;
   const m = istMinuteOf(ts);
   return m >= s.fromMin && m < s.toMin;
@@ -56,8 +71,8 @@ export function inVenueSession(ts: number, exchange: string | null | undefined):
  * Only the bars that START inside the venue's session. With `stepMin` > 1 (already-bucketed bars) a bucket must
  * also start on the session grid (open + k × step), else it mixes off-session minutes and is dropped. Order kept.
  */
-export function sessionOnlyBars<B extends { ts: number }>(bars: readonly B[], exchange: string | null | undefined, stepMin = 1): B[] {
-  const s = venueSession(exchange);
+export function sessionOnlyBars<B extends { ts: number }>(bars: readonly B[], exchange: string | null | undefined, stepMin = 1, purpose: SessionPurpose = 'session'): B[] {
+  const s = venueSession(exchange, purpose);
   if (!s) return [...bars];
   const step = Math.max(1, Math.floor(stepMin));
   return bars.filter((b) => {
@@ -67,9 +82,13 @@ export function sessionOnlyBars<B extends { ts: number }>(bars: readonly B[], ex
   });
 }
 
+/** {@link sessionOnlyBars} on the ANALYSIS window (closing-auction bars 15:15–15:29 dropped on NSE/BSE/NFO/BFO). */
+export const analysisSessionOnlyBars = <B extends { ts: number }>(bars: readonly B[], exchange: string | null | undefined, stepMin = 1): B[] =>
+  sessionOnlyBars(bars, exchange, stepMin, 'analysis');
+
 /** The start (epoch ms) of the session-aligned `stepMin` bucket holding the minute `ts`; null when off-session. */
-export function sessionBucketStart(ts: number, exchange: string | null | undefined, stepMin: number): number | null {
-  const s = venueSession(exchange);
+export function sessionBucketStart(ts: number, exchange: string | null | undefined, stepMin: number, purpose: SessionPurpose = 'session'): number | null {
+  const s = venueSession(exchange, purpose);
   const w = stepMin * MIN;
   if (!s) return Math.floor(ts / w) * w;
   const m = istMinuteOf(ts);
@@ -92,11 +111,11 @@ export interface OhlcBar {
  * dropped BEFORE bucketing. Bars with a non-positive low or high < low are skipped. The forming bucket is kept;
  * callers filter "closed" (ts + step <= now) themselves.
  */
-export function rollToSessionBuckets(bars: readonly OhlcBar[], exchange: string | null | undefined, stepMin: number): OhlcBar[] {
+export function rollToSessionBuckets(bars: readonly OhlcBar[], exchange: string | null | undefined, stepMin: number, purpose: SessionPurpose = 'session'): OhlcBar[] {
   const by = new Map<number, OhlcBar>();
   for (const b of [...bars].sort((x, y) => x.ts - y.ts)) {
     if (![b.ts, b.open, b.high, b.low, b.close].every(Number.isFinite) || !(b.low > 0) || b.high < b.low) continue;
-    const k = sessionBucketStart(b.ts, exchange, stepMin);
+    const k = sessionBucketStart(b.ts, exchange, stepMin, purpose);
     if (k === null) continue;
     const p = by.get(k);
     const vol = b.volume == null ? null : Number(b.volume);
@@ -105,3 +124,7 @@ export function rollToSessionBuckets(bars: readonly OhlcBar[], exchange: string 
   }
   return [...by.values()].sort((a, b) => a.ts - b.ts);
 }
+
+/** {@link rollToSessionBuckets} on the ANALYSIS window (closing-auction minutes 15:15–15:29 dropped on NSE family). */
+export const rollToAnalysisBuckets = (bars: readonly OhlcBar[], exchange: string | null | undefined, stepMin: number): OhlcBar[] =>
+  rollToSessionBuckets(bars, exchange, stepMin, 'analysis');

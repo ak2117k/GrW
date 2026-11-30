@@ -1,4 +1,4 @@
-import { MCX_SESSION, NSE_SESSION } from '../../exit-discipline/session-bars';
+import { MCX_SESSION, NSE_ANALYSIS_SESSION } from '../../exit-discipline/session-bars';
 import { noiseFromBars } from '../../exit-discipline/noise';
 import type { MinuteBar } from '../../exit-discipline/types';
 import { ENTRY_ENGINE, type Bar1m, type ComponentLean, type Direction, type OiReading, type TrendReading } from '../../entry-engine/domain/entry-decision';
@@ -130,10 +130,11 @@ export interface SessionMinutes {
 /**
  * The bars N15 reads (prod 2026-11-05: candles_1m holds NSE PRE-OPEN index bars 09:00–09:14 — the 09:00 bar
  * spanned 23,608–24,580 — and flat post-close bars; the pre-open bucket alone tripled NIFTY's N15 to ~105).
- * NSE / NFO / BSE / BFO 09:15–15:30, MCX 09:00–23:55 (the late close; bars after the real close are rare).
+ * NSE / NFO / BSE / BFO 09:15–15:15 (2026-11-30: the closing auction's frozen 15:15–15:29 bars are dropped — the
+ * analysis window), MCX 09:00–23:55 (the late close; bars after the real close are rare).
  */
 export function noiseSessionOf(optionExchange: string): SessionMinutes {
-  const s = String(optionExchange).toUpperCase() === 'MCX' ? MCX_SESSION : NSE_SESSION; // exit-discipline/session-bars
+  const s = String(optionExchange).toUpperCase() === 'MCX' ? MCX_SESSION : NSE_ANALYSIS_SESSION; // exit-discipline/session-bars
   return { fromMin: s.fromMin, toMin: s.toMin };
 }
 

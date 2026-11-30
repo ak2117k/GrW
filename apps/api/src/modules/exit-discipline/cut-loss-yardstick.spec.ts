@@ -57,8 +57,9 @@ describe('n15FromBars', () => {
 
   it('drops the NSE pre-open bucket and the bar still forming; the overnight gap is not a 15-minute swing', () => {
     const bars = [
+      { ts: Date.parse('2026-11-10T14:45:00+05:30'), open: 100, high: 110, low: 100, close: 105 },
       { ts: Date.parse('2026-11-10T15:00:00+05:30'), open: 100, high: 110, low: 100, close: 105 },
-      { ts: Date.parse('2026-11-10T15:15:00+05:30'), open: 100, high: 110, low: 100, close: 105 },
+      { ts: Date.parse('2026-11-10T15:15:00+05:30'), open: 105, high: 105, low: 105, close: 105 }, // closing auction (frozen): dropped
       bar('09:00', 2000, 100), // pre-open: dropped
       bar('09:15', 510, 500, 505), // gap from 105: H−L only = 10
       bar('09:30', 515, 505, 510),

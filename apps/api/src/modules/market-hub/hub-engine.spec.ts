@@ -507,3 +507,67 @@ describe('HubEngine lines', () => {
     e.stop();
   });
 });
+
+describe('HubEngine recent exits (M0 F1)', () => {
+  const CRUDE: InstrumentRef = { exchange: 'MCX', token: '573422', symbol: 'CRUDEOIL19NOV26FUT' };
+  const opt = (i: number): InstrumentRef => ({ exchange: 'MCX', token: `90${i}`, symbol: `CRUDEOILM17NOV26${9100 + i * 50}CE` });
+
+  function exitEngine(cap = 50, broker = new FakeBroker(), repo = new MemoryCandleRepo()) {
+    const e = new HubEngine({
+      broker,
+      clock: new SessionClock({ holidays: MARKET_HOLIDAYS, mcxLateClose: [{ from: '2026-11-02', to: '2027-03-08' }] }),
+      cap,
+      defaults: [NIFTY],
+      candles: { repo },
+    });
+    return { e, broker, repo };
+  }
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    jest.setSystemTime(IST('2026-11-03T20:30:00')); // MCX evening; NSE shut
+  });
+  afterEach(() => jest.useRealTimers());
+
+  it('setPositions([]) after setRecentExits([ref]) keeps the ref registered', async () => {
+    const { e } = exitEngine();
+    await e.start();
+    await e.setPositions([opt(1)]);
+    await e.setRecentExits([opt(1)], [CRUDE]);
+    await e.setPositions([]);
+    expect(e.registry.has('MCX:901')).toBe(true);
+    expect(e.registry.has('MCX:573422')).toBe(true);
+    const pri = new Map(e.registry.entries().map((x) => [refKey(x.ref), x.priority]));
+    expect(pri.get('MCX:901')).toBe(2); // the contract at P2: never outranks an open position
+    await e.setRecentExits([]);
+    expect(e.registry.has('MCX:901')).toBe(false);
+    expect(e.registry.has('MCX:573422')).toBe(false);
+    e.stop();
+  });
+
+  it('a polled price for a recent-exit ref yields a ClosedBar', async () => {
+    // cap 1: the line takes the only live slot, so the recent exit is polled on the near-live tier.
+    const { e, repo } = exitEngine(1);
+    await e.start();
+    await e.setLines([CRUDE]);
+    await e.setRecentExits([opt(1)]);
+    await jest.advanceTimersByTimeAsync(70_000); // past 20:31 + close grace + a flush
+    const bars = await repo.read('1m', opt(1), IST('2026-11-03T20:30:00'), IST('2026-11-03T20:31:00'));
+    expect(bars).toHaveLength(1);
+    expect(bars[0].close).toBe(100);
+    e.stop();
+  });
+
+  it('live positions keep their slots when the cap is reached', async () => {
+    const { e, broker } = exitEngine(2);
+    await e.start();
+    await e.setRecentExits([opt(1), opt(2)]);
+    expect(broker.subscribed.has('MCX:901')).toBe(true);
+    await e.setPositions([opt(3), opt(4)]);
+    expect(broker.subscribed.has('MCX:903')).toBe(true);
+    expect(broker.subscribed.has('MCX:904')).toBe(true);
+    expect(broker.subscribed.has('MCX:901')).toBe(false);
+    expect(broker.subscribed.has('MCX:902')).toBe(false);
+    e.stop();
+  });
+});

@@ -34,6 +34,13 @@ const MAX_UNDERLYING_CACHE = 1000;
 export function pinPositionUnderlyings(raw: string | undefined = process.env.HUB_PIN_POSITION_UNDERLYINGS): boolean {
   return !['false', '0', 'off'].includes(String(raw ?? '').trim().toLowerCase());
 }
+/**
+ * HUB_RECENT_EXIT_MAX (M0 F1): how many of the owner's contracts exited today stay streaming, with their
+ * underlyings, until their venue closes. Default 6; 0 = off; anything not an integer ≥ 0 is the default.
+ */
+export function recentExitMax(raw: string | undefined = process.env.HUB_RECENT_EXIT_MAX): number {
+  return configInt(raw, 6, 0);
+}
 /** The config key behind each consumer switch. */
 const CONSUMER_FLAG: Record<HubConsumer, string> = {
   positions: 'hub.pricesPositions',
@@ -125,6 +132,8 @@ export class MarketHubService implements OnModuleInit, OnModuleDestroy, HubCandl
   private lastMissingLines = '';
   /** Open stock-option positions' cash underlyings pinned as lines (hub-lines.ts positionUnderlyingLines). */
   private positionLines: InstrumentRef[] = [];
+  /** Today's recent exits' cash underlyings pinned as lines (M0 F1), from the slots the open set leaves. */
+  private recentExitLines: InstrumentRef[] = [];
 
   constructor(
     private readonly config: ConfigService,
@@ -398,19 +407,34 @@ export class MarketHubService implements OnModuleInit, OnModuleDestroy, HubCandl
         const u = await this.underlyingOf(r);
         if (u) underlyings.push(u);
       }
+      // M0 F1: today's exits, registered BEFORE setPositions drops them, so a contract that just
+      // closed keeps its watch without an unsubscribe/resubscribe in between. setRecentExits
+      // registers synchronously and never rejects; setPositions' reconcile then serves both, so
+      // a slow broker cannot hold the positions back. A failed read keeps the previous
+      // recent-exit set and never costs the open positions their watch.
+      const recent = await this.recentExitsOf(owner, refs);
+      if (recent) void this.engine.setRecentExits(recent.refs, recent.underlyings);
       await this.engine.setPositions(refs, underlyings);
       // 2026-11-04 (LAURUSLABS-EQ had 4 bars all session under an open option): the cash underlying of an
       // open stock option is a pinned line while the position is open. HUB_PIN_POSITION_UNDERLYINGS=false
       // (rollback) keeps it a plain P1 position watch, as before. Default on.
-      const pinned = pinPositionUnderlyings()
-        ? positionUnderlyingLines(underlyings, {
-            base: mergeLines(this.indexLines, [...this.lineFutures.values()]),
-            positions: refs.length,
-            cap: this.config.get<number>('hub.slotCap') ?? 50,
-          })
-        : [];
-      if (pinned.map(refKey).join(',') !== this.positionLines.map(refKey).join(',')) {
+      const cap = this.config.get<number>('hub.slotCap') ?? 50;
+      const base = mergeLines(this.indexLines, [...this.lineFutures.values()]);
+      const pinned = pinPositionUnderlyings() ? positionUnderlyingLines(underlyings, { base, positions: refs.length, cap }) : [];
+      // A recent exit's cash underlying is pinned only from the slots the OPEN set leaves: every open
+      // contract and every open underlying (pinned or not) is counted first, so a recent exit never
+      // costs an open position's ref its live slot (pinned lines are allocated before P0).
+      const openBase = mergeLines(base, pinned);
+      const openTaken = new Set(openBase.map(refKey));
+      const openOthers = new Set([...refs, ...underlyings].map(refKey).filter((k) => !openTaken.has(k)));
+      const recentPinned =
+        pinPositionUnderlyings() && recent
+          ? positionUnderlyingLines(recent.underlyings, { base: openBase, positions: openOthers.size, cap })
+          : this.recentExitLines;
+      const key = (rs: readonly InstrumentRef[]) => rs.map(refKey).join(',');
+      if (key(pinned) !== key(this.positionLines) || key(recentPinned) !== key(this.recentExitLines)) {
         this.positionLines = pinned;
+        this.recentExitLines = recentPinned;
         await this.engine.setLines(this.allLines());
       }
     } catch (err) {
@@ -453,9 +477,47 @@ export class MarketHubService implements OnModuleInit, OnModuleDestroy, HubCandl
     }
   }
 
-  /** Index spots, then the line futures, then the pinned position underlyings — one entry per EXCHANGE:token. */
+  /**
+   * M0 F1: the owner's contracts exited today on a still-open venue (newest first, at most
+   * HUB_RECENT_EXIT_MAX, default 6; 0 = off) and their underlyings. Never an instrument that is
+   * open now. Null when the tracker read fails (the caller keeps the previous set). Never throws.
+   */
+  private async recentExitsOf(
+    owner: string,
+    open: readonly InstrumentRef[],
+  ): Promise<{ refs: InstrumentRef[]; underlyings: InstrumentRef[] } | null> {
+    const max = recentExitMax();
+    try {
+      const byUser =
+        max > 0
+          ? ((await this.tracker.recentExitRefsByUser?.(new Date(), max, (ex, at) => this.session.isOpen(ex, at))) ?? new Map())
+          : new Map();
+      const openKeys = new Set(open.map(refKey));
+      const refs: InstrumentRef[] = [];
+      for (const p of byUser.get(owner) ?? []) {
+        if (refs.length >= max) break;
+        const exchange = p.exchange.toUpperCase();
+        if (!isHubExchange(exchange)) continue;
+        const ref: InstrumentRef = { exchange, token: p.token, symbol: p.symbol };
+        if (openKeys.has(refKey(ref)) || refs.some((r) => refKey(r) === refKey(ref))) continue;
+        refs.push(ref);
+      }
+      const underlyings: InstrumentRef[] = [];
+      for (const r of refs) {
+        if (!isDerivative(r)) continue;
+        const u = await this.underlyingOf(r);
+        if (u) underlyings.push(u);
+      }
+      return { refs, underlyings };
+    } catch (err) {
+      this.logger.warn(`Market hub recent-exit refresh failed: ${(err as Error)?.message ?? err}`);
+      return null;
+    }
+  }
+
+  /** Index spots, the line futures, the pinned position underlyings, then the recent exits' — one entry per EXCHANGE:token. */
   private allLines(): InstrumentRef[] {
-    return mergeLines(this.indexLines, [...this.lineFutures.values()], this.positionLines);
+    return mergeLines(this.indexLines, [...this.lineFutures.values()], this.positionLines, this.recentExitLines);
   }
 
   /** Memoised per contract (the master does not change intraday); a failure is not cached. */

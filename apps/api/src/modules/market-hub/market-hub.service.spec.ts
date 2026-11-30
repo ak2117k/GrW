@@ -639,3 +639,114 @@ describe('MarketHubService — the owner book changing re-watches positions at o
     expect(pinPositionUnderlyings('OFF')).toBe(false);
   });
 });
+
+describe('MarketHubService — recent exits keep streaming (M0 F1)', () => {
+  const enabled = (extra: Record<string, unknown> = {}) =>
+    config({ 'hub.enabled': true, 'hub.ownerUserId': 'owner', 'hub.slotCap': 50, 'hub.mcxLateClose': '', 'hub.lineFutures': 'none', ...extra });
+  const LUPIN_CE = { exchange: 'NFO', token: '110600', symbol: 'LUPIN29DEC262140CE' };
+  const LAURUS_CE = { exchange: 'NFO', token: '120001', symbol: 'LAURUSLABS25NOV26900CE' };
+  const CASH: Record<string, { token: string; symbol: string }> = {
+    'LUPIN-EQ': { token: '10440', symbol: 'LUPIN-EQ' },
+    'LAURUSLABS-EQ': { token: '19234', symbol: 'LAURUSLABS-EQ' },
+  };
+  const NAMES: Record<string, string> = { '110600': 'LUPIN', '120001': 'LAURUSLABS' };
+  const lookups = () => ({
+    getInstrumentByToken: jest.fn(async (token: string) => (NAMES[token] ? { name: NAMES[token], expiry: null } : { name: 'X', expiry: null })),
+    getInstrumentBySymbol: jest.fn(async (symbol: string) => CASH[symbol] ?? null),
+    getNearestFuture: jest.fn().mockResolvedValue(null),
+  });
+  const saved = process.env.HUB_RECENT_EXIT_MAX;
+  afterEach(() => {
+    if (saved === undefined) delete process.env.HUB_RECENT_EXIT_MAX;
+    else process.env.HUB_RECENT_EXIT_MAX = saved;
+    jest.restoreAllMocks();
+  });
+
+  async function boot(positions: object, extra: Record<string, unknown> = {}) {
+    jest.spyOn(HubEngine.prototype, 'start').mockResolvedValue(undefined);
+    const svc = new MarketHubService(enabled(extra) as any, manager(jest.fn().mockResolvedValue(undefined)) as any, positions as any, prisma as any, runner as any, lookups() as any);
+    svc.onModuleInit();
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+    return svc;
+  }
+
+  it('a tracker CLOSED today is included as recent-exit (contract + pinned underlying); once the tracker drops it, it is released', async () => {
+    const setRecentExits = jest.spyOn(HubEngine.prototype, 'setRecentExits');
+    let exits = [LUPIN_CE];
+    const positions = {
+      openTrackerRefsByUser: jest.fn(),
+      openPositionRefsByUser: jest.fn().mockResolvedValue(new Map()),
+      recentExitRefsByUser: jest.fn(async () => new Map([['owner', exits]])),
+    };
+    const svc = await boot(positions);
+    // The hub passes its own venue clock (MCX evening, holidays, late close).
+    expect(positions.recentExitRefsByUser).toHaveBeenCalledWith(expect.any(Date), 6, expect.any(Function));
+    expect(setRecentExits).toHaveBeenLastCalledWith([LUPIN_CE], [{ exchange: 'NSE', token: '10440', symbol: 'LUPIN-EQ' }]);
+    const keys = () => svc['engine']!.lineRefs().map((r) => `${r.exchange}:${r.token}`);
+    expect(keys()).toContain('NSE:10440');
+
+    exits = []; // closed yesterday / venue shut: the tracker no longer lists it
+    await svc['refreshPositions']('owner');
+    expect(setRecentExits).toHaveBeenLastCalledWith([], []);
+    expect(keys()).not.toContain('NSE:10440');
+    svc.onModuleDestroy();
+  });
+
+  it('with HUB_RECENT_EXIT_MAX=6 and 10 exits only the newest 6 are held; a re-opened contract is not a recent exit', async () => {
+    process.env.HUB_RECENT_EXIT_MAX = '6';
+    const setRecentExits = jest.spyOn(HubEngine.prototype, 'setRecentExits');
+    const ten = Array.from({ length: 10 }, (_, i) => ({ exchange: 'MCX', token: `90${i}`, symbol: `GOLDM29DEC26${140000 + i * 100}CE` }));
+    const positions = {
+      openTrackerRefsByUser: jest.fn(),
+      openPositionRefsByUser: jest.fn().mockResolvedValue(new Map([['owner', [ten[1]]]])),
+      recentExitRefsByUser: jest.fn().mockResolvedValue(new Map([['owner', ten]])),
+    };
+    const svc = await boot(positions);
+    expect(positions.recentExitRefsByUser).toHaveBeenCalledWith(expect.any(Date), 6, expect.any(Function));
+    const held = setRecentExits.mock.calls[setRecentExits.mock.calls.length - 1][0].map((r) => r.token);
+    expect(held).toEqual(['900', '902', '903', '904', '905', '906']);
+    svc.onModuleDestroy();
+  });
+
+  it('HUB_RECENT_EXIT_MAX: default 6, 0 turns it off, junk falls back to 6', () => {
+    const { recentExitMax } = jest.requireActual('./market-hub.service');
+    expect(recentExitMax(undefined)).toBe(6);
+    expect(recentExitMax('')).toBe(6);
+    expect(recentExitMax('3')).toBe(3);
+    expect(recentExitMax('0')).toBe(0);
+    expect(recentExitMax('-1')).toBe(6);
+    expect(recentExitMax('abc')).toBe(6);
+  });
+
+  it('a recent exit’s underlying is pinned only from slots the open positions leave (HUB_SLOT_CAP)', async () => {
+    const positions = {
+      openTrackerRefsByUser: jest.fn(),
+      openPositionRefsByUser: jest.fn().mockResolvedValue(new Map([['owner', [LAURUS_CE]]])),
+      recentExitRefsByUser: jest.fn().mockResolvedValue(new Map([['owner', [LUPIN_CE]]])),
+    };
+    // cap 6 = 4 index lines + the open contract + its pinned underlying: nothing left for the exit's underlying.
+    const tight = await boot(positions, { 'hub.slotCap': 6 });
+    const keys = (s: MarketHubService) => s['engine']!.lineRefs().map((r) => `${r.exchange}:${r.token}`);
+    expect(keys(tight)).toContain('NSE:19234');
+    expect(keys(tight)).not.toContain('NSE:10440');
+    tight.onModuleDestroy();
+    // One more slot: now it is pinned too.
+    const roomy = await boot(positions, { 'hub.slotCap': 7 });
+    expect(keys(roomy)).toContain('NSE:19234');
+    expect(keys(roomy)).toContain('NSE:10440');
+    roomy.onModuleDestroy();
+  });
+
+  it('a recent-exit lookup failure never costs the open positions their watch', async () => {
+    const setPositions = jest.spyOn(HubEngine.prototype, 'setPositions');
+    const positions = {
+      openTrackerRefsByUser: jest.fn(),
+      openPositionRefsByUser: jest.fn().mockResolvedValue(new Map([['owner', [LAURUS_CE]]])),
+      recentExitRefsByUser: jest.fn().mockRejectedValue(new Error('db down')),
+    };
+    const svc = await boot(positions);
+    expect(setPositions).toHaveBeenLastCalledWith([LAURUS_CE], [{ exchange: 'NSE', token: '19234', symbol: 'LAURUSLABS-EQ' }]);
+    expect(svc['engine']!.lineRefs().map((r) => `${r.exchange}:${r.token}`)).toContain('NSE:19234');
+    svc.onModuleDestroy();
+  });
+});

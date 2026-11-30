@@ -134,6 +134,8 @@ export interface HubStatus {
 
 const POSITIONS = 'hub:positions';
 const CONTEXT = 'hub:context';
+/** Hub watch owner of today's exited contracts and their underlyings (M0 F1, setRecentExits). */
+export const RECENT_EXIT_OWNER = 'recent-exit';
 const STATUS_MAX_AGE_MS = 5000;
 const TICK_FLUSH_MS = 5000;
 const MAX_PENDING_BARS = 20_000;
@@ -151,6 +153,8 @@ export class HubEngine {
   private readonly poller: QuotePoller;
   private readonly batcher: QuoteBatcher;
   private positions = new Map<string, { ref: InstrumentRef; priority: Priority }>();
+  /** Today's exited contracts and their underlyings, by key (setRecentExits). */
+  private recentExits = new Map<string, InstrumentRef>();
   private maintenanceTimer: ReturnType<typeof setInterval> | null = null;
   private lastError: string | null = null;
   private readonly builder: CandleBuilder | null;
@@ -341,6 +345,27 @@ export class HubEngine {
   }
 
   /**
+   * Replace the recent-exit set (M0 F1): contracts the owner exited today and their underlyings,
+   * held under their own owner at priority 2 for the rest of the venue's session, so re-entry
+   * logic can see the market it just left. Prod 2026-11-30: LUPIN29DEC262140CE (NFO 110600) wrote
+   * no tick bar after its 13:00 exit — setPositions unwatched it at once.
+   *
+   * Priority 2 (never 0/1): a recent exit never outranks an OPEN position's contract or
+   * underlying for a live slot. Without a live slot it is polled on the near-live tier, and
+   * onPolled builds its bars from those quotes. A cash underlying is additionally pinned as a
+   * line by the service (positionUnderlyingLines) when the slot budget allows. Never rejects.
+   */
+  async setRecentExits(refs: readonly InstrumentRef[], underlyings: readonly InstrumentRef[] = []): Promise<void> {
+    const next = new Map<string, InstrumentRef>();
+    for (const r of [...refs, ...underlyings]) if (!next.has(refKey(r))) next.set(refKey(r), r);
+    const now = Date.now();
+    for (const [k, r] of this.recentExits) if (!next.has(k)) this.registry.unwatch(r, RECENT_EXIT_OWNER);
+    for (const r of next.values()) this.registry.watch(r, 2, RECENT_EXIT_OWNER, now);
+    this.recentExits = next;
+    await this.reconcileSafely();
+  }
+
+  /**
    * Replace the pinned lines (hub-lines.ts): watched at priority 1 under one owner and PINNED — a
    * live slot before any position token, polled on the Critical lane while the socket is down —
    * for as long as the hub runs. Never rejects (a broker failure is in status().lastError; the
@@ -414,13 +439,15 @@ export class HubEngine {
   }
 
   /**
-   * A polled quote. Every consumer hears it; only a LINE's quote also builds bars (positions keep
-   * the tick-only rule): a line polled because the socket is down or quiet must still get a bar
-   * every minute. The broker refill / nightly fix-up replace these with the broker's own.
+   * A polled quote. Every consumer hears it; only a LINE's or a RECENT EXIT's quote also builds
+   * bars (positions keep the tick-only rule): a line polled because the socket is down or quiet
+   * must still get a bar every minute, and a recent exit (P2) is usually served by the near-live
+   * poll alone. The broker refill / nightly fix-up replace these with the broker's own.
    */
   private onPolled(p: Price): void {
     this.emit(p);
-    if (this.builder && this.lines.has(refKey(p.ref))) this.queueBars(this.builder.onPrice(p));
+    const key = refKey(p.ref);
+    if (this.builder && (this.lines.has(key) || this.recentExits.has(key))) this.queueBars(this.builder.onPrice(p));
   }
 
   price(ref: InstrumentRef, opts: { maxAgeMs: number }): PriceResult {

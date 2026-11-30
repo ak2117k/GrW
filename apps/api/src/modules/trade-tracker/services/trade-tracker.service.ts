@@ -22,6 +22,8 @@ import { AngelOneAdapterService } from '../../market-data/services/angel-one-ada
 import { UserFeedManager } from '../../market-data/services/user-feed-manager.service';
 import { OwnSessionUnavailableError, withOwnAccountSession } from '../../auto-execution/services/own-account-session';
 import type { TokenRef } from '../../market-data/services/user-feed.types';
+import { MARKET_HOLIDAYS } from '../../market-data/services/market-holidays.service';
+import { SessionClock, parseLateClose } from '../../market-hub/session-clock';
 import {
   DailyOhlcDto,
   SoldTradeDto,
@@ -29,6 +31,13 @@ import {
   toSoldTradeDto,
   toTradeTrackerDto,
 } from '../dto/trade-tracker.dto';
+
+let sessionClock: SessionClock | null = null;
+/** The market hub's venue clock, built the way MarketHubService builds it (holidays + HUB_MCX_LATE_CLOSE). */
+function defaultSessionClock(): SessionClock {
+  sessionClock ??= new SessionClock({ holidays: MARKET_HOLIDAYS, mcxLateClose: parseLateClose(process.env.HUB_MCX_LATE_CLOSE) });
+  return sessionClock;
+}
 
 /** A normalized open-book instrument (one open position or one holding). */
 export interface BookItem {
@@ -1081,6 +1090,55 @@ export class TradeTrackerService implements OnModuleDestroy {
 
     this.openRefsCache = { byUser, at: Date.now() };
     return new Map([...byUser].map(([u, refs]) => [u, refs.map((r) => ({ ...r }))]));
+  }
+
+  /**
+   * M0 F1: the POSITION trackers each user CLOSED today (IST), newest exit first, while the
+   * contract's venue is still open — the market hub keeps them (and their underlyings) streaming
+   * under its `recent-exit` owner so re-entry logic can see the market it just left. Prod
+   * 2026-11-30: LUPIN29DEC262140CE wrote no tick bar after its 13:00 exit.
+   *
+   * One ref per instrument (its newest exit), at most `limit` per user, never an instrument that
+   * is OPEN again for that user (it is a position, not a recent exit). "Venue open" is the hub's
+   * own SessionClock for the contract's exchange (holidays, MCX evening and late close); a caller
+   * that already has that clock passes its `isOpen`. Uncached: the hub asks once a minute.
+   */
+  async recentExitRefsByUser(
+    now: Date,
+    limit: number,
+    isOpen: (exchange: string, at: Date) => boolean = (exchange, at) => defaultSessionClock().isOpen(exchange, at),
+  ): Promise<Map<string, PositionRef[]>> {
+    const out = new Map<string, PositionRef[]>();
+    const cap = Math.floor(limit);
+    if (!(cap > 0)) return out;
+    const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+    const ist = new Date(now.getTime() + IST_OFFSET_MS);
+    const midnight = new Date(Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate()) - IST_OFFSET_MS);
+
+    const rows = await this.prisma.tradeTracker.findMany({
+      where: { status: 'CLOSED', kind: 'POSITION', exitTime: { gte: midnight, lte: now } },
+      orderBy: { exitTime: 'desc' },
+      select: { userId: true, token: true, symbol: true, exchange: true, exitTime: true },
+    });
+    if (rows.length === 0) return out;
+    const open = await this.openPositionRefsByUser();
+    const key = (exchange: string, token: string) => `${exchange.toUpperCase()}:${token}`;
+
+    const newestFirst = [...rows].sort((a, b) => (b.exitTime?.getTime() ?? 0) - (a.exitTime?.getTime() ?? 0));
+    for (const row of newestFirst) {
+      if (!row.userId || !row.token || !row.exchange || !row.exitTime) continue;
+      // Defensive: the query bounds it, but a row outside today must never be held.
+      if (row.exitTime.getTime() < midnight.getTime() || row.exitTime.getTime() > now.getTime()) continue;
+      if (!isOpen(row.exchange.toUpperCase(), now)) continue;
+      const refs = out.get(row.userId) ?? [];
+      if (refs.length >= cap) continue;
+      const k = key(row.exchange, row.token);
+      if (refs.some((r) => key(r.exchange, r.token) === k)) continue;
+      if ((open.get(row.userId) ?? []).some((r) => key(r.exchange, r.token) === k)) continue;
+      refs.push({ exchange: row.exchange, token: row.token, symbol: row.symbol || row.token });
+      out.set(row.userId, refs);
+    }
+    return out;
   }
 
   /**

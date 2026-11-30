@@ -969,6 +969,65 @@ describe('TradeTrackerService', () => {
     });
   });
 
+  describe('recentExitRefsByUser (M0 F1)', () => {
+    const at = (iso: string) => new Date(iso);
+    const closed = (token: string, exchange: string, exitTime: string, userId = 'owner') => ({
+      userId,
+      token,
+      symbol: `SYM${token}`,
+      exchange,
+      kind: 'POSITION',
+      exitTime: at(exitTime),
+    });
+    /** Route the OPEN-set read and the CLOSED read apart (both use tradeTracker.findMany). */
+    function rows(open: unknown[], closedRows: unknown[]) {
+      prisma.tradeTracker.findMany.mockImplementation(async (args: { where?: { status?: string } }) =>
+        args?.where?.status === 'OPEN' ? open : closedRows,
+      );
+    }
+    const closedCall = () => {
+      const calls = prisma.tradeTracker.findMany.mock.calls.filter((c) => c[0]?.where?.status === 'CLOSED');
+      return calls[calls.length - 1][0];
+    };
+
+    it('a tracker CLOSED today is included as recent-exit; one closed yesterday is not; after venue close none are', async () => {
+      // 2026-11-30 13:30 IST.
+      const now = at('2026-11-30T08:00:00Z');
+      rows([], [
+        closed('110600', 'NFO', '2026-11-30T07:30:00Z'), // 13:00 IST today
+        closed('136296', 'NFO', '2026-11-29T09:00:00Z'), // yesterday
+      ]);
+      const out = await service.recentExitRefsByUser(now, 6);
+      expect(out.get('owner')).toEqual([{ exchange: 'NFO', token: '110600', symbol: 'SYM110600' }]);
+      const where = closedCall().where;
+      // From today's IST midnight (2026-11-29T18:30Z) up to now.
+      expect(where.exitTime.gte).toEqual(at('2026-11-29T18:30:00Z'));
+      expect(where.exitTime.lte).toEqual(now);
+
+      // 16:00 IST: NFO is shut, the MCX evening session is open.
+      rows([], [closed('110600', 'NFO', '2026-11-30T07:30:00Z'), closed('578779', 'MCX', '2026-11-30T09:00:00Z')]);
+      const evening = await service.recentExitRefsByUser(at('2026-11-30T10:30:00Z'), 6);
+      expect(evening.get('owner')).toEqual([{ exchange: 'MCX', token: '578779', symbol: 'SYM578779' }]);
+
+      // 23:58 IST: every venue is shut.
+      const late = await service.recentExitRefsByUser(at('2026-11-30T18:28:00Z'), 6);
+      expect(late.get('owner') ?? []).toEqual([]);
+    });
+
+    it('newest first, one ref per instrument, capped at the limit, and never a contract that is OPEN again', async () => {
+      const now = at('2026-11-30T08:00:00Z');
+      const exits = Array.from({ length: 10 }, (_, i) =>
+        closed(`9${i}`, 'NFO', new Date(Date.parse('2026-11-30T04:00:00Z') + i * 60_000).toISOString()),
+      );
+      // The DB orders newest first; an instrument exited twice keeps only its newest exit; 98 is OPEN again.
+      const ordered = [closed('99', 'NFO', '2026-11-30T07:59:00Z'), ...exits.reverse()];
+      rows([{ userId: 'owner', token: '98', symbol: 'SYM98', exchange: 'NFO', kind: 'POSITION' }], ordered);
+      const out = await service.recentExitRefsByUser(now, 6);
+      expect(out.get('owner')!.map((r) => r.token)).toEqual(['99', '97', '96', '95', '94', '93']);
+      expect(closedCall().orderBy).toEqual({ exitTime: 'desc' });
+    });
+  });
+
   describe('list → DTO mapping', () => {
     it('maps rows to the §5 DTO with ISO dates and explicit nulls', async () => {
       const entryTime = new Date('2026-07-11T04:00:00.000Z');

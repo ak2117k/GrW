@@ -102,12 +102,14 @@ describe('ManagerLlmService.decide', () => {
 
   it('news engine: a packet without a news block gets today\'s prompt; with one, the prompt + the NEWS section', async () => {
     const a = make();
-    await a.svc.decide('owner-1', packet);
+    const outA = await a.svc.decide('owner-1', packet);
     expect(a.req().system[0].text).toBe(managerSystemPrompt(a.cfg));
+    expect(outA.promptVersion).toBe('desk-manager-v4');
     const b = make();
     const withNews = { ...packet, news: { status: 'present', value: { views: [], eventRisk: [] }, source: 'x' } } as unknown as DeskPacket;
-    await b.svc.decide('owner-1', withNews);
+    const outB = await b.svc.decide('owner-1', withNews);
     expect(b.req().system[0].text).toBe(managerSystemPrompt(b.cfg, { news: true }));
+    expect(outB.promptVersion).toBe('desk-manager-v5');
     expect(b.svc.systemPrompt()).toBe(managerSystemPrompt(b.cfg));
   });
 });

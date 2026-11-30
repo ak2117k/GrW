@@ -71,11 +71,20 @@ export function normaliseUnderlying(raw: string): string {
   return ALIASES[u] ?? u;
 }
 
+/** Drop reason of a view on an underlying grading cannot price (final fix I4). */
+export const UNPRICED_REASON = 'no stored price line in the last 2 sessions: context only, not graded';
+
 export interface ThreadReplyContext {
   /** Tradeable F&O / MCX underlying names (upper case). */
   tradeable: ReadonlySet<string>;
   /** The thread's allowedUnderlyings (what the prompt offered); an underlying must be in both sets. */
   allowed: ReadonlySet<string>;
+  /**
+   * Underlyings with a stored price line in the last 2 sessions (CandleGradeMarket.recentlyPriced). When given, any
+   * other underlying is context only: dropped with UNPRICED_REASON, so no view is stored that could only close
+   * 'no-data'. Absent = not read (no such drop).
+   */
+  priced?: ReadonlySet<string> | null;
   madeAt: Date;
   /** Thread window end: every horizonEnd is capped here. */
   windowEnd: Date;
@@ -126,6 +135,10 @@ export function validateThreadReply(raw: unknown, ctx: ThreadReplyContext): Thre
     }
     if (!ctx.tradeable.has(underlying)) {
       drop('not a tradeable F&O/MCX underlying');
+      continue;
+    }
+    if (ctx.priced && !ctx.priced.has(underlying)) {
+      drop(UNPRICED_REASON);
       continue;
     }
     if (!ctx.allowed.has(underlying)) {

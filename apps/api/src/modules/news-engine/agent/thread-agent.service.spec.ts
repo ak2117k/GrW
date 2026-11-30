@@ -22,7 +22,7 @@ import {
   type ThreadAgentData,
   type ThreadArticle,
 } from './thread-agent.service';
-import { THREAD_VIEW_SCHEMA } from './thread.schema';
+import { THREAD_VIEW_SCHEMA, UNPRICED_REASON } from './thread.schema';
 
 // Sun 29 Nov 2026 15:30 IST
 const NOW = new Date('2026-11-29T10:00:00Z');
@@ -121,10 +121,15 @@ function build(o: {
   eventsById?: StoredMarketEvent[];
   articles?: jest.Mock;
   env?: Record<string, string>;
+  /** Names with a stored price line (data.priced); absent = data.priced not provided. */
+  priced?: string[];
 } = {}) {
   const threads = o.threads ?? [thread()];
   const repo = {
     openThreads: jest.fn().mockResolvedValue(threads),
+    openThreadsPage: jest.fn().mockImplementation(async (afterId: string | null, take = 500) =>
+      threads.filter((t) => t.status === 'OPEN' && (afterId === null || t.id > afterId)).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).slice(0, take),
+    ),
     latestView: jest.fn().mockImplementation(async (id: string) => o.latest?.[id] ?? null),
     latestViews: jest.fn().mockImplementation(async (ids: string[]) => new Map(ids.filter((id) => o.latest?.[id]).map((id) => [id, o.latest![id]!]))),
     membersOf: jest.fn().mockImplementation(async (id: string) => o.members?.[id] ?? [member(id, `a-${id}`, new Date('2026-11-29T09:35:00Z'))]),
@@ -145,6 +150,7 @@ function build(o: {
     eventsByIds: jest.fn().mockResolvedValue(o.eventsById ?? []),
     tradeable: jest.fn().mockResolvedValue(new Set(['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'SENSEX', 'SBIN', 'GOLD'])),
     callsSince: jest.fn().mockResolvedValue({ total: o.callsToday ?? 0, opus: o.opusToday ?? 0 }),
+    ...(o.priced ? { priced: jest.fn().mockImplementation(async (names: readonly string[]) => new Set(names.filter((n) => o.priced!.includes(n)))) } : {}),
   };
   const config = o.env ? ({ get: (k: string) => o.env![k] } as any) : undefined;
   const svc = new ThreadAgentService(repo as any, llm as any, corroborator, market, history, data, o.mode ?? 'shadow', config);
@@ -519,6 +525,34 @@ describe('ThreadAgentService.tick', () => {
       expect(res.closed).toBe(60);
       expect(create).toHaveBeenCalledTimes(1);
       expect(repo.createView.mock.calls[0][0].threadId).toBe('fresh');
+    });
+  });
+
+  describe('final fix I4: views only on underlyings with a stored price line', () => {
+    it('an unpriced underlying is not offered and a view on it is dropped as context only (not stored, not graded)', async () => {
+      const { svc, repo, create } = build({ priced: ['NIFTY', 'FINNIFTY', 'SENSEX'] });
+      await svc.tick(NOW);
+      const user = create.mock.calls[0][0].messages[0].content as string;
+      const allowedLine = user.split(/\r?\n/).find((l) => l.startsWith('Underlyings allowed:')) as string;
+      expect(allowedLine).not.toMatch(/BANKNIFTY/);
+      expect(allowedLine).toMatch(/NIFTY/);
+      const stored = repo.createView.mock.calls[0][0];
+      expect(stored.views.map((v: { underlying: string }) => v.underlying)).not.toContain('BANKNIFTY');
+      expect(stored.raw.dropped).toEqual(expect.arrayContaining([{ underlying: 'BANKNIFTY', reason: UNPRICED_REASON }]));
+    });
+  });
+
+  describe('final fix M2: the agent closes by window regardless of importance', () => {
+    it('700 open threads: the 200 low-importance ones past their window (outside the top-500 read) are closed', async () => {
+      const top = Array.from({ length: 500 }, (_, i) => thread({ id: `hi${String(i).padStart(4, '0')}`, importance: 90, claimKey: `H${i}|NONE|NONE`, kind: 'other', title: 'live' }));
+      const old = Array.from({ length: 200 }, (_, i) => thread({ id: `lo${String(i).padStart(4, '0')}`, importance: 1, lastSeen: new Date('2026-10-01T00:00:00Z'), claimKey: `L${i}|NONE|NONE`, kind: 'other', title: 'old' }));
+      const { svc, repo } = build({ threads: [...top, ...old], callsToday: NEWS_THREAD_DAILY_CAP - 1 });
+      repo.openThreads.mockResolvedValue(top); // the real read: top 500 by importance only
+      const res = await svc.tick(NOW);
+      const closed = repo.updateThread.mock.calls.filter((c: any[]) => c[1]?.status === 'CLOSED').map((c: any[]) => c[0]);
+      expect(closed.filter((id: string) => id.startsWith('lo'))).toHaveLength(200);
+      expect(closed.filter((id: string) => id.startsWith('hi'))).toHaveLength(0);
+      expect(res.closed).toBe(200);
     });
   });
 

@@ -33,6 +33,10 @@ import {
   type ThreadArticle,
 } from './threader.domain';
 
+/** closeStale reads open threads in pages of this many (by id), at most CLOSE_SWEEP_MAX_PAGES pages per run. */
+export const CLOSE_SWEEP_PAGE = 500;
+export const CLOSE_SWEEP_MAX_PAGES = 100;
+
 // ─── Store (reads outside the news-engine tables) ────────────────────────────────────────────────────────────
 
 /** An unthreaded article row; `sourceType` is filled by the service from the source registry. */
@@ -304,14 +308,24 @@ export class ThreaderService {
     return { thread, created: true };
   }
 
-  /** OPEN threads past their window (event + settle, else 21 days after the last story) → CLOSED. */
+  /**
+   * OPEN threads past their window (event + settle, else 21 days after the last story) → CLOSED. Pages through EVERY
+   * open thread by id (final fix M2): the old "newest 500 by last_seen" read never reached the oldest threads — the
+   * very ones past their window — once more than 500 were open.
+   */
   private async closeStale(now: Date): Promise<number> {
-    const open = await this.repo.listThreads({ status: 'OPEN', limit: 500 });
     let n = 0;
-    for (const t of open) {
-      if (threadOpenAt(t, now)) continue;
-      await this.repo.updateThread(t.id, { status: 'CLOSED' });
-      n++;
+    let after: string | null = null;
+    for (let page = 0; page < CLOSE_SWEEP_MAX_PAGES; page++) {
+      const open = await this.repo.openThreadsPage(after, CLOSE_SWEEP_PAGE);
+      if (!open.length) break;
+      for (const t of open) {
+        if (threadOpenAt(t, now)) continue;
+        await this.repo.updateThread(t.id, { status: 'CLOSED' });
+        n++;
+      }
+      after = open[open.length - 1].id;
+      if (open.length < CLOSE_SWEEP_PAGE) break;
     }
     return n;
   }

@@ -1,4 +1,4 @@
-import type { NewsKindStatusRow, NewsThreadRow, NewsThreadViewRow, ThreadView } from '../domain/news-engine.types';
+import { newsDeskModeFrom, type NewsDeskMode, type NewsKindStatusRow, type NewsThreadRow, type NewsThreadViewRow, type ThreadView } from '../domain/news-engine.types';
 import { DESK_NEWS_VIEW_CAP, NewsDeskProvider, newsLeadAct, newsViewScore } from './news-desk.provider';
 
 const NOW = new Date('2026-12-03T05:00:00Z'); // 10:30 IST
@@ -65,8 +65,38 @@ function repoOf(threads: NewsThreadRow[], views: Map<string, NewsThreadViewRow>,
   };
 }
 
-const make = (mode: 'off' | 'shadow' | 'on', repo: ReturnType<typeof repoOf>, prisma?: unknown, eventRisk?: unknown) =>
-  new NewsDeskProvider(mode, repo as never, prisma as never, eventRisk as never);
+// NEWS_DESK=on unless a test says otherwise (final fix I1: the desk sees news only with NEWS_DESK=on).
+const make = (mode: 'off' | 'shadow' | 'on', repo: ReturnType<typeof repoOf>, prisma?: unknown, eventRisk?: unknown, desk: NewsDeskMode | undefined = 'on') =>
+  new NewsDeskProvider(mode, repo as never, prisma as never, eventRisk as never, desk);
+
+describe('NEWS_DESK flag (final fix I1)', () => {
+  it('parses on; unset / unknown / anything else → off', () => {
+    expect(newsDeskModeFrom('on')).toBe('on');
+    expect(newsDeskModeFrom(' ON ')).toBe('on');
+    for (const raw of [undefined, null, '', 'off', 'shadow', 'true', 'yes', '1']) expect(newsDeskModeFrom(raw)).toBe('off');
+  });
+
+  it.each(['shadow', 'on'] as const)('NEWS_ENGINE %s with NEWS_DESK off (or absent): disabled, no block, no leads, no reads', async (mode) => {
+    const repo = repoOf([thread(1)], new Map([['t1', view('t1', [tv()])]]));
+    for (const p of [make(mode, repo, undefined, undefined, 'off'), make(mode, repo, undefined, undefined, null as never), new NewsDeskProvider(mode, repo as never)]) {
+      expect(p.enabled()).toBe(false);
+      expect(await p.leads(new Date(0), NOW)).toEqual([]);
+      expect(await p.block(NOW, ['NIFTY'])).toEqual({ views: [], eventRisk: [] });
+      expect(await p.actsNow('v-t1')).toBe('context');
+    }
+    expect(repo.openThreads).not.toHaveBeenCalled();
+    expect(repo.getView).not.toHaveBeenCalled();
+  });
+
+  it('NEWS_ENGINE off with NEWS_DESK on: still disabled', () => {
+    const repo = repoOf([], new Map());
+    expect(make('off', repo, undefined, undefined, 'on').enabled()).toBe(false);
+  });
+
+  it.each(['shadow', 'on'] as const)('NEWS_ENGINE %s with NEWS_DESK on: enabled', (mode) => {
+    expect(make(mode, repoOf([], new Map()), undefined, undefined, 'on').enabled()).toBe(true);
+  });
+});
 
 describe('NewsDeskProvider', () => {
   it('mode off: disabled, no block content, no leads, no reads', async () => {

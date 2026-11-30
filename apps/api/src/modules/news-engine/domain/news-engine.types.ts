@@ -21,6 +21,18 @@ export function newsEngineModeFrom(raw: string | undefined | null): NewsEngineMo
   return v === 'shadow' || v === 'on' ? v : 'off';
 }
 
+/**
+ * NEWS_DESK (final fix I1): does the desk manager see the news engine? off (default) | on. Only with NEWS_ENGINE
+ * shadow / on AND NEWS_DESK=on does the desk packet carry the `news` block and news leads and the manager prompt the
+ * NEWS section; otherwise the packet and prompt are byte-identical to v4 (news engine shadow = no desk influence).
+ */
+export type NewsDeskMode = 'off' | 'on';
+
+/** Parses NEWS_DESK: trimmed, case-insensitive; only `on` is on — unset / unknown → `off`. */
+export function newsDeskModeFrom(raw: string | undefined | null): NewsDeskMode {
+  return String(raw ?? '').trim().toLowerCase() === 'on' ? 'on' : 'off';
+}
+
 // ─── Taxonomy ────────────────────────────────────────────────────────────────────────────────────────────────
 
 /** Kinds of news (initial taxonomy, plan Global Constraints). Calibration and promotion are tracked per kind. */

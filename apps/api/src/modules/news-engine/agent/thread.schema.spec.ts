@@ -8,6 +8,7 @@ import {
   SUMMARY_MAX,
   THREAD_VIEW_SCHEMA,
   THREAD_VIEWS_MAX,
+  UNPRICED_REASON,
   validateThreadReply,
 } from './thread.schema';
 
@@ -91,6 +92,15 @@ describe('validateThreadReply', () => {
     const r = validateThreadReply({ importance: 50, summary: '', views: [item(), item({ underlying: 'GOLD' })] }, ctx({ allowed: new Set(['BANKNIFTY']) }));
     expect(r.views.map((v) => v.underlying)).toEqual(['BANKNIFTY']);
     expect(r.dropped).toEqual([{ underlying: 'GOLD', reason: "not in this thread's allowed underlyings" }]);
+  });
+
+  it('final fix I4: a tradeable, allowed underlying with no stored price line in the last 2 sessions is context only (dropped, not graded)', () => {
+    const r = validateThreadReply({ importance: 50, summary: '', views: [item(), item({ underlying: 'SBIN' })] }, ctx({ priced: new Set(['BANKNIFTY']) }));
+    expect(r.views.map((v) => v.underlying)).toEqual(['BANKNIFTY']);
+    expect(r.dropped).toEqual([{ underlying: 'SBIN', reason: UNPRICED_REASON }]);
+    expect(UNPRICED_REASON).toBe('no stored price line in the last 2 sessions: context only, not graded');
+    // without a priced set (not read), nothing is dropped for it
+    expect(validateThreadReply({ importance: 50, summary: '', views: [item({ underlying: 'SBIN' })] }, ctx()).views).toHaveLength(1);
   });
 
   it('drops a non-finite probability', () => {

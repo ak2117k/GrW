@@ -20,7 +20,7 @@ import {
 } from './agent/thread-agent.service';
 import { NewsEngineController } from './controllers/news-engine.controller';
 import { NEWS_DESK_EVENT_RISK, NewsDeskProvider } from './desk/news-desk.provider';
-import { newsEngineModeFrom, type NewsEngineMode } from './domain/news-engine.types';
+import { newsDeskModeFrom, newsEngineModeFrom, type NewsDeskMode, type NewsEngineMode } from './domain/news-engine.types';
 import { DeskEventRiskLines } from './event-risk/desk-event-risk.adapter';
 import { EVENT_RISK_NOW, EVENT_RISK_SOURCE, EventRiskShadowService, PrismaEventRiskSource, type EventRiskSource } from './event-risk/event-risk-shadow.service';
 import { CandleGradeMarket } from './grading/grade-market.adapter';
@@ -29,7 +29,7 @@ import { KindStatusController, NewsEngineOwnerGuard } from './grading/kind-statu
 import { NEWS_LIVE_LEADS, PromotionService } from './grading/promotion';
 import { HistoryService } from './market/history.service';
 import { MarketCheckService } from './market/market-check.service';
-import { NEWS_CORROBORATOR, NEWS_ENGINE_MODE, NEWS_GRADER, NEWS_HISTORY, NEWS_KIND_STATUS, NEWS_MARKET_CHECK, NEWS_THREAD_AGENT, NEWS_THREADER } from './news-engine.tokens';
+import { NEWS_CORROBORATOR, NEWS_DESK_MODE, NEWS_ENGINE_MODE, NEWS_PRICE_LINES, NEWS_GRADER, NEWS_HISTORY, NEWS_KIND_STATUS, NEWS_MARKET_CHECK, NEWS_THREAD_AGENT, NEWS_THREADER } from './news-engine.tokens';
 import { NewsEngineRepository } from './repositories/news-engine.repository';
 import { NEWS_THREAD_WAKE_POSITIONS, NewsThreadWakeService, TrackerExposureReader, type OpenExposureReader } from './sentinel/news-thread-wake';
 import { CorroboratorService } from './sources/corroboration';
@@ -42,6 +42,12 @@ import { NEWS_THREADING_STORE, PrismaThreadingStore, ThreaderService, type Threa
 export const newsEngineModeProvider: Provider = {
   provide: NEWS_ENGINE_MODE,
   useFactory: (): NewsEngineMode => newsEngineModeFrom(process.env.NEWS_ENGINE),
+};
+
+/** NEWS_DESK parsed once at boot (only `on` is on; unset / unknown → off): does the desk manager see news? */
+export const newsDeskModeProvider: Provider = {
+  provide: NEWS_DESK_MODE,
+  useFactory: (): NewsDeskMode => newsDeskModeFrom(process.env.NEWS_DESK),
 };
 
 const off = (mode: NewsEngineMode) => mode === 'off';
@@ -119,7 +125,8 @@ export const newsEngineScheduledProviders: Provider[] = [
  *  - off: nothing runs — no scheduled instance (null providers), no AI call, no desk block (NewsDeskProvider.enabled()
  *    false → the packet and prompt are byte-identical), no source seeding, no row written. The read API answers
  *    (mode 'off'); the stateless helpers below are constructed but never called.
- *  - shadow: threads, views, grading, calibration, desk `news` block as context, event-risk shadow — no trades.
+ *  - shadow: threads, views, grading, calibration, event-risk shadow — no trades. The desk sees nothing unless
+ *    NEWS_DESK=on (then the `news` block + news leads as context and the NEWS prompt section).
  *  - on: shadow + paper trades for kinds in `paper`, live eligibility for kinds in `live`.
  *
  * Other modules' services (DeskMarketAdapter, NewsImpactRepository, SETUP_WATCH_MARKET, SIGNAL_INFO_BARS) are looked
@@ -131,6 +138,7 @@ export const newsEngineScheduledProviders: Provider[] = [
   controllers: [NewsEngineController, KindStatusController],
   providers: [
     newsEngineModeProvider,
+    newsDeskModeProvider,
     NewsEngineRepository,
     // Threading (T2)
     PrismaThreadingStore,
@@ -151,6 +159,7 @@ export const newsEngineScheduledProviders: Provider[] = [
     // Grading + promotion (T6)
     CandleGradeMarket,
     { provide: NEWS_GRADE_MARKET, useExisting: CandleGradeMarket },
+    { provide: NEWS_PRICE_LINES, useExisting: CandleGradeMarket },
     PrismaGradeSources,
     { provide: NEWS_GRADE_SOURCES, useExisting: PrismaGradeSources },
     PrismaLiveLeadTrades,

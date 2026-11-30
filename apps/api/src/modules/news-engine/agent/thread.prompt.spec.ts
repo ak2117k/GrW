@@ -1,6 +1,7 @@
 import {
   buildThreadUserMessage,
   moveMeasured,
+  NEWS_THREAD_PROMPT_VERSION,
   NEWS_THREAD_SYSTEM_PROMPT,
   NOT_MEASURED,
   renderMarket,
@@ -81,5 +82,23 @@ describe('thread prompt', () => {
     expect(data.stories[0].title).toBe(`RBI hike story ${THREAD_STORIES_MAX + 4}`);
     // the first story (where the claim began) is always included
     expect(data.stories[data.stories.length - 1].title).toBe('RBI hike story 0');
+  });
+});
+
+describe('final fix I3: probability means what grading scores', () => {
+  it('probability = the chance of at least 0.3 daily ATR in the called direction by horizonEnd; smaller moves are wrong', () => {
+    const flat = NEWS_THREAD_SYSTEM_PROMPT.replace(/\s+/g, ' ');
+    expect(flat).toContain(
+      'probability = the chance the underlying moves at least 0.3 daily ATR in your direction by horizonEnd (smaller moves count as wrong)',
+    );
+    expect(flat).not.toContain('probability = the chance your direction is right by horizonEnd');
+    expect(NEWS_THREAD_PROMPT_VERSION).toBe('news-thread-v2');
+  });
+});
+
+describe('final fix I4: only priced underlyings get a view', () => {
+  it('the prompt says an underlying without a stored price line in the last 2 sessions is context only (not graded)', () => {
+    const flat = NEWS_THREAD_SYSTEM_PROMPT.replace(/\s+/g, ' ');
+    expect(flat).toMatch(/no stored price line in the last 2 sessions is context only \(it could not be graded\)/);
   });
 });

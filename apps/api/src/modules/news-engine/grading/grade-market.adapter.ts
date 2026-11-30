@@ -24,6 +24,8 @@ const CLOSE_PAGES = 10;
 /** Calendar days of 1 m rows aggregated for the daily-ATR fallback (20 sessions + weekends + holidays). */
 const ATR_LOOKBACK_MS = 40 * DAY;
 const REF_MEMO_MAX = 500;
+/** recentlyPriced: trading sessions back (plus today) a stored price line must reach. */
+export const PRICED_SESSIONS = 2;
 
 /** The 1 m line (candles_1m key) an underlying's price is read from. */
 export interface GradeLine {
@@ -159,6 +161,41 @@ export class CandleGradeMarket implements GradeMarket {
       this.logger.warn(`[news-engine] grade ATR ${u} before ${before.toISOString()} failed: ${err instanceof Error ? err.message : String(err)}`);
       return null;
     }
+  }
+
+  /**
+   * The names (upper case) whose price line grading can read now: a known line with at least one stored session
+   * minute (candles_1m, else mbm_bars_1m) since the start of the 2nd trading day before today (the last 2 sessions,
+   * plus today so far) on the line's calendar. A view on any other underlying could only close 'no-data', so the
+   * thread agent offers only these (final fix I4). Never throws: a failed read leaves the name out.
+   */
+  async recentlyPriced(names: readonly string[], now: Date): Promise<Set<string>> {
+    const out = new Set<string>();
+    if (!valid(now)) return out;
+    for (const raw of new Set(names.map((n) => String(n ?? '').trim().toUpperCase()).filter(Boolean))) {
+      try {
+        const line = await this.lineOf(raw, now);
+        if (!line) continue;
+        const from = this.sessionsBackStart(calendarOf(line.exchange), now, PRICED_SESSIONS);
+        let rows = await this.hubRows(line, from, now, 1);
+        if (!rows.length && line.mbmSeries) rows = await this.mbmRows(line.mbmSeries, line.exchange, from, now, 1);
+        if (rows.length) out.add(raw);
+      } catch (err) {
+        this.logger.warn(`[news-engine] price line check ${raw} failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    return out;
+  }
+
+  /** IST midnight of the `n`-th trading day before `now`'s IST day on `cal` (bounded look-back of 20 days). */
+  private sessionsBackStart(cal: string, now: Date, n: number): Date {
+    let found = 0;
+    let t = Date.parse(`${istYmd(now.getTime())}T00:00:00+05:30`);
+    for (let i = 0; i < 20 && found < n; i++) {
+      t -= DAY;
+      if (this.tradingDay(cal, istYmd(t + 12 * 3_600_000))) found++;
+    }
+    return new Date(t);
   }
 
   /** Daily H/L/C per trading day (IST date) from the line's session 1 m rows strictly before `before`, last 20. */

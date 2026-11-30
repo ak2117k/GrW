@@ -1,7 +1,8 @@
 import { MARKET_HOLIDAYS } from '../../market-data/services/market-holidays.service';
 import type { StoredMarketEvent } from '../../news-events/types';
-import type { NewsThreadRow } from '../domain/news-engine.types';
+import type { NewsKind, NewsThreadRow } from '../domain/news-engine.types';
 import { settleEndOf as sharedSettleEnd } from '../domain/settle';
+import { settleExchangeFor } from '../threading/threader.domain';
 
 /**
  * Event link of a news thread (news engine Task 5, spec §3): the `market_events` row a thread is about, and the
@@ -10,7 +11,9 @@ import { settleEndOf as sharedSettleEnd } from '../domain/settle';
  *
  * Settle windows come from the ONE shared rule (domain/settle.ts, used by threading, this agent and grading):
  * cpi / nfp / eia +2 h unless that lands outside an open session (→ next session close); everything else the close
- * of the next trading session after the event. EIA kinds settle on the MCX calendar, the rest on NSE.
+ * of the next trading session after the event. Same calendar and allDay rule as the threader (final fix M1): MCX for
+ * commodity events or a commodity-supply thread, else NSE (settleExchangeFor); an all-day row (results, stamped IST
+ * midnight) settles at the close of the session after its day.
  *
  * The link is STICKY: once a thread has an eventId (the threader links it from the claim's eventKind, or this agent
  * did) it is kept; after its settle end the thread's window is over — it is never re-linked to the next meeting.
@@ -47,10 +50,14 @@ export function isTradingDayIst(ymd: string): boolean {
   return !(MARKET_HOLIDAYS[year] ?? []).some((h) => h.date === ymd && h.exchanges.includes('NSE'));
 }
 
-/** Event + its settle window (shared rule), or null when the kind is not linkable. */
-export function settleEndOf(event: Pick<StoredMarketEvent, 'kind' | 'startsAt'>): Date | null {
+/**
+ * Event + its settle window (shared rule), or null when the kind is not linkable. `threadKind` picks the calendar as
+ * the threader does (settleExchangeFor: MCX for commodity events / commodity-supply threads, else NSE); the row's
+ * `allDay` is honoured.
+ */
+export function settleEndOf(event: Pick<StoredMarketEvent, 'kind' | 'startsAt'> & Partial<Pick<StoredMarketEvent, 'allDay'>>, threadKind: NewsKind | null = null): Date | null {
   if (!LINKABLE_EVENT_KINDS.has(event.kind)) return null;
-  return sharedSettleEnd(event.kind, event.startsAt, undefined, event.kind.startsWith('eia_') ? 'MCX' : 'NSE');
+  return sharedSettleEnd(event.kind, event.startsAt, undefined, settleExchangeFor(event.kind, threadKind ?? 'other'), event.allDay === true);
 }
 
 const MONTHS: readonly RegExp[] = [
@@ -148,7 +155,7 @@ type LinkThread = Pick<NewsThreadRow, 'claimKey' | 'kind' | 'title' | 'lastSeen'
 export function linkEvent(thread: LinkThread, events: readonly StoredMarketEvent[], opts: LinkOptions = {}): EventLink | null {
   if (thread.eventId) {
     const e = events.find((x) => x.id === thread.eventId) ?? null;
-    const horizonEnd = thread.horizonEnd ?? (e ? settleEndOf(e) ?? sharedSettleEnd(e.kind, e.startsAt) : null);
+    const horizonEnd = thread.horizonEnd ?? (e ? settleEndOf(e, thread.kind) ?? sharedSettleEnd(e.kind, e.startsAt, undefined, settleExchangeFor(e.kind, thread.kind), e.allDay === true) : null);
     if (horizonEnd) return { eventId: thread.eventId, horizonEnd, eventKind: e?.kind ?? 'linked', startsAt: e?.startsAt ?? null, title: e?.title ?? 'linked event' };
   }
   const canon = canonicalEvent(thread.claimKey);
@@ -163,7 +170,7 @@ export function linkEvent(thread: LinkThread, events: readonly StoredMarketEvent
     .filter((e) => !(canon && canon.kind === kind) || istYmd(e.startsAt.getTime()) === canon.ymd)
     .filter((e) => month === null || new Date(e.startsAt.getTime() + IST_MS).getUTCMonth() === month)
     .filter((e) => kind !== 'results' || (subject !== '' && alnum(e.key) === subject))
-    .map((e) => ({ e, end: settleEndOf(e) }))
+    .map((e) => ({ e, end: settleEndOf(e, thread.kind) }))
     .filter((x): x is { e: StoredMarketEvent; end: Date } => x.end !== null && x.end.getTime() > ref)
     .sort((a, b) => a.e.startsAt.getTime() - b.e.startsAt.getTime());
   const best = candidates[0];

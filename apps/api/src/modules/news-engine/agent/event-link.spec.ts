@@ -1,5 +1,6 @@
 import type { StoredMarketEvent } from '../../news-events/types';
 import type { NewsThreadRow } from '../domain/news-engine.types';
+import { settleEndOf as sharedSettleEnd } from '../domain/settle';
 import { eventKindOf, isTradingDayIst, LINKABLE_EVENT_KINDS, linkEvent, settleEndOf, THREAD_WINDOW_DAYS, threadWindowEnd } from './event-link';
 
 const ev = (over: Partial<StoredMarketEvent> & Pick<StoredMarketEvent, 'id' | 'kind' | 'startsAt'>): StoredMarketEvent => ({
@@ -58,6 +59,27 @@ describe('settle windows (shared domain/settle.ts rule)', () => {
   it('FOMC 00:30 IST on a Thursday NSE holiday (Ram Navami 26 Mar) → Fri 27 Mar close', () => {
     const fomc = ev({ id: 'fomc', kind: 'fomc', key: 'US', startsAt: new Date('2026-03-25T19:00:00Z') }); // Thu 26 Mar 00:30 IST
     expect(settleEndOf(fomc)?.toISOString()).toBe('2026-03-27T10:00:00.000Z');
+  });
+
+  it("final fix M1: an all-day row (results, stamped IST midnight) settles at the close of the session AFTER its day", () => {
+    // Thu 10 Dec 00:00 IST, all day → Fri 11 Dec 15:30 IST (not Thu 10 Dec 15:30)
+    const r = ev({ id: 'r-sbin', kind: 'results', key: 'SBIN', scope: 'company', allDay: true, startsAt: new Date('2026-12-09T18:30:00Z') });
+    expect(settleEndOf(r)?.toISOString()).toBe('2026-12-11T10:00:00.000Z');
+    expect(settleEndOf({ ...r, allDay: false })?.toISOString()).toBe('2026-12-10T10:00:00.000Z');
+    const t = thread({ claimKey: 'SBIN|Q3-RESULTS|BEAT', kind: 'results', title: 'SBI Q3 seen strong' });
+    expect(linkEvent(t, [r], { now: new Date('2026-12-01T05:00:00Z') })!.horizonEnd.toISOString()).toBe('2026-12-11T10:00:00.000Z');
+  });
+
+  it("final fix M1: settles on the exchange the threader / grader use — a commodity-supply thread on the MCX calendar", () => {
+    const fomc = ev({ id: 'fomc-dec', kind: 'fomc', key: 'US', startsAt: new Date('2026-12-16T19:00:00Z') }); // Thu 17 Dec 00:30 IST
+    const nse = sharedSettleEnd('fomc', fomc.startsAt, undefined, 'NSE');
+    const mcx = sharedSettleEnd('fomc', fomc.startsAt, undefined, 'MCX');
+    expect(mcx.getTime()).not.toBe(nse.getTime());
+    expect(settleEndOf(fomc)?.toISOString()).toBe(nse.toISOString());
+    expect(settleEndOf(fomc, 'rates')?.toISOString()).toBe(nse.toISOString());
+    expect(settleEndOf(fomc, 'commodity-supply')?.toISOString()).toBe(mcx.toISOString());
+    const crude = thread({ claimKey: 'CRUDE|DEC-FOMC|CUT', kind: 'commodity-supply', title: 'Crude rallies on Fed cut hopes' });
+    expect(linkEvent(crude, [fomc], { now: new Date('2026-12-10T05:00:00Z'), eventKind: 'fomc' })!.horizonEnd.toISOString()).toBe(mcx.toISOString());
   });
 
   it('a kind with no settle window is not linkable', () => {

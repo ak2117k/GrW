@@ -19,8 +19,9 @@ function fakePrisma() {
       if (v && typeof v === 'object' && !(v instanceof Date)) {
         if ('in' in v) return (v.in as unknown[]).includes(r[k]);
         if ('not' in v) return r[k] !== v.not;
-        if ('gte' in v || 'lte' in v || 'lt' in v) {
+        if ('gte' in v || 'lte' in v || 'lt' in v || 'gt' in v) {
           if (r[k] === null || r[k] === undefined) return false;
+          if ('gt' in v && !(r[k] > v.gt)) return false;
           if ('gte' in v && !(r[k] >= v.gte)) return false;
           if ('lte' in v && !(r[k] <= v.lte)) return false;
           if ('lt' in v && !(r[k] < v.lt)) return false;
@@ -182,6 +183,22 @@ describe('NewsEngineRepository', () => {
       await repo.createThread(threadInput({ title: 'mid', importance: 50 }));
       const open = await repo.openThreads(2);
       expect(open.map((t) => t.title)).toEqual(['high', 'mid']);
+    });
+
+    it('final fix M2: openThreadsPage pages through EVERY open thread by id (cursor), whatever its importance', async () => {
+      const { repo } = setup();
+      for (let i = 0; i < 7; i++) await repo.createThread(threadInput({ title: `t${i}`, importance: i * 10 }));
+      const closed = await repo.createThread(threadInput({ title: 'closed', importance: 99 }));
+      await repo.updateThread(closed.id, { status: 'CLOSED' });
+      const seen: string[] = [];
+      let after: string | null = null;
+      for (;;) {
+        const page = await repo.openThreadsPage(after, 3);
+        if (!page.length) break;
+        seen.push(...page.map((t) => t.title));
+        after = page[page.length - 1].id;
+      }
+      expect(seen.sort()).toEqual(['t0', 't1', 't2', 't3', 't4', 't5', 't6']);
     });
 
     it('threadByClaimKey finds the newest open thread with that key inside the window', async () => {

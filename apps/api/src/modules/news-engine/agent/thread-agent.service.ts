@@ -30,7 +30,8 @@ import {
   type NewsThreadRow,
   type NewsThreadViewRow,
 } from '../domain/news-engine.types';
-import { NEWS_ENGINE_MODE } from '../news-engine.tokens';
+import { NEWS_ENGINE_MODE, NEWS_PRICE_LINES } from '../news-engine.tokens';
+import type { CandleGradeMarket } from '../grading/grade-market.adapter';
 import { NewsEngineRepository } from '../repositories/news-engine.repository';
 import { isTradingDayIst, linkEvent as linkEventPure, threadWindowEnd, type EventLink } from './event-link';
 import {
@@ -90,6 +91,9 @@ export const NEWS_THREAD_PRESESSION_RUNS = 10;
 export const PRE_SESSION_TIME_CAP_MS = 8 * 60_000;
 /** Open threads read per pass (dead ones are closed first, so they cannot starve live ones). */
 export const NEWS_THREAD_SCAN_LIMIT = 500;
+/** The dead-thread sweep reads open threads in pages of this many (by id), at most this many pages per pass. */
+export const CLOSE_SWEEP_PAGE = 500;
+export const CLOSE_SWEEP_MAX_PAGES = 100;
 /** Live threads whose triggers are fully evaluated per pass (after evaluationOrder). */
 export const NEWS_THREAD_EVAL_LIMIT = 100;
 export const MARKET_RERUN_ATR = 0.5;
@@ -167,6 +171,11 @@ export interface ThreadAgentData {
   eventsByIds(ids: readonly string[]): Promise<StoredMarketEvent[]>;
   /** Tradeable F&O / MCX underlying names (upper case). */
   tradeable(now: Date): Promise<ReadonlySet<string>>;
+  /**
+   * Of `names`, those with a stored price line in the last 2 sessions (grading can price them). Optional: absent =
+   * no restriction. Others are context only — never offered, a view on them is dropped (final fix I4).
+   */
+  priced?(names: readonly string[], now: Date): Promise<ReadonlySet<string>>;
   /** Spent `news.thread` calls since `dayStart` (by-design skips excluded): all, and those on an Opus model. */
   callsSince(dayStart: Date): Promise<{ total: number; opus: number }>;
 }
@@ -461,6 +470,45 @@ export class ThreadAgentService {
     return [...events, ...extra];
   }
 
+  /**
+   * Closes every OPEN thread whose window (event + settle, sticky; else the stored horizonEnd; else 21 days after its
+   * last story) is over, paging through ALL open threads by id. Returns the ids closed. A failed page read stops the
+   * sweep for this pass (logged); the ranked loop still closes the dead ones it sees.
+   */
+  private async closeDead(now: Date, res: TickResult): Promise<Set<string>> {
+    const closed = new Set<string>();
+    const base = await this.data.eventsFrom(new Date(now.getTime() - EVENTS_BACK_MS)).catch(() => [] as StoredMarketEvent[]);
+    const have = new Set(base.map((e) => e.id));
+    let after: string | null = null;
+    for (let page = 0; page < CLOSE_SWEEP_MAX_PAGES; page++) {
+      let rows: NewsThreadRow[];
+      try {
+        rows = await this.repo.openThreadsPage(after, CLOSE_SWEEP_PAGE);
+      } catch (e) {
+        this.logger.warn(`[news-engine] close sweep: open threads page unavailable — ${msg(e)}`);
+        break;
+      }
+      if (!rows.length) break;
+      const missing = [...new Set(rows.map((t) => t.eventId).filter((id): id is string => !!id && !have.has(id)))];
+      const extra = missing.length ? await this.data.eventsByIds(missing).catch(() => [] as StoredMarketEvent[]) : [];
+      const events = extra.length ? [...base, ...extra] : base;
+      for (const thread of rows) {
+        const windowEnd = threadWindowEnd(thread, linkEventPure(thread, events, { now }));
+        if (windowEnd.getTime() > now.getTime()) continue;
+        await this.repo
+          .updateThread(thread.id, { status: 'CLOSED' })
+          .then(() => {
+            closed.add(thread.id);
+            res.closed++;
+          })
+          .catch((e) => this.logger.warn(`[news-engine] closing thread ${thread.id} failed: ${msg(e)}`));
+      }
+      after = rows[rows.length - 1].id;
+      if (rows.length < CLOSE_SWEEP_PAGE) break;
+    }
+    return closed;
+  }
+
   private async pass(now: Date, kind: PassKind): Promise<TickResult> {
     const res: TickResult = { considered: 0, closed: 0, due: 0, written: 0, outcome: 'done' };
     if (now.getTime() < this.providerBackoffUntil) return { ...res, outcome: 'backoff' };
@@ -480,7 +528,10 @@ export class ThreadAgentService {
         this.logger.warn(`[news-engine] thread agent: daily cap spent (${NEWS_THREAD_DAILY_CAP}) — existing views stay`);
         return { ...res, outcome: 'cap' };
       }
-      const threads = await this.repo.openThreads(NEWS_THREAD_SCAN_LIMIT);
+      // Every OPEN thread past its window is closed first, whatever its importance (final fix M2): the ranked read
+      // below sees only the top NEWS_THREAD_SCAN_LIMIT by importance, so low-importance dead threads never left it.
+      const swept = await this.closeDead(now, res);
+      const threads = (await this.repo.openThreads(NEWS_THREAD_SCAN_LIMIT)).filter((t) => !swept.has(t.id));
       res.considered = threads.length;
       const events = await this.loadEvents(threads, now);
 
@@ -618,8 +669,9 @@ export class ThreadAgentService {
     let reply: TransportMessage;
     let input: ThreadPromptInput;
     let tradeable: ReadonlySet<string>;
+    let priced: ReadonlySet<string> | null;
     try {
-      ({ input, tradeable } = await this.packet(c, now));
+      ({ input, tradeable, priced } = await this.packet(c, now));
       if (c.members.length > 0 && input.stories.length === 0) {
         this.release(reservation);
         this.logger.warn(`[news-engine] thread ${thread.id}: ${c.members.length} member(s) but no story could be read — retry next pass, no AI call`);
@@ -661,6 +713,7 @@ export class ThreadAgentService {
       parsed = validateThreadReply(extractJsonObject(text), {
         tradeable,
         allowed: new Set(input.allowedUnderlyings),
+        priced,
         madeAt: now,
         windowEnd,
         eventHorizon: link?.horizonEnd ?? null,
@@ -708,7 +761,7 @@ export class ThreadAgentService {
   }
 
   /** The prompt input. Lookups that fail are sent empty rather than blocking the call. */
-  private async packet(c: Candidate, now: Date): Promise<{ input: ThreadPromptInput; tradeable: ReadonlySet<string> }> {
+  private async packet(c: Candidate, now: Date): Promise<{ input: ThreadPromptInput; tradeable: ReadonlySet<string>; priced: ReadonlySet<string> | null }> {
     const { thread, link, windowEnd, events } = c;
     const tradeable = await this.data.tradeable(now).catch(() => new Set<string>([...INDEX_UNDERLYINGS_V2, ...MCX_UNDERLYINGS]));
     const [articles, sources, status] = await Promise.all([
@@ -750,6 +803,15 @@ export class ThreadAgentService {
       };
     });
 
+    // Only underlyings grading can price are offered (final fix I4); a failed read offers all (logged).
+    const offered = [...new Set([...unders, ...['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'SENSEX'].filter((u) => tradeable.has(u))])];
+    let priced: ReadonlySet<string> | null = null;
+    if (typeof this.data.priced === 'function') {
+      priced = await this.data.priced(offered, now).catch((e) => {
+        this.logger.warn(`[news-engine] thread ${thread.id}: price-line check failed — ${msg(e)}; every allowed underlying offered`);
+        return null;
+      });
+    }
     const input: ThreadPromptInput = {
       now: now.toISOString(),
       thread: { id: thread.id, title: thread.title, kind: thread.kind, claimKey: thread.claimKey, firstSeen: thread.firstSeen.toISOString(), lastSeen: thread.lastSeen.toISOString() },
@@ -770,11 +832,11 @@ export class ThreadAgentService {
       history,
       calibration: status ? { kind: thread.kind, state: status.state, graded: status.graded, brier: status.brier, buckets: status.buckets } : null,
       eventContext,
-      allowedUnderlyings: [...new Set([...unders, ...['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'SENSEX'].filter((u) => tradeable.has(u))])],
+      allowedUnderlyings: priced ? offered.filter((u) => priced!.has(u)) : offered,
       previousView: c.latest ? { madeAt: c.latest.madeAt.toISOString(), trigger: c.latest.trigger, views: c.latest.views } : null,
       trigger: c.trigger,
     };
-    return { input, tradeable };
+    return { input, tradeable, priced };
   }
 
   /** Heavy: NEWS_THREAD_MODEL / NEWS_THREAD_EFFORT (opus-5-5 / high). Light: NEWS_THREAD_LIGHT_MODEL / _EFFORT (sonnet-5-5 / medium). */
@@ -852,7 +914,16 @@ export class ThreadAgentService {
 /** ThreadAgentData over Prisma (existing tables only; read-only). */
 @Injectable()
 export class PrismaThreadAgentData implements ThreadAgentData {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    // The grading price lines (final fix I4): views only where a grade can be read. Absent = no restriction.
+    @Optional() @Inject(NEWS_PRICE_LINES) private readonly gradeMarket?: Pick<CandleGradeMarket, 'recentlyPriced'> | null,
+  ) {}
+
+  async priced(names: readonly string[], now: Date): Promise<ReadonlySet<string>> {
+    if (!this.gradeMarket) return new Set(names.map((n) => n.toUpperCase()));
+    return this.gradeMarket.recentlyPriced(names, now);
+  }
 
   async articles(ids: readonly string[]): Promise<ThreadArticle[]> {
     if (!ids.length) return [];

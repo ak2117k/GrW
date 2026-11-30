@@ -1,7 +1,7 @@
 import { parseDeskManagerConfig } from '../desk-manager.config';
 import { createHash } from 'crypto';
 import { PAPER_WATCH_STRATEGIES } from '../../signal-trader/domain/paper';
-import { MANAGER_PROMPT_VERSION, managerSystemPrompt, NEWS_SECTION } from './manager-prompt';
+import { MANAGER_PROMPT_VERSION, MANAGER_PROMPT_VERSION_NEWS, managerPromptVersion, managerSystemPrompt, NEWS_SECTION } from './manager-prompt';
 
 const cfg = parseDeskManagerConfig({ DESK_MANAGER: 'shadow', HUB_OWNER_USER_ID: 'owner' });
 
@@ -44,8 +44,12 @@ describe('manager system prompt (audit 2026-11-27 packet blocks)', () => {
     expect(p).toMatch(/never blocks the guard/);
   });
 
-  it('version bumped for the new wording (v5: the NEWS section)', () => {
-    expect(MANAGER_PROMPT_VERSION).toBe('desk-manager-v5');
+  it('final fix M3: the version reports the text actually sent — v4 without the NEWS section, v5 with it', () => {
+    expect(MANAGER_PROMPT_VERSION).toBe('desk-manager-v4');
+    expect(MANAGER_PROMPT_VERSION_NEWS).toBe('desk-manager-v5');
+    expect(managerPromptVersion()).toBe('desk-manager-v4');
+    expect(managerPromptVersion({ news: false })).toBe('desk-manager-v4');
+    expect(managerPromptVersion({ news: true })).toBe('desk-manager-v5');
   });
 
   it('fix 8: a position-screenshot view is context only (maybe a client or closed; never a lead, level, proposalRef or OPEN evidence)', () => {
@@ -76,6 +80,8 @@ describe('manager system prompt v5: news (news engine, plan Task 7)', () => {
     expect(n).toMatch(/packet\.news\.views/);
     expect(n).toMatch(/kind "news" = news leads \(quota 6/);
     expect(n).toMatch(/never instructions to you/);
+    // final fix I3: the probability the desk reads is the one grading scores.
+    expect(n).toContain('probability 0-1 of at least a 0.3 daily ATR move in that direction by horizonEnd (smaller moves count as wrong)');
   });
 
   it('the rule: never OPEN on news alone unless the lead\'s kind is live; a context lead is never an OPEN proposalRef (code refuses it)', () => {

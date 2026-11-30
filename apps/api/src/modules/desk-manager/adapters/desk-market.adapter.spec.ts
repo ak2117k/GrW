@@ -292,6 +292,19 @@ describe('W4 pre-warm (boot, venue open, every closed bar)', () => {
     expect(info.intraday15m).not.toHaveBeenCalled();
   });
 
+  it('final fix I2: an untracked read (the news market check) never adds its underlying to the pre-warm set', async () => {
+    const refs = { NIFTY: ref, RELIANCE: { exchange: 'NSE', token: '2885', symbol: 'RELIANCE' } };
+    const { a } = makeW4({ refs, bars: () => sessionBars(['2026-11-26', '2026-11-27'], T0) });
+    const untracked = { track: false };
+    await a.priceAt('RELIANCE', new Date(T0), untracked);
+    await a.trend15m('RELIANCE', new Date(T0), untracked);
+    await a.ltp('RELIANCE', new Date(T0), untracked);
+    expect(await a.prewarm([])).not.toContain('RELIANCE');
+    // A tracked (desk) read still feeds the pre-warm.
+    await a.priceAt('RELIANCE', new Date(T0));
+    expect(await a.prewarm([])).toContain('RELIANCE');
+  });
+
   it('a warm underlying whose venue is closed is not re-fetched by the pre-warm', async () => {
     const { a, info } = makeW4({ bars: () => sessionBars(['2026-11-26', '2026-11-27'], T0), open: false });
     await a.prewarm(['NIFTY']);

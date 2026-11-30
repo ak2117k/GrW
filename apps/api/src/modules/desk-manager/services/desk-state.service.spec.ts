@@ -405,11 +405,24 @@ describe('DeskStateService news block (news engine, plan Task 7)', () => {
     expect(disabled.block).not.toHaveBeenCalled();
   });
 
+  it('final fix I1: NEWS_ENGINE shadow with NEWS_DESK off → no `news` key, no news leads, packet byte-identical to v4, news never read', async () => {
+    const { NewsDeskProvider } = await import('../../news-engine/desk/news-desk.provider');
+    const threads = Array.from({ length: 5 }, (_, i) => newsThread(i));
+    const nrepo = { openThreads: jest.fn(async () => threads), latestViews: jest.fn(async (ids: readonly string[]) => new Map(ids.map((id) => [id, newsView(id)] as const))), listKindStatus: jest.fn(async () => []) };
+    const shadowDeskOff = new NewsDeskProvider('shadow', nrepo as never);
+    const a = await make(repoMock()).build('owner', NOW, cfg);
+    const b = await withNews(repoMock(), shadowDeskOff).build('owner', NOW, cfg);
+    expect('news' in b).toBe(false);
+    expect((b.proposals.value ?? []).some((x) => x.kind === 'news')).toBe(false);
+    expect(JSON.stringify(b)).toBe(JSON.stringify(a));
+    expect(nrepo.openThreads).not.toHaveBeenCalled();
+  });
+
   it('Review Focus 5: 40 open threads → block present inside DESK_BLOCK_MS, top 8, the packet under PACKET_MAX_CHARS', async () => {
     const { NewsDeskProvider } = await import('../../news-engine/desk/news-desk.provider');
     const threads = Array.from({ length: 40 }, (_, i) => newsThread(i));
     const nrepo = { openThreads: jest.fn(async () => threads), latestViews: jest.fn(async (ids: readonly string[]) => new Map(ids.map((id) => [id, newsView(id)] as const))), listKindStatus: jest.fn(async () => []) };
-    const provider = new NewsDeskProvider('shadow', nrepo as never);
+    const provider = new NewsDeskProvider('shadow', nrepo as never, undefined, undefined, 'on');
     const repo = repoMock({
       openPositions: jest.fn(async () => Array.from({ length: 10 }, (_, i) => pos(i))),
       proposalsSince: jest.fn(async () => [...Array.from({ length: 40 }, (_, i) => proposal(i)), ...(await provider.leads(new Date(NOW.getTime() - 7200_000), NOW))]),

@@ -53,11 +53,16 @@ export interface MarketCheckResult extends MarketCheck {
 
 type DailyRow = { high: number; low: number; close: number };
 
-/** The DeskMarketAdapter reads used here (the desk's shared 15m bar cache; never throws, null when missing). */
+/**
+ * The DeskMarketAdapter reads used here (the desk's shared 15m bar cache; never throws, null when missing). Always
+ * called with UNTRACKED (`{ track: false }`): a news check must never add its underlying to the desk pre-warm set.
+ */
+type Untracked = { track: false };
+const UNTRACKED: Untracked = Object.freeze({ track: false }) as Untracked;
 interface DeskReads {
-  priceAt(underlying: string, at: Date): Promise<number | null>;
-  trend15m(underlying: string, now: Date): Promise<string | null>;
-  ltp?(underlying: string, now: Date): Promise<number | null>;
+  priceAt(underlying: string, at: Date, opts: Untracked): Promise<number | null>;
+  trend15m(underlying: string, now: Date, opts: Untracked): Promise<string | null>;
+  ltp?(underlying: string, now: Date, opts: Untracked): Promise<number | null>;
 }
 interface DailyReads {
   dailyBars(symbol: string, before: Date, days?: number): Promise<DailyRow[] | null>;
@@ -242,7 +247,7 @@ export class MarketCheckService {
       const [from, priceNow, trendText, yard, oi, vix] = await Promise.all([
         settle(fromP, deadline, { price: null, anchorMissing: false }),
         settle(priceNowP, deadline, null),
-        settle(desk ? desk.trend15m(u, now) : Promise.resolve(null), deadline, null),
+        settle(desk ? desk.trend15m(u, now, UNTRACKED) : Promise.resolve(null), deadline, null),
         settle(yardP, deadline, NO_YARD),
         settle(
           priceNowP.then((p) => this.oiChange(u, venue, since, now, p)),
@@ -286,17 +291,17 @@ export class MarketCheckService {
   /** The last closed 15m bar's close within 2 h; else the live price. */
   private async priceNow(desk: DeskReads | null, u: string, now: Date): Promise<number | null> {
     if (!desk) return null;
-    const p = pos(await desk.priceAt(u, now).catch(() => null));
+    const p = pos(await desk.priceAt(u, now, UNTRACKED).catch(() => null));
     if (p !== null) return p;
-    return desk.ltp ? pos(await desk.ltp(u, now).catch(() => null)) : null;
+    return desk.ltp ? pos(await desk.ltp(u, now, UNTRACKED).catch(() => null)) : null;
   }
 
   /** The desk's 15m bar at the story; else the anchor session's close (see class doc). */
   private async priceAtStory(desk: DeskReads | null, u: string, since: Date, anchor: FinishedSession | null, yardP: Promise<Yard>): Promise<{ price: number | null; anchorMissing: boolean }> {
-    const atStory = desk ? pos(await desk.priceAt(u, since).catch(() => null)) : null;
+    const atStory = desk ? pos(await desk.priceAt(u, since, UNTRACKED).catch(() => null)) : null;
     if (atStory !== null) return { price: atStory, anchorMissing: false };
     if (!anchor) return { price: null, anchorMissing: true };
-    const bar = desk ? pos(await desk.priceAt(u, anchor.end).catch(() => null)) : null;
+    const bar = desk ? pos(await desk.priceAt(u, anchor.end, UNTRACKED).catch(() => null)) : null;
     if (bar !== null) return { price: bar, anchorMissing: false };
     const mbm = await this.mbmCloseIn(u, anchor).catch(() => null);
     if (mbm !== null) return { price: mbm, anchorMissing: false };

@@ -2,8 +2,8 @@ import { Inject, Injectable, Optional } from '@nestjs/common';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import type { DeskNewsAct, DeskNewsBlock, DeskNewsEventRisk, DeskNewsPort, DeskNewsView, Proposal } from '../../desk-manager/domain/desk.types';
 import { cut, DESK_BLOCK_MS, timedValue } from '../../desk-manager/domain/packet-blocks';
-import type { NewsEngineMode, NewsKind, NewsKindState, NewsKindStatusRow, NewsThreadRow, NewsThreadViewRow, ThreadView } from '../domain/news-engine.types';
-import { NEWS_ENGINE_MODE } from '../news-engine.tokens';
+import type { NewsDeskMode, NewsEngineMode, NewsKind, NewsKindState, NewsKindStatusRow, NewsThreadRow, NewsThreadViewRow, ThreadView } from '../domain/news-engine.types';
+import { NEWS_DESK_MODE, NEWS_ENGINE_MODE } from '../news-engine.tokens';
 import { NewsEngineRepository } from '../repositories/news-engine.repository';
 
 /** Views in the desk `news` block: the top 8 by thread importance × |probability − 0.5|. */
@@ -63,7 +63,8 @@ const reasonsOf = (r: unknown): string[] => (Array.isArray(r) ? r.slice(0, DESK_
  *    (horizon still ahead, never backfilled) by importance × |p − 0.5|, plus the event-risk lines (context only).
  *  - leads(since, now): news leads, the desk's 5th proposal source (kind 'news') — one per (view, underlying) of a
  *    latest view made at or after `since`; `detail.acts` says what an OPEN on it may do (context / paper / live).
- * NEWS_ENGINE off: enabled() is false and both return nothing (the packet has no `news` key, no news proposals).
+ * Enabled only when NEWS_ENGINE is shadow / on AND NEWS_DESK=on (final fix I1). Otherwise enabled() is false and
+ * both return nothing (the packet has no `news` key, no news proposals, the prompt no NEWS section: v4).
  * Both read one snapshot per packet time (memoised), so the two calls of one build cost one read.
  */
 @Injectable()
@@ -76,10 +77,13 @@ export class NewsDeskProvider implements DeskNewsPort {
     // market_events (read-only): the linked event's start time. Absent = eventAt null.
     @Optional() private readonly prisma?: PrismaService | null,
     @Optional() @Inject(NEWS_DESK_EVENT_RISK) private readonly eventRisk?: NewsDeskEventRiskPort | null,
+    // NEWS_DESK (off | on). Absent = off: the desk never sees news unless the owner turns it on.
+    @Optional() @Inject(NEWS_DESK_MODE) private readonly desk?: NewsDeskMode | null,
   ) {}
 
+  /** NEWS_ENGINE shadow / on AND NEWS_DESK=on. */
   enabled(): boolean {
-    return this.mode !== 'off';
+    return this.mode !== 'off' && this.desk === 'on';
   }
 
   async block(now: Date, underlyings: readonly string[] = []): Promise<DeskNewsBlock> {

@@ -222,3 +222,24 @@ describe('CandleGradeMarket.dailyAtr (Task 4 yardstick)', () => {
     expect(await m.dailyAtr('NOSUCH', ist('2026-11-30T00:00:00'))).toBeNull();
   });
 });
+
+describe('final fix I4: CandleGradeMarket.recentlyPriced (a view only on a line grading can read)', () => {
+  it('keeps underlyings with stored session bars in the last 2 sessions (candles_1m, else mbm); drops stale / unknown lines', async () => {
+    const hub = [
+      ...minutes(NIFTY.ex, NIFTY.token, '2026-11-30', '09:15', '09:45', (i) => 26_000 + i), // Mon 30 Nov
+      ...minutes('NSE', '2885', '2026-11-20', '09:15', '09:45', (i) => 1_500 + i), // RELIANCE: Fri 20 Nov only
+    ];
+    const mbm = minutes('NSE', '99926009', '2026-11-27', '09:15', '09:45', (i) => 59_000 + i).map((r) => ({ ...r, series: 'BANKNIFTY' })); // Fri 27 Nov
+    const { prisma } = fakePrisma(hub, mbm, [{ symbol: 'RELIANCE-EQ', exchange: 'NSE', token: '2885' }]);
+    const m = new CandleGradeMarket(prisma as never, noStore as never, clock);
+    const now = ist('2026-12-01T10:00:00'); // Tue: the last 2 sessions are Fri 27 and Mon 30 Nov (+ today)
+    const got = await m.recentlyPriced(['NIFTY', 'banknifty', 'RELIANCE', 'NOSUCHNAME'], now);
+    expect([...got].sort()).toEqual(['BANKNIFTY', 'NIFTY']);
+  });
+
+  it('a failed read leaves the name out (never throws)', async () => {
+    const prisma = { $queryRaw: jest.fn(async () => Promise.reject(new Error('db down'))), instrument: { findFirst: jest.fn(async () => null) } };
+    const m = new CandleGradeMarket(prisma as never, noStore as never, clock);
+    expect([...(await m.recentlyPriced(['NIFTY'], ist('2026-12-01T10:00:00')))]).toEqual([]);
+  });
+});

@@ -106,6 +106,8 @@ function memRepo() {
     },
     listThreads: async (f: { status?: string; limit?: number } = {}) =>
       threads.filter((t) => !f.status || t.status === f.status).sort((a, b) => b.lastSeen.getTime() - a.lastSeen.getTime()).slice(0, f.limit ?? 500).map(copy),
+    openThreadsPage: async (afterId: string | null, take = 500) =>
+      threads.filter((t) => t.status === 'OPEN' && (afterId === null || t.id > afterId)).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).slice(0, take).map(copy),
     openThreads: async (limit = 50) => threads.filter((t) => t.status === 'OPEN').sort((a, b) => b.importance - a.importance || b.lastSeen.getTime() - a.lastSeen.getTime()).slice(0, limit).map(copy),
     threadByClaimKey: async (key: string, since: Date) =>
       threads.filter((t) => t.claimKey === key && t.status === 'OPEN' && t.lastSeen >= since).sort((a, b) => b.lastSeen.getTime() - a.lastSeen.getTime())[0] ?? null,
@@ -249,10 +251,10 @@ function harness(mode: NewsEngineMode) {
   const market = { check: jest.fn(async (u: string, _since: Date, now: Date) => ({ underlying: u, moveAtr: -0.2, trend15m: 'DOWN' as const, oiChangeNear: null, vix: 13, asOf: now.toISOString(), missing: [] as string[] })) };
   const agent = new ThreadAgentService(db.repo, { messages: { create } } as never, corroborator, market, { similar: async () => [] }, data, mode);
 
-  // Desk: the real provider + Task 8's rule over the stored calendar.
+  // Desk: the real provider (NEWS_DESK=on: the desk sees news) + Task 8's rule over the stored calendar.
   const deskPrisma = { marketEvent: { findMany: jest.fn(async () => [{ id: MPC.id, startsAt: MPC.startsAt }]) } };
   const highImpactEvents = jest.fn(async () => [MPC as unknown as RiskEvent]);
-  const desk = new NewsDeskProvider(mode, db.repo, deskPrisma as never, new DeskEventRiskLines({ highImpactEvents }));
+  const desk = new NewsDeskProvider(mode, db.repo, deskPrisma as never, new DeskEventRiskLines({ highImpactEvents }), 'on');
 
   // Grading: BANKNIFTY 59,000 before the MPC, 58,000 after it; daily ATR 500 → a −2 ATR move (a DOWN hit).
   const gradeMarket: GradeMarket = {

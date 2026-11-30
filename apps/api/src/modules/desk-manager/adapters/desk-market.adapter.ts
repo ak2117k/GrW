@@ -231,6 +231,11 @@ function istDayStart(now: Date): Date {
  * packet's underlyings, so a run never waits on a cold fetch. An underlying with no in-memory level book gets one
  * built from daily + 15m bars; an index's VWAP takes its volume from the near-month future.
  */
+/** Read options. track=false: do not mark the underlying "seen" (no pre-warm). Default true. */
+export interface DeskReadOpts {
+  track?: boolean;
+}
+
 @Injectable()
 export class DeskMarketAdapter implements DeskMarketPort, OnApplicationBootstrap, OnModuleDestroy {
   private readonly logger = new Logger('DeskMarketAdapter');
@@ -404,8 +409,8 @@ export class DeskMarketAdapter implements DeskMarketPort, OnApplicationBootstrap
     return this.infoBarsMemo;
   }
 
-  private async loadBars(underlying: string): Promise<DeskBar[]> {
-    const ref = await this.ref(underlying, new Date(this.clock()));
+  private async loadBars(underlying: string, track = true): Promise<DeskBar[]> {
+    const ref = await this.ref(underlying, new Date(this.clock()), track);
     return ref ? this.loadRefBars(ref) : [];
   }
 
@@ -596,16 +601,20 @@ export class DeskMarketAdapter implements DeskMarketPort, OnApplicationBootstrap
     return verdict.ok ? verdict.bars : null;
   }
 
-  private async bars(underlying: string, from: Date, now: Date): Promise<DeskBar[]> {
-    const bars = await this.loadBars(underlying);
+  private async bars(underlying: string, from: Date, now: Date, track = true): Promise<DeskBar[]> {
+    const bars = await this.loadBars(underlying, track);
     return closedBy(
       bars.filter((b) => b.ts >= from.getTime()),
       now,
     );
   }
 
-  async ltp(underlying: string, now: Date): Promise<number | null> {
-    const ref = await this.ref(underlying, now);
+  /**
+   * `opts.track` (default true): a desk read marks the underlying "seen" (the next pre-warms keep it warm). Readers
+   * outside the desk (the news engine's market check) pass `{ track: false }` so they never grow the pre-warm set.
+   */
+  async ltp(underlying: string, now: Date, opts: DeskReadOpts = {}): Promise<number | null> {
+    const ref = await this.ref(underlying, now, opts.track !== false);
     if (!ref) return null;
     const m = await this.market.ltps([ref], now).catch(() => new Map<string, number>());
     const v = m.get(`${ref.exchange.toUpperCase()}:${ref.token}`) ?? null;
@@ -627,8 +636,8 @@ export class DeskMarketAdapter implements DeskMarketPort, OnApplicationBootstrap
     return { open, high, low, vwap };
   }
 
-  async trend15m(underlying: string, now: Date): Promise<string | null> {
-    const bars = await this.bars(underlying, new Date(now.getTime() - TREND_LOOKBACK_MS), now);
+  async trend15m(underlying: string, now: Date, opts: DeskReadOpts = {}): Promise<string | null> {
+    const bars = await this.bars(underlying, new Date(now.getTime() - TREND_LOOKBACK_MS), now, opts.track !== false);
     return trendOf(bars).text;
   }
 
@@ -670,8 +679,8 @@ export class DeskMarketAdapter implements DeskMarketPort, OnApplicationBootstrap
     }
   }
 
-  async priceAt(underlying: string, at: Date): Promise<number | null> {
-    const bars = await this.bars(underlying, new Date(at.getTime() - 2 * 60 * MIN), at);
+  async priceAt(underlying: string, at: Date, opts: DeskReadOpts = {}): Promise<number | null> {
+    const bars = await this.bars(underlying, new Date(at.getTime() - 2 * 60 * MIN), at, opts.track !== false);
     return bars.length ? bars[bars.length - 1].close : null;
   }
 }

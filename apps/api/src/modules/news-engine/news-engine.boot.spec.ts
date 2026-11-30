@@ -90,9 +90,11 @@ function recordingPrisma() {
   return { prisma, calls };
 }
 
-async function boot(mode: string | undefined) {
+async function boot(mode: string | undefined, desk?: string) {
   if (mode === undefined) delete process.env.NEWS_ENGINE;
   else process.env.NEWS_ENGINE = mode;
+  if (desk === undefined) delete process.env.NEWS_DESK;
+  else process.env.NEWS_DESK = desk;
   const { prisma, calls } = recordingPrisma();
   @Global()
   @Module({ providers: [{ provide: PrismaService, useValue: prisma }], exports: [PrismaService] })
@@ -119,12 +121,15 @@ const SCHEDULED = [ThreaderService, SourceReliabilityService, ThreadAgentService
 
 describe('NewsEngineModule wiring (boot proof)', () => {
   const saved = process.env.NEWS_ENGINE;
+  const savedDesk = process.env.NEWS_DESK;
   let ref: TestingModule | undefined;
   afterEach(async () => {
     await ref?.close();
     ref = undefined;
     if (saved === undefined) delete process.env.NEWS_ENGINE;
     else process.env.NEWS_ENGINE = saved;
+    if (savedDesk === undefined) delete process.env.NEWS_DESK;
+    else process.env.NEWS_DESK = savedDesk;
   });
 
   it('NEWS_ENGINE unset: boots, no scheduled instance, no cron mounted, no DB read, desk port disabled', async () => {
@@ -146,8 +151,18 @@ describe('NewsEngineModule wiring (boot proof)', () => {
     expect(b.calls).toEqual([]);
   });
 
-  it('NEWS_ENGINE=shadow: every service and port resolves to its real implementation; all 7 crons mount; sources seeded', async () => {
+  it('final fix I1: NEWS_ENGINE=shadow with NEWS_DESK unset: the engine runs but the desk port is disabled (no block, no leads, no news read)', async () => {
     const b = await boot('shadow');
+    ref = b.ref;
+    expect(ref.get(NEWS_ENGINE_MODE)).toBe('shadow');
+    const news = (ref.get(DeskStateRepository, { strict: false }) as unknown as { news: NewsDeskProvider }).news;
+    expect(news.enabled()).toBe(false);
+    expect(await news.block(new Date(), ['NIFTY'])).toEqual({ views: [], eventRisk: [] });
+    expect(await news.leads(new Date(0), new Date())).toEqual([]);
+  });
+
+  it('NEWS_ENGINE=shadow + NEWS_DESK=on: every service and port resolves to its real implementation; all 7 crons mount; sources seeded', async () => {
+    const b = await boot('shadow', 'on');
     ref = b.ref;
     expect(ref.get(NEWS_ENGINE_MODE)).toBe('shadow');
     for (const cls of SCHEDULED) expect(ref.get(cls, { strict: false })).toBeInstanceOf(cls);
@@ -176,6 +191,8 @@ describe('NewsEngineModule wiring (boot proof)', () => {
     // The desk provider is on and reaches the event-risk lines (Task 8 rule over market_events).
     const desk = (ref.get(DeskStateRepository, s) as unknown as { news: NewsDeskProvider }).news;
     expect(desk.enabled()).toBe(true);
+    // final fix I4: the thread agent's data reader has the grading price lines.
+    expect((ref.get(NEWS_THREAD_AGENT_DATA, s) as unknown as { gradeMarket: unknown }).gradeMarket).toBe(ref.get(CandleGradeMarket, s));
     expect((desk as unknown as { eventRisk: unknown }).eventRisk).toBe(ref.get(NEWS_DESK_EVENT_RISK, s));
     // Boot seeds the source registry (idempotent upserts by name), and reads nothing else.
     await new Promise((r) => setTimeout(r, 50));

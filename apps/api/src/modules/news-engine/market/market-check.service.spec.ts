@@ -76,6 +76,38 @@ describe('pure helpers', () => {
   });
 });
 
+describe('final fix I2: a news market check never feeds the desk pre-warm', () => {
+  it('every desk read is untracked ({ track: false })', async () => {
+    const priceAt = jest.fn(async (_u: string, at: Date) => (at.getTime() === SINCE.getTime() ? 100 : 103));
+    const trend15m = jest.fn(async () => 'UP (x)');
+    const ltp = jest.fn(async () => null);
+    const { svc } = make({ desk: { priceAt, trend15m, ltp }, impact: { dailyBars: jest.fn(async () => FLAT_DAYS) }, vix: 14 });
+    await svc.check('NIFTY', SINCE, NOW);
+    expect(priceAt.mock.calls.length).toBeGreaterThan(0);
+    expect(trend15m.mock.calls.length).toBeGreaterThan(0);
+    for (const c of [...priceAt.mock.calls, ...trend15m.mock.calls, ...ltp.mock.calls] as unknown[][]) expect(c[2]).toEqual({ track: false });
+  });
+
+  it('with the real DeskMarketAdapter: the checked underlying is not in the next pre-warm', async () => {
+    const reliance = { exchange: 'NSE', token: '2885', symbol: 'RELIANCE-EQ' };
+    const watch = {
+      underlyingRef: jest.fn(async (u: string) => (u === 'RELIANCE' ? reliance : null)),
+      ltps: jest.fn(async () => new Map<string, number>()),
+      bars15m: jest.fn(async () => []),
+      master: jest.fn(async () => []),
+      isOpen: jest.fn(() => true),
+      minutesToClose: jest.fn(() => 60),
+    };
+    const info = { daily: jest.fn(async () => []), intraday15m: jest.fn(async () => []) };
+    const adapter = new DeskMarketAdapter(watch as never, { getLevels: jest.fn(() => null) } as never, {} as never, { mode: 'shadow' } as never, { get: jest.fn(() => info) } as never);
+    adapter.clock = () => NOW.getTime();
+    const { svc } = make({ desk: adapter as never, impact: { dailyBars: jest.fn(async () => FLAT_DAYS) }, vix: 14 });
+    await svc.check('RELIANCE', SINCE, NOW);
+    expect(watch.underlyingRef).toHaveBeenCalled(); // the check did read through the adapter
+    expect(await adapter.prewarm([])).not.toContain('RELIANCE');
+  });
+});
+
 describe('MarketCheckService.check', () => {
   it('ATR-normalised move since the story, 15m trend tag, near-strike OI change and VIX', async () => {
     const priceAt = jest.fn(async (_u: string, at: Date) => (at.getTime() === SINCE.getTime() ? 100 : 103));
@@ -202,7 +234,7 @@ describe('review round 1', () => {
     const since = new Date('2026-11-26T13:30:00.000Z'); // Thu 19:00 IST
     const r = await svc.check('NIFTY', since, NOW);
     expect(dailyBars).toHaveBeenCalledWith('NIFTY', new Date('2026-11-26T18:30:00.000Z'), 20); // Fri 00:00 IST: Thu's session included
-    expect(d.priceAt).toHaveBeenCalledWith('NIFTY', THU_CLOSE);
+    expect(d.priceAt).toHaveBeenCalledWith('NIFTY', THU_CLOSE, { track: false });
     expect(r.moveAtr).toBe(2); // (103 − 99) / 2
   });
 

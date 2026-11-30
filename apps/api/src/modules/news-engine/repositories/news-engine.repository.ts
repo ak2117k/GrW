@@ -250,6 +250,19 @@ export class NewsEngineRepository {
     return rows.map(toThread);
   }
 
+  /**
+   * One page of OPEN threads by id (keyset cursor: ids after `afterId`), for sweeps that must see EVERY open thread
+   * whatever its importance or age (closing threads past their window). Pass the last id of a page to get the next.
+   */
+  async openThreadsPage(afterId: string | null, take = LIST_LIMIT): Promise<NewsThreadRow[]> {
+    const rows = await this.db.newsThread.findMany({
+      where: afterId ? { status: 'OPEN', id: { gt: afterId } } : { status: 'OPEN' },
+      orderBy: { id: 'asc' },
+      take: Math.max(1, Math.min(take, LIST_LIMIT)),
+    });
+    return rows.map(toThread);
+  }
+
   /** The newest OPEN thread with this claim key seen at or after `since`, or null. */
   async threadByClaimKey(claimKey: string, since: Date): Promise<NewsThreadRow | null> {
     const r = await this.db.newsThread.findFirst({

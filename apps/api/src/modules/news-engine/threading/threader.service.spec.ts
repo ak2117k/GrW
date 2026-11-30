@@ -26,6 +26,13 @@ function fakeRepo(sources: NewsSourceRow[] = []) {
         .filter((t) => !f.status || t.status === f.status)
         .sort((a, b) => b.lastSeen.getTime() - a.lastSeen.getTime())
         .slice(0, f.limit ?? 500),
+    // Keyset page of OPEN threads by id (the real repo's openThreadsPage); capped at 500 like the real one.
+    openThreadsPage: async (afterId: string | null, take = 500) =>
+      threads
+        .filter((t) => t.status === 'OPEN' && (afterId === null || t.id > afterId))
+        .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+        .slice(0, Math.min(take, 500))
+        .map((t) => ({ ...t })),
     threadByClaimKey: async (key: string, since: Date) =>
       threads.filter((t) => t.claimKey === key && t.status === 'OPEN' && t.lastSeen >= since).sort((a, b) => b.lastSeen.getTime() - a.lastSeen.getTime())[0] ?? null,
     similarThreads: async (q: { title: string; kind?: string; since: Date; minSimilarity: number }): Promise<SimilarThread[]> =>
@@ -231,6 +238,21 @@ describe('ThreaderService.tick', () => {
     expect(new Set(members.map((m) => m.threadId)).size).toBe(2);
     expect(threads[0].status).toBe('CLOSED');
     expect(runs.reduce((n, r) => n + (r.closed ?? 0), 0)).toBe(1);
+  });
+
+  it('final fix M2: closeStale sees ALL open threads (700: 500 fresh + 200 old past their window), not only the newest 500', async () => {
+    const { repo, threads, members } = fakeRepo();
+    const now = new Date('2026-11-29T10:00:00Z');
+    const day = 86_400_000;
+    for (let i = 0; i < 500; i++) threads.push({ id: `f${String(i).padStart(4, '0')}`, claimKey: `F${i}|X|Y`, kind: 'other', title: `fresh ${i}`, status: 'OPEN', eventId: null, horizonEnd: null, firstSeen: new Date(now.getTime() - day), lastSeen: new Date(now.getTime() - day), importance: 50 });
+    for (let i = 0; i < 200; i++) threads.push({ id: `o${String(i).padStart(4, '0')}`, claimKey: `O${i}|X|Y`, kind: 'other', title: `old ${i}`, status: 'OPEN', eventId: null, horizonEnd: null, firstSeen: new Date(now.getTime() - 40 * day), lastSeen: new Date(now.getTime() - 30 * day), importance: 1 });
+    const { claims } = fakeClaims();
+    const svc = new ThreaderService(repo, claims, fakeStore([], members), 'shadow');
+    clock.now = now;
+    const r = await svc.tick(now);
+    expect(r.closed).toBe(200);
+    expect(threads.filter((t) => t.title.startsWith('old') && t.status === 'OPEN')).toHaveLength(0);
+    expect(threads.filter((t) => t.title.startsWith('fresh') && t.status === 'CLOSED')).toHaveLength(0);
   });
 
   it('budget spent: articles are keyed by the fallback and a copied headline still joins by title similarity', async () => {

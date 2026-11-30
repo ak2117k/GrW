@@ -14,3 +14,12 @@ export {
 
 /** The parsed NEWS_ENGINE flag (NewsEngineMode), provided by NewsEngineModule. */
 export const NEWS_ENGINE_MODE = 'NEWS_ENGINE_MODE';
+
+/** The parsed NEWS_DESK flag (NewsDeskMode), provided by NewsEngineModule (final fix I1). */
+export const NEWS_DESK_MODE = 'NEWS_DESK_MODE';
+
+/**
+ * The grading price lines (CandleGradeMarket.recentlyPriced) for the thread agent's data reader (final fix I4). A
+ * string token, not the class: the class is not yet defined when the agent's decorators run (module import cycle).
+ */
+export const NEWS_PRICE_LINES = 'NEWS_PRICE_LINES';

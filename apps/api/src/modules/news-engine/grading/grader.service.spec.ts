@@ -6,6 +6,7 @@ import {
   exchangeOfUnderlying,
   GraderService,
   gradeMove,
+  liveLeadTradeOf,
   nextBarCloseAfter,
   oneSessionBefore,
   settleEndFor,
@@ -373,6 +374,43 @@ describe('GraderService.tick', () => {
     expect(h.grades.map((g) => [g.viewId, g.horizonEnd])).toEqual([['late', ist('2026-12-02T15:30:00')]]);
   });
 
+  it('round 4 I1: the session choice does not depend on tick timing (V1/V2/V3, one tick vs split ticks → same grade)', async () => {
+    // V3 has the session's latest gradeAt (15:45, after the close) and is made in-session (too young);
+    // V1 is old but superseded by V2. G* = 15:45 → cutoff Wed 09:15 → V2 in force, graded at 15:45.
+    const seeds = () => [
+      { id: 'V1', threadId: 't1', madeAt: ist('2026-11-30T09:00:00'), views: [tv('NIFTY', ist('2026-12-02T15:15:00'), { probability: 0.6 })] },
+      { id: 'V2', threadId: 't1', madeAt: ist('2026-12-01T09:00:00'), views: [tv('NIFTY', ist('2026-12-02T15:30:00'), { probability: 0.65 })] },
+      { id: 'V3', threadId: 't1', madeAt: ist('2026-12-02T10:00:00'), views: [tv('NIFTY', ist('2026-12-02T15:45:00'), { probability: 0.9 })] },
+    ];
+    const one = harness({ threads: [thread()], views: seeds() });
+    await one.svc.tick(ist('2026-12-02T16:10:00'));
+
+    const split = harness({ threads: [thread()], views: seeds() });
+    for (const at of ['2026-12-02T15:40:00', '2026-12-02T15:55:00', '2026-12-02T16:10:00']) await split.svc.tick(ist(at));
+
+    for (const h of [one, split]) {
+      expect(h.grades.map((g) => [g.viewId, g.horizonEnd])).toEqual([['V2', ist('2026-12-02T15:45:00')]]);
+      expect(h.repo.markGradesComplete).toHaveBeenCalledWith('V1', 'superseded');
+      expect(h.repo.markGradesComplete).toHaveBeenCalledWith('V3', 'superseded');
+    }
+  });
+
+  it('round 4 I1: a revision already closed superseded still counts for G* (the later gradeAt) on a later tick', async () => {
+    // V1 (old, 15:30) is closed early because V2 (newer, eligible) exists; V2's own gradeAt is 15:15 — the session's
+    // G* must stay 15:30 (from the closed V1), so V2 is graded at 15:30 and not before.
+    const h = harness({
+      threads: [thread()],
+      views: [
+        { id: 'V1', threadId: 't1', madeAt: ist('2026-11-30T09:00:00'), views: [tv('NIFTY', ist('2026-12-02T15:30:00'))] },
+        { id: 'V2', threadId: 't1', madeAt: ist('2026-12-01T09:00:00'), views: [tv('NIFTY', ist('2026-12-02T15:15:00'))] },
+      ],
+    });
+    await h.svc.tick(ist('2026-12-02T15:40:00'));
+    expect(h.repo.createGrade).not.toHaveBeenCalled();
+    await h.svc.tick(ist('2026-12-02T16:00:00'));
+    expect(h.grades.map((g) => [g.viewId, g.horizonEnd])).toEqual([['V2', ist('2026-12-02T15:30:00')]]);
+  });
+
   it('session grouping: when the older call is the one in force, it is graded at the later gradeAt of the session', async () => {
     const h = harness({
       threads: [thread()],
@@ -467,5 +505,35 @@ describe('GraderService.tick', () => {
     });
     await h.svc.tick(ist('2026-12-02T16:00:00'));
     expect(h.repo.markGradesComplete).toHaveBeenCalledWith('v1', 'no-thread');
+  });
+});
+
+describe('live news-lead trades (round 4 C1: real-money P&L of live kinds)', () => {
+  const row = (o: Record<string, unknown> = {}) => ({
+    id: 'e1',
+    order_status: 'FILLED',
+    t_status: 'CLOSED',
+    pnl: 2000,
+    symbol: 'NIFTY08DEC2626000CE',
+    exchange: 'NFO',
+    kind: 'POSITION',
+    entry: 100,
+    exit: 140,
+    qty: 50,
+    ...o,
+  });
+
+  it('a closed tracker nets pnl minus estimated charges', () => {
+    const t = liveLeadTradeOf(row());
+    expect(t).toMatchObject({ id: 'e1', closed: true });
+    expect(t!.netPnl).toBeLessThan(2000);
+    expect(t!.netPnl).toBeGreaterThan(1900);
+  });
+
+  it('an order still working or a tracker still open is open; a rejected / never-filled order is not a trade', () => {
+    expect(liveLeadTradeOf(row({ t_status: 'OPEN', exit: null, pnl: null }))).toMatchObject({ closed: false, netPnl: null });
+    expect(liveLeadTradeOf(row({ t_status: null, pnl: null, exit: null, order_status: 'PLACED' }))).toMatchObject({ closed: false });
+    expect(liveLeadTradeOf(row({ t_status: null, order_status: 'REJECTED' }))).toBeNull();
+    expect(liveLeadTradeOf(row({ t_status: null, order_status: null }))).toBeNull();
   });
 });

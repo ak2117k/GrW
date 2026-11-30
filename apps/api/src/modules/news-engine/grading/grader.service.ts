@@ -1,10 +1,12 @@
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { Prisma } from '@prisma/client';
+import { contractValueFactor } from '@td/shared';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { INDEX_UNDERLYINGS } from '../../market-hub/underlying';
 import type { SessionClock } from '../../market-hub/session-clock';
 import { MCX_UNDERLYINGS } from '../../news-events/keys';
+import { estimateCharges, segmentFor as chargeSegmentFor } from '../../trade-sentinel/charges';
 import { liveSessionClock } from '../../trade-sentinel/overnight/overnight-calendar';
 import {
   NEWS_KINDS,
@@ -17,7 +19,7 @@ import {
 import { settleEndOf } from '../domain/settle';
 import { NEWS_ENGINE_MODE } from '../news-engine.tokens';
 import { NewsEngineRepository } from '../repositories/news-engine.repository';
-import { PromotionService, tradeIds } from './promotion';
+import { PromotionService, tradeIds, type LiveLeadSource, type LiveLeadTrade } from './promotion';
 
 /**
  * Grading of news thread views at their horizon end (news engine Task 6, spec §5).
@@ -444,8 +446,9 @@ export class GraderService {
     if (t.event && view.madeAt.getTime() >= t.event.startsAt.getTime()) return 'post-event';
     const thread = (await ctx.thread(view.threadId)) as NewsThreadRow;
     const key = sessionKeyOf(this.clock, t.ex, t.gradeAt);
+    // EVERY revision of the session group counts (closed ones too), so the choice never depends on tick timing.
     const peers = (await this.group(view, tv.underlying, thread, now, ctx)).filter(
-      (p) => p.r.id !== view.id && !ctx.closed.has(p.r.id) && !p.r.gradesComplete && !!p.timing && sessionKeyOf(this.clock, p.timing.ex, p.timing.gradeAt) === key,
+      (p) => p.r.id !== view.id && !!p.timing && sessionKeyOf(this.clock, p.timing.ex, p.timing.gradeAt) === key,
     );
     // The session's latest known gradeAt: later revisions can only push it (and the cutoff) later, never earlier.
     const gStar = new Date(Math.max(t.gradeAt.getTime(), ...peers.map((p) => (p.timing as Timing).gradeAt.getTime())));
@@ -470,9 +473,9 @@ export class GraderService {
     if (peers.some((p) => p.r.id !== view.id && gradesBy.get(p.r.id) && inSession((gradesBy.get(p.r.id) as NewsViewGradeRow).horizonEnd))) {
       return { kind: 'close', reason: 'superseded' };
     }
-    const epoch = peers.filter(
-      (p) => p.r.id === view.id || (!gradesBy.get(p.r.id) && !ctx.closed.has(p.r.id) && !p.r.gradesComplete && !!p.timing && inSession(p.timing.gradeAt)),
-    );
+    // EVERY revision of the session group (closed-superseded ones included) sets G* and the choice: deterministic
+    // whatever the tick timing. (If the chosen one was closed for missing data, the session simply has no grade.)
+    const epoch = peers.filter((p) => p.r.id === view.id || (!!p.timing && inSession(p.timing.gradeAt)));
     const gStar = new Date(Math.max(timing.gradeAt.getTime(), ...epoch.flatMap((p) => (p.timing ? [p.timing.gradeAt.getTime()] : []))));
     if (now.getTime() < gStar.getTime() + GRADE_DATA_LAG_MS) return { kind: 'held', until: gStar.getTime() + GRADE_DATA_LAG_MS };
     let chosen: NewsThreadViewRow | null;
@@ -563,6 +566,73 @@ function combine(rows: readonly TradeRow[]): NewsLeadTrades | null {
   const closed = rows.every((r) => r.status === 'CLOSED' && r.pnl !== null);
   const net = rows.reduce((a, r) => a + Number(r.pnl ?? 0) - Number(r.fees ?? 0), 0);
   return { ids: rows.map((r) => r.id), netPnl: closed ? Math.round(net * 100) / 100 : null, closed };
+}
+
+/** One live news-lead entry joined to its order and tracker (PrismaLiveLeadTrades' row). */
+export interface LiveLeadRow {
+  id: string;
+  order_status: string | null;
+  t_status: string | null;
+  pnl: number | null;
+  symbol: string | null;
+  exchange: string | null;
+  kind: string | null;
+  entry: number | null;
+  exit: number | null;
+  qty: number | null;
+}
+
+const ORDER_WORKING = new Set(['CLAIMED', 'PLACED', 'FILLED', 'PARTIAL', 'UNCERTAIN']);
+
+/**
+ * A live news-lead entry as a trade: a CLOSED tracker → net = tracker pnl (gross) − estimated round-trip charges
+ * (the same estimate desk-grade uses); a working order or an OPEN tracker → open; a rejected / cancelled / failed or
+ * never-sent order → not a trade (null).
+ */
+export function liveLeadTradeOf(r: LiveLeadRow): LiveLeadTrade | null {
+  if (r.t_status === 'CLOSED' && r.pnl !== null && r.exit !== null && r.entry !== null && r.qty !== null && r.exchange && r.symbol) {
+    const qty = Number(r.qty);
+    const charges = estimateCharges({
+      segment: chargeSegmentFor({ exchange: r.exchange, symbol: r.symbol, kind: r.kind ?? 'POSITION' }),
+      entryPrice: Number(r.entry),
+      exitPrice: Number(r.exit),
+      qty: Math.abs(qty),
+      side: qty < 0 ? 'SHORT' : 'LONG',
+      valueFactor: contractValueFactor(r.exchange, r.symbol),
+    });
+    return { id: r.id, netPnl: Math.round((Number(r.pnl) - charges) * 100) / 100, closed: true };
+  }
+  if (r.t_status === 'OPEN' || (r.t_status === null && r.order_status !== null && ORDER_WORKING.has(r.order_status))) {
+    return { id: r.id, netPnl: null, closed: false };
+  }
+  return null;
+}
+
+/**
+ * Default LiveLeadSource (token NEWS_LIVE_LEADS), read-only. Live news-lead OPENs are tagged by the desk on the
+ * persisted decision (desk_manager_pending_entries.decision.tags = ['news-lead-live', 'thread:<id>']); the row's
+ * order_row_id → signal_orders.tracker_id → trade_trackers carries the real fill and P&L. The kind comes from the
+ * tagged thread (news_threads.kind).
+ */
+@Injectable()
+export class PrismaLiveLeadTrades implements LiveLeadSource {
+  constructor(private readonly prisma: PrismaService) {}
+
+  async liveLeadTrades(kind: string, since: Date, limit: number): Promise<LiveLeadTrade[]> {
+    const rows = await this.prisma.$queryRaw<LiveLeadRow[]>(Prisma.sql`
+      SELECT e.id, o.status AS order_status, t.status AS t_status, t.pnl, t.symbol, t.exchange, t.kind,
+             t."entryPrice" AS entry, t."exitPrice" AS exit, t.qty
+        FROM desk_manager_pending_entries e
+        JOIN news_threads n ON (e.decision -> 'tags') @> jsonb_build_array('thread:' || n.id)
+        LEFT JOIN signal_orders o ON o.id = e.order_row_id
+        LEFT JOIN trade_trackers t ON t.id = o.tracker_id
+       WHERE (e.decision -> 'tags') @> '["news-lead-live"]'::jsonb
+         AND n.kind = ${kind}
+         AND e.created_at >= ${since}
+       ORDER BY e.created_at DESC
+       LIMIT ${Math.max(1, Math.min(limit, 200))}`);
+    return rows.map(liveLeadTradeOf).filter((x): x is LiveLeadTrade => x !== null);
+  }
 }
 
 /** Default GradeSources (token NEWS_GRADE_SOURCES). Reads only; never writes outside the news-engine tables. */

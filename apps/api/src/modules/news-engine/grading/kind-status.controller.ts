@@ -12,6 +12,7 @@ import {
   Param,
   Post,
   Req,
+  ServiceUnavailableException,
   UseGuards,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -47,7 +48,8 @@ export class NewsEngineOwnerGuard implements CanActivate {
  * POST /api/news-engine/kinds/:kind/approve-live — the owner's OK for a kind in `paper` to go live (Task 6). Accepted
  * whenever the live bar holds at that moment (whether or not the Telegram question went out); stamps owner_ok_at and
  * the approver, then re-evaluates (promotes at once). The bar facts checked are returned either way; a kind not in
- * paper, or whose live bar is not met (or waiting on open paper trades) → 409 with those facts.
+ * paper, stale, or whose live bar is not met (or waiting on open paper trades) → 409 with those facts; a repeatedly
+ * lost write race → 503 (retry).
  * Owner JWT only (global JwtAuthGuard, then NewsEngineOwnerGuard).
  */
 @Controller('api/news-engine/kinds')
@@ -63,6 +65,10 @@ export class KindStatusController {
   ): Promise<{ status: NewsKindStatusRow; result: EvaluateResult; facts: LiveBarFacts }> {
     if (!isNewsKind(kind)) throw new BadRequestException(`unknown kind "${kind}" (one of ${NEWS_KINDS.join(', ')})`);
     const out = await this.promotion.approveLive(kind, new Date(), req.user?.userId ?? 'owner');
+    if (!out.approved && out.reason === 'busy') {
+      // Lost the compare-and-set race repeatedly (evaluate writing at the same moment): retryable.
+      throw new ServiceUnavailableException({ message: 'kind status is changing; retry', reason: out.reason, facts: out.facts });
+    }
     if (!out.approved) {
       throw new ConflictException({ message: `kind "${kind}" cannot be approved for live: ${out.reason}`, reason: out.reason, facts: out.facts });
     }

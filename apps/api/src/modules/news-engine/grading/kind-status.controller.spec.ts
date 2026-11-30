@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, ServiceUnavailableException } from '@nestjs/common';
 import { GUARDS_METADATA, PATH_METADATA, METHOD_METADATA } from '@nestjs/common/constants';
 import { RequestMethod } from '@nestjs/common';
 import { isNewsEngineOwner, KindStatusController, NewsEngineOwnerGuard } from './kind-status.controller';
@@ -38,6 +38,11 @@ describe('KindStatusController', () => {
     const err = await c.approveLive('rates', { user: { userId: 'u1' } }).catch((e) => e);
     expect(err).toBeInstanceOf(ConflictException);
     expect(err.getResponse()).toMatchObject({ reason: 'live-bar-not-met', facts });
+
+    // a lost compare-and-set race three times → 503 (retryable), not 409
+    promotion.approveLive.mockResolvedValueOnce({ approved: false, reason: 'busy', facts });
+    const busy = await c.approveLive('rates', { user: { userId: 'u1' } }).catch((e) => e);
+    expect(busy).toBeInstanceOf(ServiceUnavailableException);
 
     const out = { approved: true, facts: { ...facts, liveBar: 'met' }, status: { kind: 'rates', state: 'live' }, result: { kind: 'rates', state: 'live', changed: true } };
     promotion.approveLive.mockResolvedValueOnce(out);

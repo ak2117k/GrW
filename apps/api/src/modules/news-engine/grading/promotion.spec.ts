@@ -185,6 +185,32 @@ describe('decidePromotion', () => {
   it('live keeps live while the bar holds', () => {
     expect(decidePromotion(status({ state: 'live', stored: true }), ready(), NOW, fresh)).toMatchObject({ state: 'live', changed: false, alert: null });
   });
+
+  it('round 4 C1: a live kind is demoted to paper when its real-money net P&L ≤ 0 over ≥ 5 closed live trades', () => {
+    const live = status({ state: 'live', stored: true, ownerOkAt: NOW });
+    const lost = decidePromotion(live, ready(), NOW, { ...fresh, live: { closed: 5, open: 0, net: -1200 } });
+    expect(lost).toMatchObject({ state: 'paper', changed: true, clearOwnerOk: true });
+    expect(lost.alert?.text).toContain('live P&L');
+    expect(decidePromotion(live, ready(), NOW, { ...fresh, live: { closed: 5, open: 0, net: 0 } }).state).toBe('paper');
+    expect(decidePromotion(live, ready(), NOW, { ...fresh, live: { closed: 4, open: 2, net: -5000 } }).state).toBe('live'); // < 5 closed
+    expect(decidePromotion(live, ready(), NOW, { ...fresh, live: { closed: 8, open: 0, net: 300 } }).state).toBe('live');
+  });
+
+  it('round 4 I2: an owner OK counts only after the awaiting note (no note → no promotion, it asks instead)', () => {
+    const d = decidePromotion(status({ state: 'paper', stored: true, since: new Date('2026-12-01T00:00:00Z'), ownerOkAt: new Date('2026-12-06T00:00:00Z'), note: null }), ready(), NOW, fresh);
+    expect(d.state).toBe('paper');
+    expect(d.ask).not.toBeNull();
+  });
+
+  it('round 4 I2: a paper-state bar break clears the owner OK too', () => {
+    const d = decidePromotion(
+      status({ state: 'paper', stored: true, ownerOkAt: new Date('2026-12-06T00:00:00Z'), note: 'awaiting owner OK since 2026-12-05T00:00:00.000Z; asked=yes' }),
+      kindRecord(withTrades(batch(30, 0.85, 22), 100)),
+      NOW,
+      fresh,
+    );
+    expect(d).toMatchObject({ state: 'paper', changed: false, clearOwnerOk: true, note: null });
+  });
 });
 
 describe('tradingDaysBetween', () => {
@@ -200,7 +226,7 @@ describe('tradingDaysBetween', () => {
 
 describe('PromotionService', () => {
   /** In-memory news_kind_status with the repository's compare-and-set semantics. */
-  const make = (st: NewsKindStatusRow, grades: NewsViewGradeRow[], alertOk = true) => {
+  const make = (st: NewsKindStatusRow, grades: NewsViewGradeRow[], alertOk = true, liveTrades: Array<{ id: string; netPnl: number | null; closed: boolean }> | null = null) => {
     let current = st;
     const same = (a: Date | null, b: Date | null) => (a?.getTime() ?? null) === (b?.getTime() ?? null);
     const hooks: { beforeCas?: () => void } = {};
@@ -218,8 +244,31 @@ describe('PromotionService', () => {
       }),
     };
     const alert = jest.fn(async () => alertOk);
-    return { svc: new PromotionService(repo as never, alert, makeSentinelClock('')), repo, alert, get: () => current, hooks };
+    const liveLeads = { liveLeadTrades: jest.fn(async () => liveTrades ?? []) };
+    return { svc: new PromotionService(repo as never, alert, makeSentinelClock(''), liveLeads), repo, alert, liveLeads, get: () => current, hooks };
   };
+
+  it('round 4 C1: evaluate reads the live kind’s real-money trades since it went live and demotes on net ≤ 0 (Telegram)', async () => {
+    const since = new Date('2026-12-01T00:00:00Z');
+    const trades = Array.from({ length: 5 }, (_, i) => ({ id: `L${i}`, netPnl: -300, closed: true }));
+    const h = make(status({ state: 'live', stored: true, since, ownerOkAt: since }), withTrades(calibrated30(), 100).map((x) => ({ ...x, gradedAt: NOW })), true, trades);
+    const r = await h.svc.evaluate('rates', NOW);
+    expect(h.liveLeads.liveLeadTrades).toHaveBeenCalledWith('rates', since, 30);
+    expect(r).toMatchObject({ state: 'paper', changed: true });
+    expect(h.get().ownerOkAt).toBeNull();
+    expect(h.alert).toHaveBeenCalledWith(expect.stringContaining('live->paper'), expect.stringContaining('live P&L'));
+  });
+
+  it('round 4 I3: approveLive refuses a stale kind (same staleness as evaluate) and returns those facts', async () => {
+    const old = withTrades(calibrated30(), 100).map((x) => ({ ...x, gradedAt: new Date('2026-11-02T10:00:00Z') }));
+    const h = make(status({ state: 'paper', stored: true, since: new Date('2026-11-01T00:00:00Z') }), old);
+    const out = await h.svc.approveLive('rates', NOW, 'u1');
+    expect(out).toMatchObject({ approved: false, reason: 'stale', facts: { stale: true, liveBar: 'met' } });
+    expect(h.repo.casKindStatus).not.toHaveBeenCalled();
+    // blocked after a staleness demotion until 5 new grades
+    const b = make(status({ state: 'paper', stored: true, since: NOW, note: 'demoted: no new grade in 15 trading days' }), withTrades(calibrated30(), 100).map((x) => ({ ...x, gradedAt: NOW })));
+    expect(await b.svc.approveLive('rates', NOW, 'u1')).toMatchObject({ approved: false, reason: 'stale', facts: { blockedByStale: true } });
+  });
   const readyGrades = () => withTrades(calibrated30(), 100).map((x) => ({ ...x, gradedAt: NOW }));
 
   it('evaluate reads live-made grades only and stores the record', async () => {
@@ -265,11 +314,16 @@ describe('PromotionService', () => {
     expect(h.get().ownerOkAt).toEqual(new Date('2026-12-06T00:00:00Z'));
   });
 
-  it('evaluate never writes ownerOkAt unless clearing it on demotion', async () => {
-    const h = make(status({ state: 'paper', stored: true, ownerOkAt: new Date('2026-12-06T00:00:00Z') }), batch(12, 0.7, 9, { gradedAt: NOW }));
+  it('evaluate never writes ownerOkAt except to clear it (demotion / paper bar break); a wait leaves it alone', async () => {
+    const open = [...withTrades(calibrated30().slice(0, 5), 100), ...withTrades(calibrated30().slice(5, 6), null, true), ...calibrated30().slice(6)].map((x) => ({ ...x, gradedAt: NOW }));
+    const h = make(status({ state: 'paper', stored: true, ownerOkAt: new Date('2026-12-06T00:00:00Z'), note: 'awaiting owner OK since 2026-12-05T00:00:00.000Z; asked=yes' }), open);
     await h.svc.evaluate('rates', NOW);
     const patch = h.repo.casKindStatus.mock.calls[0][2] as Partial<NewsKindStatusRow>;
     expect(patch.ownerOkAt).toBeUndefined();
+    // a bar break (12 views, live bar never met) clears it
+    const b = make(status({ state: 'paper', stored: true, ownerOkAt: new Date('2026-12-06T00:00:00Z') }), batch(12, 0.7, 9, { gradedAt: NOW }));
+    await b.svc.evaluate('rates', NOW);
+    expect((b.repo.casKindStatus.mock.calls[0][2] as Partial<NewsKindStatusRow>).ownerOkAt).toBeNull();
   });
 
   it('M6: a paper kind with no grade for 15 trading days is demoted', async () => {

@@ -294,7 +294,10 @@ export class DeskActionsService implements DeskActionsPort {
     // I4: a live OPEN that cites a news thread whose kind is not live is flagged (logged + on the decision), never blocked.
     const cited = mode === 'live' ? newsCitedNotLive(d, ctx.packet) : [];
     if (cited.length > 0) this.logger.warn(`[desk-manager] live OPEN (decision ${ctx.decisionId}) cites news thread(s) ${cited.join(', ')} whose kind is not live`);
-    const decision = { ...d, runId: ctx.runId, ...(lead ? { newsLead: lead } : {}), ...(cited.length > 0 ? { newsCitedNotLive: cited } : {}) };
+    // News engine Task 6: a live news-lead OPEN is tagged on the persisted decision so the grader can find its
+    // real-money P&L (desk_manager_pending_entries.decision → order_row_id → signal_orders.tracker_id → trade_trackers).
+    const liveTags = lead && lead.acts === 'live' && mode === 'live' ? { tags: ['news-lead-live', newsThreadTag(lead.threadId)] } : {};
+    const decision = { ...d, runId: ctx.runId, ...(lead ? { newsLead: lead } : {}), ...(cited.length > 0 ? { newsCitedNotLive: cited } : {}), ...liveTags };
     const rowMode = lead?.acts === 'paper' && mode !== 'off' ? NEWS_PAPER_MODE : mode;
 
     if (d.entry.type !== 'NOW') {

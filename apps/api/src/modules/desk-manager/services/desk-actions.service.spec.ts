@@ -531,6 +531,18 @@ describe('DeskActionsService OPEN on a news lead (news engine, plan Task 7)', ()
     expect(([...t.rows.values()][0].result as { detail: string }).detail).toMatch(/no longer live \(now context\)/);
   });
 
+  it('news engine Task 6 C1: a live news-lead OPEN is tagged news-lead-live + thread:<id> on the persisted decision (the grader reads it)', async () => {
+    const t = setup({ mode: 'live', news: port('live') });
+    const r = await t.svc.execute(onLead(), withLeads(t, [lead('live')]));
+    expect(r.status).toBe('DONE');
+    expect(t.place).toHaveBeenCalled();
+    expect(([...t.rows.values()][0].decision as Record<string, unknown>).tags).toEqual(['news-lead-live', 'thread:th-1']);
+    // a non-news live OPEN carries no tags
+    const plain = setup({ mode: 'live', news: port('live') });
+    await plain.svc.execute(open(), withLeads(plain, []));
+    expect([...plain.rows.values()][0].decision).not.toHaveProperty('tags');
+  });
+
   it('I4: a live OPEN citing a news thread whose kind is not live is flagged on the decision (never blocked); a live kind is not', async () => {
     const t = setup({ mode: 'live', news: port('live') });
     const r = await t.svc.execute(open({ evidence: ['ltp 26020', 'RBI thread th-1 says hike'] }), withLeads(t, [lead('context')]));

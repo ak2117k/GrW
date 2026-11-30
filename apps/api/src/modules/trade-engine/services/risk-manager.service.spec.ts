@@ -420,3 +420,68 @@ describe('RiskManagerService — trade-rejection logging', () => {
     expect(liveLimitBlocked.reason).toMatch(/Outside trading hours/);
   });
 });
+
+describe('RiskManagerService — F4: blocks carry their numbers; paper never counts against live', () => {
+  const settings = { maxDailyLoss: 5000, maxConcurrentPositions: 10, maxCapitalPerTrade: 200000, paperTrading: true, tradingHoursOnly: false };
+  const liveGold = { symbol: 'GOLD27NOV26118000PE', token: '1', exchange: 'MCX', side: 'BUY' as any, orderType: 'LIMIT' as any, quantity: 1, positionType: 'INTRADAY' as any, price: 280, isPaper: false, strategy: 'TELEGRAM_SIGNAL' };
+
+  async function svcWith(o: { settings?: any; openTrades?: any[]; dailyPnl?: number; virtualBalance?: number }) {
+    const mod = await Test.createTestingModule({
+      providers: [
+        RiskManagerService,
+        { provide: SettingsService, useValue: { getSettings: jest.fn().mockResolvedValue(o.settings ?? settings) } },
+        { provide: TradeRepository, useValue: { getDailyPnL: jest.fn().mockResolvedValue(o.dailyPnl ?? 0), getOpenTrades: jest.fn().mockResolvedValue(o.openTrades ?? []) } },
+        { provide: PaperTradeService, useValue: { getVirtualBalance: jest.fn().mockReturnValue(o.virtualBalance ?? 2_000_000) } },
+      ],
+    }).compile();
+    return mod.get(RiskManagerService);
+  }
+  let warn: jest.SpyInstance;
+  beforeEach(() => (warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation()));
+  afterEach(() => warn.mockRestore());
+
+  it('live request + open PAPER trade on the same symbol → allowed (11-24 GOLD call blocked by paper cmwuudnn)', async () => {
+    const paperGold = { entryPrice: 280, quantity: 1, side: 'BUY', isPaperTrade: true, strategy: 'TELEGRAM_SIGNAL_NO_FUNDS', instrument: { symbol: liveGold.symbol, exchange: 'MCX' } };
+    const svc = await svcWith({ openTrades: [paperGold] });
+    expect(await svc.validateTrade(liveGold as any)).toEqual({ allowed: true });
+    // A LIVE open trade on the same symbol still blocks it.
+    const svc2 = await svcWith({ openTrades: [{ ...paperGold, isPaperTrade: false }] });
+    expect(await svc2.validateTrade(liveGold as any)).toMatchObject({ allowed: false, limitName: 'DUPLICATE', limitValue: null, exposureUsed: liveGold.symbol });
+    // A paper request still sees the paper duplicate.
+    expect(await svc.validateTrade({ ...liveGold, isPaper: true, strategy: undefined } as any)).toMatchObject({ allowed: false, limitName: 'DUPLICATE' });
+  });
+
+  it('live BUY with settings.paperTrading=true → paper-cash check not applied', async () => {
+    const svc = await svcWith({ virtualBalance: 100 });
+    expect(await svc.validateTrade(liveGold as any)).toEqual({ allowed: true });
+    // A paper BUY still meets it, with its numbers.
+    expect(await svc.validateTrade({ ...liveGold, isPaper: true, strategy: undefined } as any)).toMatchObject({ allowed: false, limitName: 'PAPER_CASH', limitValue: 100, exposureUsed: 280 });
+  });
+
+  it('each blocking check returns its limitName / limitValue / exposureUsed', async () => {
+    // MAX_DAILY_LOSS — the 11-19 numbers.
+    expect(await (await svcWith({ dailyPnl: -17661.63 })).validateTrade(liveGold as any)).toMatchObject({ allowed: false, limitName: 'MAX_DAILY_LOSS', limitValue: 5000, exposureUsed: 17661.63 });
+    // MAX_CONCURRENT
+    const live = { entryPrice: 1, quantity: 1, isPaperTrade: false, side: 'SELL', instrument: { symbol: 'X', exchange: 'NSE' } };
+    expect(await (await svcWith({ openTrades: Array.from({ length: 10 }, () => live) })).validateTrade(liveGold as any)).toMatchObject({ allowed: false, limitName: 'MAX_CONCURRENT', limitValue: 10, exposureUsed: 10 });
+    // MAX_CAPITAL — the futures notional block is only recorded, never changed (₹2,00,000 cap kept).
+    const fut = { ...liveGold, symbol: 'NIFTY29DEC26FUT', exchange: 'NFO', price: 25745.98, quantity: 65 };
+    const cap = await (await svcWith({})).validateTrade(fut as any);
+    expect(cap).toMatchObject({ allowed: false, limitName: 'MAX_CAPITAL', limitValue: 200000, exposureUsed: 1673488.7 });
+    expect(cap.reason).toMatch(/exceeds max capital per trade: 200000/);
+    // KILL_SWITCH
+    const k = await svcWith({});
+    k.activateKillSwitch('halt');
+    expect(await k.validateTrade(liveGold as any)).toMatchObject({ allowed: false, limitName: 'KILL_SWITCH', limitValue: null, exposureUsed: null });
+    // MARKET_HOURS — 03:00 IST.
+    const realDate = Date;
+    const fixed = new realDate('2026-05-18T03:00:00+05:30');
+    jest.spyOn(global, 'Date').mockImplementation(((...args: any[]) => (args.length ? new (realDate as any)(...args) : fixed)) as any);
+    try {
+      const h = await (await svcWith({ settings: { ...settings, tradingHoursOnly: true } })).validateTrade(liveGold as any);
+      expect(h).toMatchObject({ allowed: false, limitName: 'MARKET_HOURS', limitValue: null, exposureUsed: '3:00' });
+    } finally {
+      (global.Date as any).mockRestore();
+    }
+  });
+});

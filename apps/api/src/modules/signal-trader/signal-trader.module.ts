@@ -16,6 +16,7 @@ import { SessionClock, parseLateClose } from '../market-hub/session-clock';
 import { TradeEngineModule } from '../trade-engine/trade-engine.module';
 import { TradeTrackerModule } from '../trade-tracker/trade-tracker.module';
 import { TradeSentinelModule } from '../trade-sentinel/trade-sentinel.module';
+import { TelegramOwnerAlerts } from '../trade-sentinel/adapters/owner-alert.telegram.adapter';
 import { PaperSentinelModule } from '../paper-sentinel/paper-sentinel.module';
 import { AiGatewayModule } from '../ai-gateway/ai-gateway.module';
 import { MbmModule } from '../mbm/mbm.module';
@@ -32,6 +33,7 @@ import {
   SIGNAL_FUNDS,
   SIGNAL_INSTRUMENT_MASTER,
   SIGNAL_MARKET_EVENTS,
+  SIGNAL_OWNER_ALERTS,
   SIGNAL_PAPER,
   SIGNAL_QUOTES,
   SIGNAL_SESSION_CLOCK,
@@ -105,6 +107,8 @@ import { MarketEventsRepository } from '../news-events/events/market-events.repo
     OwnerBrokerSessionProvider,
     { provide: SIGNAL_TRADER_CONFIG, useFactory: () => parseSignalTraderConfig(process.env) },
     { provide: SIGNAL_TRADER_ENV, useValue: process.env },
+    // F4 2026-11-30: the owner Telegram alert (SENTINEL_OWNER_ALERTS gate) for "risk manager blocked >2 live calls today".
+    { provide: SIGNAL_OWNER_ALERTS, useFactory: () => new TelegramOwnerAlerts(process.env) },
     // 2026-11-04: the judge's `events` block reads market_events directly (read-only; PrismaModule above).
     { provide: SIGNAL_MARKET_EVENTS, useClass: MarketEventsRepository },
     {

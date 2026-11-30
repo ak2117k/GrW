@@ -210,10 +210,20 @@ export class TradeFilterDto {
   limit?: number;
 }
 
-/** Return type for risk validation. */
+/** Which account limit refused a trade (F4 2026-11-30: stored on the signal decision as liveGateLimit). */
+export type RiskLimitName = 'MAX_DAILY_LOSS' | 'MAX_CONCURRENT' | 'MAX_CAPITAL' | 'DUPLICATE' | 'PAPER_CASH' | 'MARKET_HOURS' | 'KILL_SWITCH';
+
+/**
+ * Return type for risk validation. A refusal carries the limit that refused it, the limit's value
+ * (null when it has no number: kill switch, duplicate, market hours) and what was used against it
+ * (₹ loss, open positions, ₹ order value, the duplicate symbol, the IST time…).
+ */
 export interface RiskValidation {
   allowed: boolean;
   reason?: string;
+  limitName?: RiskLimitName;
+  limitValue?: number | null;
+  exposureUsed?: number | string | null;
 }
 
 /** Daily risk status snapshot. */

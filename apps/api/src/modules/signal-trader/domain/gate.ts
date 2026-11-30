@@ -17,6 +17,15 @@ export interface GateCheck {
   /** A required check that is not `true` blocks the trade. */
   required: boolean;
   detail: string;
+  /** risk_manager only, when it refused: the account limit that refused, its value and what was used (F4). */
+  limit?: GateLimit;
+}
+
+/** The account limit behind a risk_manager refusal (stored on the decision as `liveGateLimit`). */
+export interface GateLimit {
+  name: string;
+  value: number | null;
+  used: number | string | null;
 }
 
 export interface EntryPlan {
@@ -231,7 +240,7 @@ export interface GateFacts {
   holding: boolean | null;
   coreKillSwitchOff: boolean | null;
   /** The account risk manager (legacy kill switch + max daily loss + caps). */
-  riskManager: { allowed: boolean; reason?: string } | null;
+  riskManager: { allowed: boolean; reason?: string; limitName?: string; limitValue?: number | null; exposureUsed?: number | string | null } | null;
   /** Live-only facts. */
   liveTradingEnabled: boolean;
   slEnforceable: { ok: boolean; detail: string };
@@ -457,7 +466,12 @@ export function evaluateGate(f: GateFacts, planChecks: GateCheck[], cfg: SignalT
   checks.push(
     f.riskManager === null
       ? check('risk_manager', null, 'needs a plan')
-      : check('risk_manager', f.riskManager.allowed, f.riskManager.allowed ? 'account risk manager allows' : `account risk manager: ${f.riskManager.reason ?? 'blocked'}`),
+      : f.riskManager.allowed
+        ? check('risk_manager', true, 'account risk manager allows')
+        : {
+            ...check('risk_manager', false, `account risk manager: ${f.riskManager.reason ?? 'blocked'}`),
+            ...(f.riskManager.limitName ? { limit: { name: f.riskManager.limitName, value: f.riskManager.limitValue ?? null, used: f.riskManager.exposureUsed ?? null } } : {}),
+          },
   );
   checks.push(check('live_trading_enabled', f.liveTradingEnabled, f.liveTradingEnabled ? 'LIVE_TRADING_ENABLED=true' : 'LIVE_TRADING_ENABLED is not "true"', live));
   checks.push(check('sl_enforceable', f.slEnforceable.ok, f.slEnforceable.detail, live));

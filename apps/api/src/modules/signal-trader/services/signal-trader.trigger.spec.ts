@@ -520,6 +520,93 @@ describe('SignalTraderService — a call the live gate refuses keeps the reason 
   });
 });
 
+describe('SignalTraderService — F4: risk_manager blocks store their numbers; owner alerted once per IST session after 2', () => {
+  const dailyLoss = { allowed: false, reason: 'Max daily loss limit reached: loss=17661.63, limit=5000', limitName: 'MAX_DAILY_LOSS', limitValue: 5000, exposureUsed: 17661.63 };
+  const at = { entryType: 'AT' as const, entryLow: 100, entryHigh: 100, sl: 90 };
+  beforeEach(() => {
+    process.env.LIVE_TRADING_ENABLED = 'true';
+    setCoreKillSwitchReader({ isOn: async () => false, isOnForPlatform: async () => false, invalidate: () => undefined });
+    (sendOpsAlert as jest.Mock).mockClear();
+  });
+  afterAll(() => setCoreKillSwitchReader(null));
+
+  function blocked(over: { paperLearn?: boolean; verdicts?: unknown[] } = {}) {
+    const t = build({ cfg: { mode: 'live', paperLearn: over.paperLearn ?? false, liveFromIstMin: 0 }, signal: at, ltp: () => 101 });
+    const queue = [...(over.verdicts ?? [])];
+    (t.svc as any).risk.validateTrade = jest.fn(async (dto: { isPaper?: boolean }) => (dto.isPaper === false ? (queue.shift() ?? dailyLoss) : { allowed: true }));
+    const owner = { sendText: jest.fn(async () => true) };
+    (t.svc as any).ownerAlerts = owner;
+    return { t, owner };
+  }
+  const evN = (n: number) => ({ ...ev, signalId: `sig${n}`, clusterId: `cl${n}` });
+
+  it('blocked live call (learning paper path) stores liveGateLimit on the decision', async () => {
+    const { t } = blocked({ paperLearn: true });
+    expect((await t.svc.evaluate(ev, T0))?.decision).toBe('PAPER');
+    expect(t.repo.decisions[0].judge).toMatchObject({ liveGateBlocked: 'risk_manager', liveGateLimit: { name: 'MAX_DAILY_LOSS', value: 5000, used: 17661.63 } });
+    // The stored gate is the paper re-check's; the live refusal rides on its live_gate check, numbers included.
+    expect(t.repo.decisions[0].gate).toEqual(expect.arrayContaining([expect.objectContaining({ name: 'live_gate', ok: false, limit: { name: 'MAX_DAILY_LOSS', value: 5000, used: 17661.63 } })]));
+    t.svc.onModuleDestroy();
+  });
+
+  it('blocked live call (SKIP path) stores liveGateLimit on the decision', async () => {
+    const { t } = blocked();
+    expect(await t.svc.evaluate(ev, T0)).toMatchObject({ decision: 'SKIP', skipReason: 'risk_manager' });
+    expect(t.repo.decisions[0].judge).toMatchObject({ liveGateBlocked: 'risk_manager', liveGateLimit: { name: 'MAX_DAILY_LOSS', value: 5000, used: 17661.63 } });
+    expect(t.repo.decisions[0].gate).toEqual(expect.arrayContaining([expect.objectContaining({ name: 'risk_manager', ok: false, limit: { name: 'MAX_DAILY_LOSS', value: 5000, used: 17661.63 } })]));
+    t.svc.onModuleDestroy();
+  });
+
+  it('3rd risk_manager block in an IST day → exactly one owner alert (key risk-blocks:<ymd>) listing the limits hit; 4th → none', async () => {
+    const dup = { allowed: false, reason: 'Duplicate position', limitName: 'DUPLICATE', limitValue: null, exposureUsed: 'GOLD27NOV26118000PE' };
+    const cap = { allowed: false, reason: 'Order value 1673789.00 exceeds max capital per trade: 200000', limitName: 'MAX_CAPITAL', limitValue: 200000, exposureUsed: 1673789 };
+    const { t, owner } = blocked({ verdicts: [dailyLoss, dup, cap, dailyLoss] });
+    await t.svc.evaluate(evN(1), T0);
+    await t.svc.evaluate(evN(2), new Date(T0.getTime() + 60_000));
+    expect(owner.sendText).not.toHaveBeenCalled();
+    await t.svc.evaluate(evN(3), new Date(T0.getTime() + 120_000));
+    expect(owner.sendText).toHaveBeenCalledTimes(1);
+    const [key, text] = owner.sendText.mock.calls[0] as unknown as [string, string];
+    expect(key).toBe('risk-blocks:2026-10-26');
+    expect(text).toMatch(/3/);
+    expect(text).toMatch(/MAX_DAILY_LOSS/);
+    expect(text).toMatch(/5000/);
+    expect(text).toMatch(/17661\.63/);
+    expect(text).toMatch(/DUPLICATE/);
+    expect(text).toMatch(/MAX_CAPITAL/);
+    expect(text).toMatch(/200000/);
+    await t.svc.evaluate(evN(4), new Date(T0.getTime() + 180_000));
+    expect(owner.sendText).toHaveBeenCalledTimes(1);
+    t.svc.onModuleDestroy();
+  });
+
+  it('blocks at 23:59 IST and at 00:01 IST next day → counters separate', async () => {
+    const { t, owner } = blocked();
+    const d1 = new Date('2026-10-26T18:29:00Z'); // 23:59 IST 26 Oct
+    const d2 = new Date('2026-10-26T18:31:00Z'); // 00:01 IST 27 Oct
+    await t.svc.evaluate(evN(1), d1);
+    await t.svc.evaluate(evN(2), d1);
+    await t.svc.evaluate(evN(3), d2);
+    expect(owner.sendText).not.toHaveBeenCalled();
+    await t.svc.evaluate(evN(4), d2);
+    await t.svc.evaluate(evN(5), d2);
+    expect(owner.sendText).toHaveBeenCalledTimes(1);
+    expect((owner.sendText.mock.calls[0] as unknown[])[0]).toBe('risk-blocks:2026-10-27');
+    t.svc.onModuleDestroy();
+  });
+
+  it('paper mode risk_manager blocks are not live blocks: no liveGateLimit, no owner alert', async () => {
+    const t = build({ cfg: { mode: 'paper', liveFromIstMin: 0 }, signal: at, ltp: () => 101 });
+    (t.svc as any).risk.validateTrade = jest.fn(async () => dailyLoss);
+    const owner = { sendText: jest.fn(async () => true) };
+    (t.svc as any).ownerAlerts = owner;
+    for (let n = 1; n <= 3; n++) await t.svc.evaluate(evN(n), T0);
+    expect(owner.sendText).not.toHaveBeenCalled();
+    expect(t.repo.decisions[0].judge?.liveGateLimit).toBeUndefined();
+    t.svc.onModuleDestroy();
+  });
+});
+
 describe('SignalTraderService — a fired trigger whose pre-send quote slipped waits again (HEROMOTOCO 2026-11-25)', () => {
   // HEROMOTOCO 5800 CE ABOVE 140: armed at LTP 133, fired at 141, pre-send quote 18 s later 138.75 (band [140, 144.2],
   // SL 136.6 still protective) → skipped for good; price then sat 140–145 for ten minutes.

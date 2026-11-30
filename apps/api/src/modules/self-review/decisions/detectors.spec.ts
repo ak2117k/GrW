@@ -24,6 +24,28 @@ describe('LIVE_NOT_PLACED', () => {
     const rows = detectLiveNotPlaced(S, [{ ...base, id: 'a', orderStatus: null }, { ...base, id: 'b', orderStatus: 'REJECTED' }]);
     expect(rows.map((r) => r.facts.blocker).sort()).toEqual(['no_order', 'order_rejected']);
   });
+
+  it('F4: risk_manager facts carry limitName / limitValue / exposureUsed (latest call) and each call\'s numbers', () => {
+    const base = { userId: 'owner', underlying: 'GOLD', mode: 'live', decision: 'PAPER', orderStatus: null, takePnl: null };
+    const calls: LiveCallSrc[] = [
+      { ...base, id: 'a', decidedAt: at('10:00'), judge: { liveGateBlocked: 'risk_manager', liveGateLimit: { name: 'MAX_DAILY_LOSS', value: 5000, used: 8800 } } },
+      { ...base, id: 'b', decidedAt: at('11:00'), judge: { liveGateBlocked: 'risk_manager', liveGateLimit: { name: 'MAX_DAILY_LOSS', value: 5000, used: 17661.63 } } },
+      { ...base, id: 'c', decidedAt: at('10:30'), judge: { liveGateBlocked: 'risk_manager', liveGateLimit: { name: 'DUPLICATE', value: null, used: 'GOLD27NOV26118000PE' } } },
+    ];
+    const [r] = detectLiveNotPlaced(S, calls);
+    expect(r.facts).toMatchObject({
+      blocker: 'risk_manager', count: 3, limitName: 'MAX_DAILY_LOSS', limitValue: 5000, exposureUsed: 17661.63,
+      byLimit: { MAX_DAILY_LOSS: 2, DUPLICATE: 1 },
+      limits: [
+        { id: 'a', limitName: 'MAX_DAILY_LOSS', limitValue: 5000, exposureUsed: 8800 },
+        { id: 'c', limitName: 'DUPLICATE', limitValue: null, exposureUsed: 'GOLD27NOV26118000PE' },
+        { id: 'b', limitName: 'MAX_DAILY_LOSS', limitValue: 5000, exposureUsed: 17661.63 },
+      ],
+    });
+    // A blocker with no stored numbers (older rows) says so: null fields, never invented.
+    const [old] = detectLiveNotPlaced(S, [{ ...base, id: 'o', decidedAt: at('10:00'), judge: { liveGateBlocked: 'risk_manager' } }]);
+    expect(old.facts).toMatchObject({ limitName: null, limitValue: null, exposureUsed: null, limits: [] });
+  });
 });
 
 describe('THESIS_CONTRADICTS_DATA', () => {

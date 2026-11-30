@@ -11,7 +11,7 @@ import { sendOpsAlert } from '../../../common/utils/ops-alert';
 import { bootJobsEnabled } from '../../../common/utils/boot-jobs';
 import { SignalTraderRepository } from '../repositories/signal-trader.repository';
 import { resolveContract, segmentFor, type ResolvedContract, type ResolveResult } from '../domain/contract-resolver';
-import { applyJudgeTightening, evaluateGate, planEntry, riskCapFor, type EntryPlan, type GateCheck, type GateFacts, type GateResult, type EntryRetry, type TriggerState } from '../domain/gate';
+import { applyJudgeTightening, evaluateGate, planEntry, riskCapFor, type EntryPlan, type GateCheck, type GateFacts, type GateLimit, type GateResult, type EntryRetry, type TriggerState } from '../domain/gate';
 import { fullLotMisfit, miniFallbackOn, miniMaxLots, miniNameFor, planMini } from '../domain/mini-swap';
 import { judgeDecision, signalJudgePromptVersion, signalJudgeSystem, type JudgeVerdict } from '../domain/judge';
 import { eventContextFor, type EventContext, type EventContextDeps } from '../../news-events/events/event-context';
@@ -189,6 +189,18 @@ export const SIGNAL_PAPER = Symbol('SIGNAL_PAPER');
 export interface PaperLike {
   open(i: PaperOpenInput): Promise<PaperOpenResult>;
 }
+/**
+ * The owner Telegram alert (trade-sentinel's TelegramOwnerAlerts: SENTINEL_OWNER_ALERTS gate, the owner ops bot).
+ * Used for the once-per-IST-session "risk manager keeps blocking live calls" alert (F4 2026-11-30).
+ */
+export const SIGNAL_OWNER_ALERTS = Symbol('SIGNAL_OWNER_ALERTS');
+export interface OwnerTextAlertLike {
+  sendText(key: string, text: string): Promise<unknown>;
+}
+/** More than this many live risk_manager blocks in one IST session → one owner alert (F4). */
+export const RISK_BLOCKS_ALERT_AFTER = 2;
+const IST_MS = 5.5 * 3_600_000;
+const istYmdOf = (at: Date): string => new Date(at.getTime() + IST_MS).toISOString().slice(0, 10);
 
 /** What the funds → PAPER path needs about one live TAKE. */
 interface NoFundsContext {
@@ -368,7 +380,44 @@ export class SignalTraderService implements OnApplicationBootstrap, OnModuleDest
     @Optional() @Inject(SIGNAL_MARKET_EVENTS) private readonly marketEvents?: EventContextDeps['repo'],
     /** Self-review session-open tunables (judge min confidence / default take); absent ⇒ the env values. */
     @Optional() @Inject(SESSION_TUNING) private readonly sessionTuning?: TuningReader,
+    /** Owner Telegram alert (F4 risk-block alert); bound in signal-trader.module. Absent ⇒ logged only. */
+    @Optional() @Inject(SIGNAL_OWNER_ALERTS) private readonly ownerAlerts?: OwnerTextAlertLike,
   ) {}
+
+  /**
+   * Live risk_manager blocks per IST session (F4). IN MEMORY: a restart resets the day's count (accepted —
+   * worst case one extra owner alert, or a late one). Only the current day's entry is kept.
+   */
+  private riskBlocks: { ymd: string; limits: Array<{ what: string; limit: GateLimit | null; detail: string }>; alerted: boolean } | null = null;
+
+  /** The limit behind a live risk_manager refusal, as stored on the decision (`liveGateLimit`). */
+  private static liveLimitOf(checks: readonly GateCheck[]): GateLimit | null {
+    const c = checks.find((x) => x.name === 'risk_manager' && x.ok === false);
+    return c?.limit ?? null;
+  }
+
+  /** Counts one live risk_manager block; on the 3rd of the IST session, one owner alert listing the limits hit. Never throws. */
+  private noteRiskBlock(at: Date, what: string, limit: GateLimit | null, detail: string): void {
+    try {
+      const ymd = istYmdOf(Number.isFinite(at.getTime()) ? at : new Date());
+      if (!this.riskBlocks || this.riskBlocks.ymd !== ymd) this.riskBlocks = { ymd, limits: [], alerted: false };
+      const day = this.riskBlocks;
+      day.limits.push({ what, limit, detail });
+      if (day.alerted || day.limits.length <= RISK_BLOCKS_ALERT_AFTER) return;
+      day.alerted = true;
+      const fmt = (v: number | string | null) => (v === null ? '—' : String(v));
+      const lines = day.limits.map((b, i) => `${i + 1}. ${b.what}: ${b.limit ? `${b.limit.name} limit ${fmt(b.limit.value)}, used ${fmt(b.limit.used)}` : `no limit numbers (${b.detail.slice(0, 120)})`}`);
+      const text = [`GrW signal trader — the account risk manager blocked ${day.limits.length} live calls today (IST ${ymd}).`, ...lines, 'No live order was sent for these. Check the limits (Settings → risk).'].join('\n');
+      this.logger.warn(`[signal-trader] ${day.limits.length} live risk_manager blocks on ${ymd}; owner alert ${this.ownerAlerts ? 'sent' : 'NOT WIRED'}`);
+      if (this.ownerAlerts) {
+        void Promise.resolve()
+          .then(() => this.ownerAlerts!.sendText(`risk-blocks:${ymd}`, text))
+          .catch((err: unknown) => this.logger.warn(`[signal-trader] owner risk-block alert failed: ${errText(err)}`));
+      }
+    } catch (err) {
+      this.logger.warn(`[signal-trader] risk-block count failed: ${errText(err)}`);
+    }
+  }
 
   /** The judge's `events` block. Never throws; unwired / slow / failing ⇒ absent with the reason. */
   private async eventsFor(underlying: string, now: Date): Promise<EventContext> {
@@ -617,7 +666,9 @@ export class SignalTraderService implements OnApplicationBootstrap, OnModuleDest
       clusterTaken: base.clusterTaken,
       holding: base.holding,
       coreKillSwitchOff: base.coreOff,
-      riskManager: riskManager ? { allowed: riskManager.allowed, reason: riskManager.reason } : null,
+      riskManager: riskManager
+        ? { allowed: riskManager.allowed, reason: riskManager.reason, limitName: riskManager.limitName, limitValue: riskManager.limitValue, exposureUsed: riskManager.exposureUsed }
+        : null,
       liveTradingEnabled: isLiveTradingEnabled(),
       slEnforceable: { ok: base.slEnf.ok, detail: base.slEnf.detail },
     };
@@ -644,8 +695,11 @@ export class SignalTraderService implements OnApplicationBootstrap, OnModuleDest
           const liveFailed = pg.gate.checks.find((x) => x.name === pg.gate.skipReason);
           const liveName = pg.gate.skipReason ?? 'gate';
           const liveDetail = liveFailed?.detail ?? '';
-          const blocked = { ...take, record: { ...(take.record as Record<string, unknown>), liveGateBlocked: liveName, liveGateDetail: liveDetail } };
-          const checks: GateCheck[] = [...lp.gate.checks, { name: 'live_gate', ok: false, required: false, detail: `${liveName}: ${liveDetail}` }];
+          // F4: a risk_manager refusal also stores its numbers (limit name / value / used) and counts toward the owner alert.
+          const liveLimit = liveName === 'risk_manager' ? SignalTraderService.liveLimitOf(pg.gate.checks) : null;
+          if (liveName === 'risk_manager') this.noteRiskBlock(now, what, liveLimit, liveDetail);
+          const blocked = { ...take, record: { ...(take.record as Record<string, unknown>), liveGateBlocked: liveName, liveGateDetail: liveDetail, ...(liveLimit ? { liveGateLimit: liveLimit } : {}) } };
+          const checks: GateCheck[] = [...lp.gate.checks, { name: 'live_gate', ok: false, required: false, detail: `${liveName}: ${liveDetail}`, ...(liveLimit ? { limit: liveLimit } : {}) }];
           this.logger.warn(`[signal-trader] ${what}: not sent live — ${liveName}: ${liveDetail}; paper (learning) instead`);
           void sendOpsAlert(`signal-live-gate:${decisionId}`, `Signal ${what} (${channel}): not sent live — ${liveName}: ${liveDetail}. Paper only.`);
           return this.act(decisionId, s, channel, now, checks, lp.plan, blocked, base);
@@ -654,7 +708,7 @@ export class SignalTraderService implements OnApplicationBootstrap, OnModuleDest
       const failed = pg.gate.checks.find((x) => x.name === pg.gate.skipReason);
       // Paper asks the judge on every planned call, so each SKIP still carries its OI / level / trend read.
       const judged = this.cfg.mode === 'paper' && pg.plan ? (await this.runJudge(decisionId, s, e, channel, now, pg.plan, base.tradesToday, base.c)).record : null;
-      return this.skip(decisionId, pg.gate.skipReason ?? 'gate', failed?.detail ?? '', pg.gate.checks, judged, pg.plan, channel, what);
+      return this.skip(decisionId, pg.gate.skipReason ?? 'gate', failed?.detail ?? '', pg.gate.checks, judged, pg.plan, channel, what, now);
     }
     const j = await this.runJudge(decisionId, s, e, channel, now, pg.plan, base.tradesToday, base.c);
     if (learning(this.cfg)) return this.act(decisionId, s, channel, now, pg.gate.checks, pg.plan, learnTake(j, e.agreeCount ?? 1, e.conflict === true, now), base);
@@ -1143,7 +1197,7 @@ export class SignalTraderService implements OnApplicationBootstrap, OnModuleDest
     const hyp = await this.planAndGate(decisionId, s, base, trig.price, now);
     if (!hyp.gate.pass || !hyp.plan) {
       const failed = hyp.gate.checks.find((x) => x.name === hyp.gate.skipReason);
-      return this.skip(decisionId, hyp.gate.skipReason ?? 'gate', `entry not reached (LTP ${base.ltp} vs ${trig.op} ${trig.price}); at the trigger: ${failed?.detail ?? ''}`, hyp.gate.checks, null, hyp.plan, channel, what);
+      return this.skip(decisionId, hyp.gate.skipReason ?? 'gate', `entry not reached (LTP ${base.ltp} vs ${trig.op} ${trig.price}); at the trigger: ${failed?.detail ?? ''}`, hyp.gate.checks, null, hyp.plan, channel, what, now);
     }
     const pendingNow = await this.safe(() => this.repo.pendingTriggerCount());
     if (pendingNow === null || pendingNow >= cfg.triggerMaxPending) {
@@ -1267,7 +1321,7 @@ export class SignalTraderService implements OnApplicationBootstrap, OnModuleDest
       if (!pg.gate.pass || !pg.plan) {
         if (pg.gate.skipReason === 'entry_tolerance' && now.getTime() < Date.parse(p.trigger.expiresAt)) return 'WAIT';
         const failed = pg.gate.checks.find((x) => x.name === pg.gate.skipReason);
-        return this.skip(p.decisionId, pg.gate.skipReason ?? 'gate', `at the trigger: ${failed?.detail ?? ''}`, pg.gate.checks, p.judge.record, pg.plan ?? p.plan, p.channel, what);
+        return this.skip(p.decisionId, pg.gate.skipReason ?? 'gate', `at the trigger: ${failed?.detail ?? ''}`, pg.gate.checks, p.judge.record, pg.plan ?? p.plan, p.channel, what, now);
       }
       const plan: EntryPlan = { ...pg.plan, trigger: { ...p.trigger } };
       let j: JudgeOutcome = p.judge;
@@ -1422,7 +1476,16 @@ export class SignalTraderService implements OnApplicationBootstrap, OnModuleDest
     plan: EntryPlan | null,
     channel: string,
     what: string,
+    at?: Date,
   ): Promise<EvaluationResult> {
+    // F4: a LIVE call the account risk manager refused stores which limit, its value and what was used
+    // (liveGateLimit, beside liveGateBlocked like the learning path), and counts toward the owner alert.
+    if (reason === 'risk_manager' && this.cfg.mode === 'live') {
+      const limit = SignalTraderService.liveLimitOf(checks);
+      this.noteRiskBlock(at ?? new Date(), what, limit, detail);
+      const rec = judge && typeof judge === 'object' && !Array.isArray(judge) ? (judge as Record<string, unknown>) : {};
+      judge = { ...rec, liveGateBlocked: 'risk_manager', liveGateDetail: detail, ...(limit ? { liveGateLimit: limit } : {}) };
+    }
     try {
       await this.repo.finishDecision(decisionId, { gate: checks, judge: this.stamp(judge), plan, decision: 'SKIP', skipReason: reason });
     } catch (err) {

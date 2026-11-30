@@ -41,4 +41,13 @@ describe('owner alerts over the Telegram ops bot', () => {
     expect(off).not.toHaveBeenCalled();
     expect([ownerAlertsEnabled({}), ownerAlertsEnabled({ SENTINEL_OWNER_ALERTS: ' OFF ' }), ownerAlertsEnabled({ SENTINEL_OWNER_ALERTS: 'on' })]).toEqual([true, false, true]);
   });
+
+  it('sendText (signal-trader F4 risk-block alert) sends the text under its own key; off sends nothing', async () => {
+    const send = jest.fn().mockResolvedValue(true);
+    expect(await new TelegramOwnerAlerts({}, send).sendText('risk-blocks:2026-11-30', 'blocked 3')).toBe(true);
+    expect(send).toHaveBeenCalledWith('risk-blocks:2026-11-30', 'blocked 3');
+    const off = jest.fn().mockResolvedValue(true);
+    expect(await new TelegramOwnerAlerts({ SENTINEL_OWNER_ALERTS: 'off' }, off).sendText('risk-blocks:2026-11-30', 'x')).toBe(false);
+    expect(off).not.toHaveBeenCalled();
+  });
 });

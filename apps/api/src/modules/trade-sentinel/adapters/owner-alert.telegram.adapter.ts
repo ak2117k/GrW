@@ -31,4 +31,15 @@ export class TelegramOwnerAlerts implements OwnerAlertPort {
     const ok = await this.send_(`sentinel-owner:${alert.key}`, formatOwnerAlert(alert));
     if (ok) this.logger.log(`[owner-alert] ${alert.kind} sent for ${alert.symbol} (${alert.verdict})`);
   }
+
+  /**
+   * A plain-text owner alert that is not about one position (signal-trader F4: "the risk manager blocked
+   * N live calls today"). Same gate and transport; `key` is the de-duplication key as given.
+   */
+  async sendText(key: string, text: string): Promise<boolean> {
+    if (!this.enabled) return false;
+    const ok = await this.send_(key, text);
+    if (ok) this.logger.log(`[owner-alert] ${key} sent`);
+    return ok;
+  }
 }

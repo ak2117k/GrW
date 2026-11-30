@@ -36,6 +36,8 @@ export function livePositionsLiveOnly(raw: string | undefined = process.env.RISK
   return !['false', '0', 'off'].includes(String(raw ?? '').trim().toLowerCase());
 }
 
+const round2 = (n: number): number => Math.round(n * 100) / 100;
+
 export function isLearningPaper(r: Pick<ExecuteTradeDto, 'isPaper' | 'strategy'> & { entryTags?: string[] }): boolean {
   return r.isPaper === true && !!r.strategy && ISOLATED_PAPER_STRATEGIES.has(r.strategy) && (r.entryTags ?? []).includes(LEARNING_PAPER_TAG);
 }
@@ -83,10 +85,7 @@ export class RiskManagerService {
           reason,
         }),
       );
-      return {
-        allowed: false,
-        reason,
-      };
+      return { allowed: false, reason, limitName: 'KILL_SWITCH', limitValue: null, exposureUsed: null };
     }
 
     // The Telegram paper LEARNING track (owner 2026-10-27, for some days): every call is paper-traded
@@ -121,7 +120,9 @@ export class RiskManagerService {
     // virtual cash balance. SELL orders are not gated here: closing a long
     // returns cash, and opening a short credits cash. This mirrors what a
     // real brokerage margin engine would reject before the order leaves.
-    if (settings.paperTrading && request.side === 'BUY') {
+    // A LIVE order never meets the virtual paper cash (F4 2026-11-30): prod user_settings has
+    // paperTrading=true, so this check ran on live BUYs too — paper must never count against live.
+    if (settings.paperTrading && request.side === 'BUY' && request.isPaper !== false) {
       const paperCashCheck = this.checkPaperCashSufficient(request);
       if (!paperCashCheck.allowed) return paperCashCheck;
     }
@@ -246,7 +247,7 @@ export class RiskManagerService {
           reason,
         }),
       );
-      return { allowed: false, reason };
+      return { allowed: false, reason, limitName: 'MAX_DAILY_LOSS', limitValue: maxDailyLoss, exposureUsed: round2(Math.abs(totalDailyPnl)) };
     }
 
     return { allowed: true };
@@ -286,7 +287,7 @@ export class RiskManagerService {
           reason,
         }),
       );
-      return { allowed: false, reason };
+      return { allowed: false, reason, limitName: 'MAX_CONCURRENT', limitValue: maxPositions, exposureUsed: openTrades.length };
     }
 
     return { allowed: true };
@@ -309,7 +310,8 @@ export class RiskManagerService {
           reason,
         }),
       );
-      return { allowed: false, reason };
+      // Recorded, not changed (F4): a futures call's notional always exceeds the ₹2,00,000 cap — owner's decision.
+      return { allowed: false, reason, limitName: 'MAX_CAPITAL', limitValue: maxCapital, exposureUsed: round2(orderValue) };
     }
 
     return { allowed: true };
@@ -349,7 +351,7 @@ export class RiskManagerService {
           reason,
         }),
       );
-      return { allowed: false, reason };
+      return { allowed: false, reason, limitName: 'PAPER_CASH', limitValue: round2(available), exposureUsed: round2(orderValue) };
     }
     return { allowed: true };
   }
@@ -400,7 +402,7 @@ export class RiskManagerService {
           reason,
         }),
       );
-      return { allowed: false, reason };
+      return { allowed: false, reason, limitName: 'MARKET_HOURS', limitValue: null, exposureUsed: `${hours}:${String(minutes).padStart(2, '0')}` };
     }
 
     return { allowed: true };
@@ -409,7 +411,11 @@ export class RiskManagerService {
   private async checkDuplicatePosition(
     request: ExecuteTradeDto,
   ): Promise<RiskValidation> {
-    const openTrades = await this.tradeRepository.getOpenTrades();
+    const all = await this.tradeRepository.getOpenTrades();
+    // A LIVE order is a duplicate only of a LIVE open trade (F4 2026-11-30): the 11-24 21:11 live GOLD
+    // call was blocked by an open PAPER trade (TELEGRAM_SIGNAL_NO_FUNDS) on the same contract. A paper
+    // position is not real exposure. A paper order still sees every open trade, as before.
+    const openTrades = request.isPaper === false ? all.filter((t) => t.isPaperTrade === false) : all;
 
     const duplicate = openTrades.find(
       (trade) =>
@@ -428,7 +434,7 @@ export class RiskManagerService {
           reason,
         }),
       );
-      return { allowed: false, reason };
+      return { allowed: false, reason, limitName: 'DUPLICATE', limitValue: null, exposureUsed: request.symbol };
     }
 
     return { allowed: true };

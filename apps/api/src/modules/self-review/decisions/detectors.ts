@@ -79,6 +79,15 @@ export function liveBlockerOf(c: LiveCallSrc): string | null {
   return null;
 }
 
+/** judge.liveGateLimit {name, value, used} (signal-trader F4), or null when the row has none (older rows). */
+export function liveGateLimitOf(judge: unknown): { limitName: string; limitValue: number | null; exposureUsed: number | string | null } | null {
+  const l = obj(obj(judge).liveGateLimit);
+  const name = str(l.name);
+  if (!name) return null;
+  const used = l.used;
+  return { limitName: name, limitValue: fin(l.value) ? l.value : null, exposureUsed: fin(used) || typeof used === 'string' ? used : null };
+}
+
 /**
  * Live-eligible but never placed (spec item 2: from 2 Nov the account risk manager counted paper trades
  * against the live position limit — every live call came back liveGateBlocked='risk_manager', zero
@@ -101,11 +110,24 @@ export function detectLiveNotPlaced(sessionDate: string, calls: readonly LiveCal
     const byUnderlying: Record<string, number> = {};
     for (const c of cs) byUnderlying[c.underlying ?? '?'] = (byUnderlying[c.underlying ?? '?'] ?? 0) + 1;
     const judgeTakes = cs.filter((c) => obj(c.judge).aiDecision === 'TAKE').length;
+    // F4 (2026-11-30): the account limit behind each refusal (judge.liveGateLimit), so the review sees numbers, not just "risk_manager".
+    const limits = cs.flatMap((c) => {
+      const l = liveGateLimitOf(c.judge);
+      return l ? [{ id: c.id, ...l }] : [];
+    });
+    const latest = limits.length ? limits[limits.length - 1] : null;
+    const byLimit: Record<string, number> = {};
+    for (const l of limits) byLimit[l.limitName] = (byLimit[l.limitName] ?? 0) + 1;
+    const limitText = latest ? `; latest ${latest.limitName} limit ${latest.limitValue ?? '—'}, used ${latest.exposureUsed ?? '—'}` : '';
     return hit({
       detector: 'LIVE_NOT_PLACED', sessionDate, key: `LIVE_NOT_PLACED:${sessionDate}:${blocker}`, userId: cs[0].userId, underlying: null,
       decidedAt: cs[0].decidedAt, chosen: `not placed (${blocker})`, alternative: 'live order', costRupees: cost,
-      reason: `${cs.length} live call${cs.length === 1 ? '' : 's'} never reached the broker: ${blocker}${cost !== null ? `; taking them: ₹${r2(cost)} per lot over ${priced.length} graded` : ''}`,
-      facts: { blocker, count: cs.length, judgeTakes, graded: priced.length, byUnderlying, decisionIds: cs.slice(0, IDS_MAX).map((c) => c.id) },
+      reason: `${cs.length} live call${cs.length === 1 ? '' : 's'} never reached the broker: ${blocker}${limitText}${cost !== null ? `; taking them: ₹${r2(cost)} per lot over ${priced.length} graded` : ''}`,
+      facts: {
+        blocker, count: cs.length, judgeTakes, graded: priced.length, byUnderlying, decisionIds: cs.slice(0, IDS_MAX).map((c) => c.id),
+        limitName: latest?.limitName ?? null, limitValue: latest?.limitValue ?? null, exposureUsed: latest?.exposureUsed ?? null,
+        byLimit, limits: limits.slice(-IDS_MAX),
+      },
     });
   });
 }

@@ -32,10 +32,20 @@ import type { FundsLike } from '../signal-trader/services/signal-trader.service'
 import { SignalExecutorService, type PlaceResult } from '../signal-trader/services/signal-executor.service';
 import { isLiveTradingEnabled } from '../trade-engine/live-trading';
 import { gateDirectionOf } from '../gate-grades/domain/grade';
-import { GateBlockRepository } from '../gate-grades/gate-block.repository';
+import { GateBlockRepository, type GateBlockInput } from '../gate-grades/gate-block.repository';
 
 /** gate_block_grades.source of a re-entry judge refusal (M0 F7). */
 export const REENTRY_JUDGE_GATE_SOURCE = 'reentry-judge';
+
+/**
+ * The gate_block_grades row of a judge refusal, or null. Only a REAL verdict (ok: a WAIT / SKIP the judge actually
+ * gave) is a block worth grading — an outage (unavailable / timeout, ok:false) is not the judge's decision. No row
+ * without a direction or a positive underlying price (ref_price is NOT NULL).
+ */
+export function judgeGateBlock(i: { judged: EntryJudgeResult; enter: Direction | null; price: number | null; id: string; underlying: string; at: Date }): GateBlockInput | null {
+  if (!i.judged.ok || i.judged.open || !i.enter || i.price === null || !(i.price > 0)) return null;
+  return { source: REENTRY_JUDGE_GATE_SOURCE, refId: i.id, underlying: i.underlying, direction: gateDirectionOf(i.enter), at: i.at, refPrice: i.price };
+}
 
 /** After the AI entry judge declines a re-entry, the same watch may ask again only after this long. */
 export const REENTRY_JUDGE_RETRY_MS = 10 * 60_000;
@@ -348,11 +358,11 @@ export class ReentryWatchService {
       await this.repo
         .settleLiveDecision(id, { mode: 'paper', limit: 'JUDGE', detail: `AI entry judge did not agree: ${judged.note}`.slice(0, 500) })
         .catch((e) => this.logger.warn(`[reentry-watch] ${key} judge limit settle failed: ${errText(e)}`));
-      // …and one gate_block_grades row, graded nightly by what the underlying did next (what the refusal cost).
-      if (this.gateBlocks && price !== null && price > 0) {
-        await this.gateBlocks
-          .record({ source: REENTRY_JUDGE_GATE_SOURCE, refId: id, underlying: x.underlying, direction: gateDirectionOf(verdict.enter as Direction), at, refPrice: price })
-          .catch((e) => this.logger.warn(`[reentry-watch] ${key} gate block record failed: ${errText(e)}`));
+      // …and, for a real WAIT/SKIP (not a judge outage), one gate_block_grades row graded nightly by what the
+      // underlying did next (what the refusal cost).
+      const block = judgeGateBlock({ judged, enter: verdict.enter, price, id, underlying: x.underlying, at });
+      if (this.gateBlocks && block) {
+        await this.gateBlocks.record(block).catch((e) => this.logger.warn(`[reentry-watch] ${key} gate block record failed: ${errText(e)}`));
       }
       return { ...result, note: judged.note };
     }

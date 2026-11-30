@@ -62,6 +62,8 @@ export function gradeBlock(row: GateBlockFacts, bars: readonly Bar1m[], exchange
   const within = after.filter((b) => b.ts + w <= horizon);
   const at60 = within.length ? within[within.length - 1] : null;
   const last = after.length ? after[after.length - 1] : null;
+  // Nothing in the analysis window after the block (e.g. NSE 15:15–15:30): not gradeable — stays ungraded and visible.
+  if (!last) return { status: 'no-data', reason: 'no 15m analysis bar after the block' };
   return {
     status: 'graded',
     n15: noise.n,

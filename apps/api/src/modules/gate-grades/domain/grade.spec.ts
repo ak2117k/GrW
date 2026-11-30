@@ -50,6 +50,11 @@ describe('gradeBlock (gate block grades, M0 F7)', () => {
     expect(gradeBlock({ at, refPrice: 0, direction: 'LONG' }, bars(), 'NSE', night).status).toBe('no-data');
   });
 
+  it('a block after the analysis window (NSE 15:15–15:30) has no 15m bar after it ⇒ no-data (stays ungraded), not nulls', () => {
+    const g = gradeBlock({ at: new Date(istTs(DAY, '15:20')), refPrice: 24380, direction: 'LONG' }, bars(), 'NSE', night);
+    expect(g.status).toBe('no-data');
+  });
+
   it('BULLISH blocks are LONG, BEARISH are SHORT', () => {
     expect(gateDirectionOf('BULLISH')).toBe('LONG');
     expect(gateDirectionOf('BEARISH')).toBe('SHORT');

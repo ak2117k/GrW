@@ -3,7 +3,7 @@ import { parseSignalTraderConfig } from '../signal-trader/domain/signal-trader.c
 import { istTs, niftyBars } from './domain/reentry-fixtures';
 import type { ExitedPosition } from './domain/reentry-rules';
 import { parseReentryWatchConfig, type ReentryWatchMode } from './reentry-watch.config';
-import { REENTRY_JUDGE_GATE_SOURCE, ReentryWatchService } from './reentry-watch.service';
+import { judgeGateBlock, REENTRY_JUDGE_GATE_SOURCE, ReentryWatchService } from './reentry-watch.service';
 
 /**
  * M0 F7 (2026-11-30): every AI entry judge refusal (WAIT or SKIP) stores limit_hit 'JUDGE' — paper-source watches and
@@ -19,7 +19,7 @@ const paperExit: ExitedPosition = {
 
 type Row = { id: string; action: string };
 
-function make(o: { mode: ReentryWatchMode; decision: 'WAIT' | 'SKIP'; gate?: boolean }) {
+function make(o: { mode: ReentryWatchMode; decision: 'WAIT' | 'SKIP'; gate?: boolean; unavailable?: boolean }) {
   const bars: Bar1m[] = niftyBars();
   const repo = {
     exitsSince: jest.fn(async () => [paperExit]),
@@ -43,7 +43,10 @@ function make(o: { mode: ReentryWatchMode; decision: 'WAIT' | 'SKIP'; gate?: boo
   const paper = { open: jest.fn(async () => ({ ok: true as const, tradeId: 't1', entryPrice: 100 })) };
   const clock = { isOpen: jest.fn(() => true), minutesToClose: jest.fn((_x: string, at?: Date) => Math.round((istTs(DAY, '15:30') - (at ?? new Date()).getTime()) / MIN)) };
   const judge = {
-    judge: jest.fn(async () => ({ ok: true, mode: 'on', verdict: { decision: o.decision }, latencyMs: 1, open: false, note: `AI entry judge ${o.decision} (high): chasing` })),
+    judge: jest.fn(async () =>
+      o.unavailable
+        ? { ok: false, mode: 'on', reason: 'timeout', latencyMs: 1, open: false, note: 'AI entry judge unavailable (timeout) — not opened' }
+        : { ok: true, mode: 'on', verdict: { decision: o.decision }, latencyMs: 1, open: false, note: `AI entry judge ${o.decision} (high): chasing` }),
   };
   const gateBlocks = { record: jest.fn(async (_r: unknown) => undefined) };
   const svc = new ReentryWatchService(
@@ -105,5 +108,25 @@ describe('ReentryWatchService — every judge refusal is limit JUDGE + a gate bl
     for (let t = istTs(DAY, '10:03'); t <= istTs(DAY, '11:00'); t += 2 * MIN) out.push(...(await svc.run(new Date(t))));
     expect(out.some((r) => (r as { category: string }).category === 'error')).toBe(false);
     expect(repo.settleLiveDecision.mock.calls.some((c) => c[1].limit === 'JUDGE')).toBe(true);
+  });
+
+  it('a judge OUTAGE (unavailable / timeout) is not a refusal: limit still JUDGE, but no gate_block_grades row', async () => {
+    const { svc, repo, judge, gateBlocks } = make({ mode: 'paper', decision: 'WAIT', unavailable: true });
+    await session(svc, '10:03', '12:00');
+    expect(judge.judge).toHaveBeenCalled();
+    expect(repo.settleLiveDecision.mock.calls.filter((c) => c[1].limit === 'JUDGE')).toHaveLength(judge.judge.mock.calls.length);
+    expect(gateBlocks.record).not.toHaveBeenCalled();
+  });
+
+  it('judgeGateBlock: a row only for a real WAIT/SKIP with a direction and a price', () => {
+    const at = new Date(istTs(DAY, '10:30'));
+    const refused = { ok: true, mode: 'on', verdict: { decision: 'WAIT' }, latencyMs: 1, open: false, note: 'n' } as never;
+    const down = { ok: false, mode: 'on', reason: 'timeout', latencyMs: 1, open: false, note: 'n' } as never;
+    const base = { id: 'd1', underlying: 'NIFTY', at };
+    expect(judgeGateBlock({ ...base, judged: refused, enter: 'BEARISH', price: 24400 })).toEqual({ source: 'reentry-judge', refId: 'd1', underlying: 'NIFTY', direction: 'SHORT', at, refPrice: 24400 });
+    expect(judgeGateBlock({ ...base, judged: down, enter: 'BULLISH', price: 24400 })).toBeNull();
+    expect(judgeGateBlock({ ...base, judged: refused, enter: null, price: 24400 })).toBeNull();
+    expect(judgeGateBlock({ ...base, judged: refused, enter: 'BULLISH', price: null })).toBeNull();
+    expect(judgeGateBlock({ ...base, judged: refused, enter: 'BULLISH', price: 0 })).toBeNull();
   });
 });

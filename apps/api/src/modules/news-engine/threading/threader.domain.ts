@@ -136,6 +136,8 @@ export interface LinkableEvent {
   kind: string;
   key: string;
   startsAt: Date;
+  /** A row dated by day only (company results): settles at the close of the session after that day. Absent = timed. */
+  allDay?: boolean;
 }
 
 // ─── Trigram similarity (pg_trgm) ─────────────────────────────────────────────────────────────────────────────
@@ -295,7 +297,7 @@ export function pickEvent(c: ClaimKey, events: LinkableEvent[], at: Date, clock?
   const t = at.getTime();
   const mine = events.filter((e) => e.kind === c.eventKind).filter((e) => !COMPANY_EVENT_KINDS.has(e.kind) || segment(e.key) === subject);
   const ex = settleExchangeFor(c.eventKind, c.kind);
-  if (mine.some((e) => e.startsAt.getTime() <= t && settleEndOf(e.kind, e.startsAt, clock, ex).getTime() >= t)) return null;
+  if (mine.some((e) => e.startsAt.getTime() <= t && settleEndOf(e.kind, e.startsAt, clock, ex, e.allDay === true).getTime() >= t)) return null;
   const ok = mine.filter((e) => e.startsAt.getTime() > t && e.startsAt.getTime() - t <= EVENT_LOOKAHEAD_MS).sort((a, b) => a.startsAt.getTime() - b.startsAt.getTime());
   return ok[0] ?? null;
 }

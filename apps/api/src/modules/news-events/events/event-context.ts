@@ -47,7 +47,7 @@ const INDICES = Object.freeze(['NIFTY', 'BANKNIFTY', 'SENSEX']);
 const CRUDE = Object.freeze(['CRUDEOIL']);
 
 /** Stored macro kinds → affected underlyings. Non-macro rows (company results, expiry, EIA) are not event days here. */
-const KIND_AFFECTS: Readonly<Record<(typeof MACRO_KINDS)[number], readonly string[]>> = Object.freeze({
+export const KIND_AFFECTS: Readonly<Record<(typeof MACRO_KINDS)[number], readonly string[]>> = Object.freeze({
   fomc: US_WIDE, us_cpi: US_WIDE, us_nfp: US_WIDE, us_election: US_WIDE,
   rbi_mpc: INDICES, india_cpi: INDICES,
   opec: CRUDE,

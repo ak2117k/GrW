@@ -101,7 +101,7 @@ export class PrismaThreadingStore implements ThreadingStore {
       where: { kind, startsAt: { gte: from, lte: to } },
       orderBy: { startsAt: 'asc' },
       take: 200,
-      select: { id: true, kind: true, key: true, startsAt: true },
+      select: { id: true, kind: true, key: true, startsAt: true, allDay: true },
     });
   }
 }
@@ -258,7 +258,7 @@ export class ThreaderService {
     const at = new Date(Math.min(a.publishedAt.getTime(), now.getTime()));
     const events = raw.eventKind ? await this.store.events(raw.eventKind, new Date(at.getTime() - EVENT_LOOKBACK_MS), new Date(at.getTime() + EVENT_LOOKAHEAD_MS)) : [];
     let event = pickEvent(raw, events, at);
-    let horizonEnd = event ? settleEndOf(event.kind, event.startsAt, undefined, settleExchangeFor(event.kind, raw.kind)) : null;
+    let horizonEnd = event ? settleEndOf(event.kind, event.startsAt, undefined, settleExchangeFor(event.kind, raw.kind), event.allDay === true) : null;
     // The event has already settled by now (article fetched late): the link would make a closed thread.
     if (horizonEnd && horizonEnd.getTime() < now.getTime()) {
       event = null;

@@ -39,6 +39,7 @@ const thread: NewsThreadSummary = {
     buckets: [],
     paperPnl: 1200,
     ownerOkAt: null,
+    note: null,
     stored: true,
   },
 };

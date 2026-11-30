@@ -9,7 +9,7 @@ import { aiCallsRecordingOn, directRecordedTransport } from '../../ai-gateway/au
 import { ClaudeCliTransport } from '../../ai-gateway/providers/claude-cli.provider';
 import { SentinelGatewayTransport } from '../../ai-gateway/sentinel/sentinel-gateway.transport';
 import type { MessagesTransport, TransportMessage } from '../../ai-gateway/transport.types';
-import { eventContextFor } from '../../news-events/events/event-context';
+import { eventContextFor, KIND_AFFECTS } from '../../news-events/events/event-context';
 import { INDEX_UNDERLYINGS_V2, MCX_UNDERLYINGS } from '../../news-events/keys';
 import type { StoredMarketEvent } from '../../news-events/types';
 import { AI_SKIP_ERROR_CLASSES } from '../../ops-manager/domain/ops.types';
@@ -289,14 +289,10 @@ export function candidateUnderlyings(articles: readonly ThreadArticle[], tradeab
   return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([u]) => u);
 }
 
-/** Event kind → underlyings it moves (mirrors news-events KIND_AFFECTS, which is not exported; + budget / EIA). */
+/** Event kind → underlyings it moves: news-events KIND_AFFECTS (the one source) + budget / EIA, which it does not list. */
 export const EVENT_AFFECTS: Readonly<Record<string, readonly string[]>> = Object.freeze({
-  fomc: ['NIFTY', 'BANKNIFTY', 'SENSEX', 'GOLD', 'SILVER', 'CRUDEOIL', 'NATURALGAS'],
-  us_cpi: ['NIFTY', 'BANKNIFTY', 'SENSEX', 'GOLD', 'SILVER', 'CRUDEOIL', 'NATURALGAS'],
-  us_nfp: ['NIFTY', 'BANKNIFTY', 'SENSEX', 'GOLD', 'SILVER', 'CRUDEOIL', 'NATURALGAS'],
-  rbi_mpc: ['NIFTY', 'BANKNIFTY', 'SENSEX'],
-  india_cpi: ['NIFTY', 'BANKNIFTY', 'SENSEX'],
-  budget: ['NIFTY', 'BANKNIFTY', 'SENSEX'],
+  ...KIND_AFFECTS,
+  budget: KIND_AFFECTS.rbi_mpc,
   eia_petroleum: ['CRUDEOIL'],
   eia_natgas: ['NATURALGAS'],
 });

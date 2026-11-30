@@ -206,6 +206,19 @@ describe('windows and events', () => {
     expect(pickEvent(claim('INFY|Q3-RESULTS|BEAT', 'results', 'results'), events, new Date('2026-12-01T00:00:00Z'))?.id).toBe('r1');
     expect(pickEvent(claim('TCS|Q3-RESULTS|BEAT', 'results', 'results'), events, new Date('2026-12-01T00:00:00Z'))).toBeNull();
   });
+
+  it('an all-day results row settles at the close of the session AFTER its day (Task 10: allDay passed to settleEndOf)', () => {
+    // INFY results dated Thu 10 Dec (stamped IST midnight, hour unknown); next quarter's row 14 Jan.
+    const rows = (allDay: boolean) => [
+      { id: 'q3', kind: 'results', key: 'INFY', startsAt: new Date('2026-12-09T18:30:00Z'), allDay },
+      { id: 'q4', kind: 'results', key: 'INFY', startsAt: new Date('2027-01-13T18:30:00Z'), allDay },
+    ];
+    const friNoon = new Date('2026-12-11T06:30:00Z'); // Fri 11 Dec 12:00 IST, the day after
+    // all-day: settles Fri 11 Dec 15:30 → a Friday-noon report is post-event → links to nothing
+    expect(pickEvent(claim('INFY|Q3-RESULTS|BEAT', 'results', 'results'), rows(true), friNoon)).toBeNull();
+    // timed (old behaviour): settled Thu 15:30 → the report would wrongly link to next quarter
+    expect(pickEvent(claim('INFY|Q3-RESULTS|BEAT', 'results', 'results'), rows(false), friNoon)?.id).toBe('q4');
+  });
 });
 
 describe('assignThread', () => {

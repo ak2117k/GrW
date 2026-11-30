@@ -30,7 +30,8 @@ export const LEARNING_PAPER_TAG = 'learn';
 
 /**
  * RISK_LIVE_POSITIONS_LIVE_ONLY (default on; 'false' / '0' / 'off' = rollback): a live order's
- * max-concurrent-positions check counts live open trades only, not paper ones (see checkMaxConcurrentPositions).
+ * max-concurrent-positions check counts live open trades only, not paper ones (see checkMaxConcurrentPositions),
+ * and its DUPLICATE check matches live open trades only (see checkDuplicatePosition).
  */
 export function livePositionsLiveOnly(raw: string | undefined = process.env.RISK_LIVE_POSITIONS_LIVE_ONLY): boolean {
   return !['false', '0', 'off'].includes(String(raw ?? '').trim().toLowerCase());
@@ -415,7 +416,9 @@ export class RiskManagerService {
     // A LIVE order is a duplicate only of a LIVE open trade (F4 2026-11-30): the 11-24 21:11 live GOLD
     // call was blocked by an open PAPER trade (TELEGRAM_SIGNAL_NO_FUNDS) on the same contract. A paper
     // position is not real exposure. A paper order still sees every open trade, as before.
-    const openTrades = request.isPaper === false ? all.filter((t) => t.isPaperTrade === false) : all;
+    // Rollback: RISK_LIVE_POSITIONS_LIVE_ONLY=false (same switch as the positions check).
+    const liveOnly = request.isPaper === false && livePositionsLiveOnly();
+    const openTrades = liveOnly ? all.filter((t) => t.isPaperTrade === false) : all;
 
     const duplicate = openTrades.find(
       (trade) =>

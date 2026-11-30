@@ -451,6 +451,19 @@ describe('RiskManagerService — F4: blocks carry their numbers; paper never cou
     expect(await svc.validateTrade({ ...liveGold, isPaper: true, strategy: undefined } as any)).toMatchObject({ allowed: false, limitName: 'DUPLICATE' });
   });
 
+  it('RISK_LIVE_POSITIONS_LIVE_ONLY=false rolls back: a live request is a DUPLICATE of an open PAPER trade again', async () => {
+    const paperGold = { entryPrice: 280, quantity: 1, side: 'BUY', isPaperTrade: true, strategy: 'TELEGRAM_SIGNAL_NO_FUNDS', instrument: { symbol: liveGold.symbol, exchange: 'MCX' } };
+    const saved = process.env.RISK_LIVE_POSITIONS_LIVE_ONLY;
+    process.env.RISK_LIVE_POSITIONS_LIVE_ONLY = 'false';
+    try {
+      const svc = await svcWith({ openTrades: [paperGold] });
+      expect(await svc.validateTrade(liveGold as any)).toMatchObject({ allowed: false, limitName: 'DUPLICATE', exposureUsed: liveGold.symbol });
+    } finally {
+      if (saved === undefined) delete process.env.RISK_LIVE_POSITIONS_LIVE_ONLY;
+      else process.env.RISK_LIVE_POSITIONS_LIVE_ONLY = saved;
+    }
+  });
+
   it('live BUY with settings.paperTrading=true → paper-cash check not applied', async () => {
     const svc = await svcWith({ virtualBalance: 100 });
     expect(await svc.validateTrade(liveGold as any)).toEqual({ allowed: true });

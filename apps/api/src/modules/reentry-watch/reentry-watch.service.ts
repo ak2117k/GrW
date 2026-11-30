@@ -31,6 +31,11 @@ import { slEnforceability } from '../signal-trader/domain/execution';
 import type { FundsLike } from '../signal-trader/services/signal-trader.service';
 import { SignalExecutorService, type PlaceResult } from '../signal-trader/services/signal-executor.service';
 import { isLiveTradingEnabled } from '../trade-engine/live-trading';
+import { gateDirectionOf } from '../gate-grades/domain/grade';
+import { GateBlockRepository } from '../gate-grades/gate-block.repository';
+
+/** gate_block_grades.source of a re-entry judge refusal (M0 F7). */
+export const REENTRY_JUDGE_GATE_SOURCE = 'reentry-judge';
 
 /** After the AI entry judge declines a re-entry, the same watch may ask again only after this long. */
 export const REENTRY_JUDGE_RETRY_MS = 10 * 60_000;
@@ -157,6 +162,8 @@ export class ReentryWatchService {
     @Optional() private readonly executor?: SignalExecutorService,
     @Optional() @Inject(REENTRY_FUNDS) private readonly funds?: FundsLike,
     @Optional() @Inject(REENTRY_ENV) private readonly env: Record<string, string | undefined> = process.env,
+    // M0 F7 (2026-11-30): every judge refusal is a gate_block_grades row, graded nightly by what the underlying did.
+    @Optional() private readonly gateBlocks?: GateBlockRepository,
   ) {
     for (const p of cfg.problems) this.logger.warn(`[reentry-watch] ${p}`);
   }
@@ -336,11 +343,16 @@ export class ReentryWatchService {
       this.judgeRetryAt.set(key, at.getTime() + REENTRY_JUDGE_RETRY_MS);
       this.last.delete(key); // asked again after the retry time if the trigger still stands
       await this.repo.settleDecision(id, null, `paper: not opened — ${judged.note}`, null);
-      // LIVE: a live-eligible signal the judge declined stores the limit that stopped it (§6a.7; nothing is opened, as in paper).
-      if (liveSource) {
-        await this.repo
-          .settleLiveDecision(id, { mode: 'paper', limit: 'JUDGE', detail: `AI entry judge did not agree: ${judged.note}`.slice(0, 500) })
-          .catch((e) => this.logger.warn(`[reentry-watch] ${key} live decision settle failed: ${errText(e)}`));
+      // M0 F7 (2026-11-30): EVERY judge refusal stores limit JUDGE — paper-source watches and paper mode too, not only
+      // live-eligible ones (§6a.7; nothing is opened). The row's mode is 'paper' already in both modes.
+      await this.repo
+        .settleLiveDecision(id, { mode: 'paper', limit: 'JUDGE', detail: `AI entry judge did not agree: ${judged.note}`.slice(0, 500) })
+        .catch((e) => this.logger.warn(`[reentry-watch] ${key} judge limit settle failed: ${errText(e)}`));
+      // …and one gate_block_grades row, graded nightly by what the underlying did next (what the refusal cost).
+      if (this.gateBlocks && price !== null && price > 0) {
+        await this.gateBlocks
+          .record({ source: REENTRY_JUDGE_GATE_SOURCE, refId: id, underlying: x.underlying, direction: gateDirectionOf(verdict.enter as Direction), at, refPrice: price })
+          .catch((e) => this.logger.warn(`[reentry-watch] ${key} gate block record failed: ${errText(e)}`));
       }
       return { ...result, note: judged.note };
     }

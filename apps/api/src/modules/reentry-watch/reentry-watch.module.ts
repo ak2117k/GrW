@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { DeskGuardModule } from '../desk-manager/desk-guard.module';
 import { TradeSentinelModule } from '../trade-sentinel/trade-sentinel.module';
+import { GateGradesModule } from '../gate-grades/gate-grades.module';
 import { ConfigService } from '@nestjs/config';
 import { PrismaModule } from '../../common/prisma/prisma.module';
 import { sendOpsAlert } from '../../common/utils/ops-alert';
@@ -44,7 +45,8 @@ import { REENTRY_ALERT, REENTRY_CLOCK, REENTRY_ENV, REENTRY_FUNDS, REENTRY_MASTE
  */
 @Module({
   // TradeSentinelModule: the AI entry judge (EntryJudgeService).
-  imports: [PrismaModule, MarketDataModule, TradeEngineModule, TradeSentinelModule, TradeTrackerModule, CredentialDecryptorModule, CredentialVaultModule, DeskGuardModule],
+  // GateGradesModule: every AI judge refusal is recorded as a gate_block_grades row (M0 F7).
+  imports: [PrismaModule, MarketDataModule, TradeEngineModule, TradeSentinelModule, TradeTrackerModule, CredentialDecryptorModule, CredentialVaultModule, DeskGuardModule, GateGradesModule],
   providers: [
     ReentryWatchRepository,
     ReentryWatchService,

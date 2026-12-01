@@ -245,21 +245,32 @@ describe('TargetWatchService', () => {
       expect((h.exits.tighten.mock.calls[0] as unknown[])[1]).toBe(3890);
     });
 
-    it('ownership unknown (port throws) ⇒ that position is skipped this pass, its cross state kept; acts once known', async () => {
+    it('ownership unknown (port throws) ⇒ fail OPEN: treated as not owned, wake + TARGET_LOCK exactly as today; warned once per streak', async () => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
       let fail = true;
       const h = withOwnership(owning(() => (fail ? 'throw' : false)), { ltp: () => 3952 });
-      await h.svc.pass(T0); // unknown: nothing
-      expect(h.wake.wake).not.toHaveBeenCalled();
-      fail = false;
-      await h.svc.pass(at(5_000)); // known, not owned: the cross is seen now
-      expect(h.wake.wake).toHaveBeenCalledTimes(1);
-      fail = true;
-      await h.svc.pass(at(5_000 + TARGET_LOCK_AFTER_MS)); // unknown again: no lock this pass
-      expect(h.raise).not.toHaveBeenCalled();
-      fail = false;
-      await h.svc.pass(at(10_000 + TARGET_LOCK_AFTER_MS)); // the cross state survived: lock now, no second wake
-      expect(h.wake.wake).toHaveBeenCalledTimes(1);
+      await h.svc.pass(T0);
+      expect(h.wake.wake).toHaveBeenCalledWith('target_crossed', T0);
+      await h.svc.pass(at(5_000));
+      await h.svc.pass(at(TARGET_LOCK_AFTER_MS));
       expect(h.raise).toHaveBeenCalledTimes(1);
+      expect((h.raise.mock.calls[0] as [Record<string, unknown>])[0]).toEqual(expect.objectContaining({ rule: 'TARGET_LOCK', trackerId: 't1' }));
+      const ownershipWarns = () => warn.mock.calls.filter((c) => String(c[0]).includes('plan ownership unreadable')).length;
+      expect(ownershipWarns()).toBe(1); // 3 failing passes, one warning
+      fail = false;
+      await h.svc.pass(at(10_000 + TARGET_LOCK_AFTER_MS)); // reads again: the streak ends
+      fail = true;
+      await h.svc.pass(at(15_000 + TARGET_LOCK_AFTER_MS)); // a new streak: warned again
+      expect(ownershipWarns()).toBe(2);
+    });
+
+    it('ownership unknown, authority off ⇒ the code lock still happens', async () => {
+      const h = harness({ ltp: () => 3952 });
+      const cfg = parseDeskManagerConfig({ DESK_MANAGER: 'live', HUB_OWNER_USER_ID: OWNER });
+      const svc = new TargetWatchService(h.prisma as never, h.exits as never, cfg, h.market as never, h.wake, undefined, undefined, owning(() => 'throw') as never);
+      await svc.pass(T0);
+      await svc.pass(at(TARGET_LOCK_AFTER_MS));
+      expect((h.exits.tighten.mock.calls[0] as unknown[])[1]).toBe(3890);
     });
   });
 

@@ -350,7 +350,7 @@ export class ReentryWatchService {
         : `${PLAN_OWNERSHIP_UNKNOWN}: the plan-ownership read failed — nothing opened (never two deciders)`;
       await this.repo.settleDecision(id, null, note, null);
       await this.repo
-        .settleLiveDecision(id, { mode: 'paper', limit: owned, detail: note.slice(0, 500) })
+        .settleLiveDecision(id, { limit: owned, detail: note.slice(0, 500) })
         .catch((e) => this.logger.warn(`[reentry-watch] ${key} ${owned} settle failed: ${errText(e)}`));
       this.logger.log(`[reentry-watch] ${key} ${x.symbol} SKIP ${note}`);
       return { ...result, action: 'SKIP', note };
@@ -402,7 +402,9 @@ export class ReentryWatchService {
   /**
    * M1 §6.6: does a trade plan own this re-entry? null = no (or no port wired: exactly as before). A failed read is
    * PLAN_OWNERSHIP_UNKNOWN — nothing opens, and the watch asks again after REENTRY_JUDGE_RETRY_MS (as after a judge
-   * refusal) if the trigger still stands.
+   * refusal) if the trigger still stands. Asymmetry on purpose: an ENTRY fails CLOSED here (never two deciders opening
+   * risk), while the protective exit-side writers (desk target-watch: wake / tighten-only lock / paper stop) fail OPEN
+   * on the same error and act as today.
    */
   private async planOwnership(x: ExitedPosition, key: string, at: Date): Promise<typeof PLAN_OWNS_REENTRY | typeof PLAN_OWNERSHIP_UNKNOWN | null> {
     if (!this.ownership || !x.underlying) return null;

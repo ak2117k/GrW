@@ -209,6 +209,8 @@ describe('ReentryWatchService', () => {
       const sig = h.repo.insertDecision.mock.calls.map((c) => (c as unknown as [{ action: string; id: string }])[0]).filter((r) => r.action === 'SIGNAL');
       expect(sig.length).toBe(owned.length);
       expect(limitsOf(h.repo)).toEqual(owned.map(() => 'PLAN_OWNS_REENTRY'));
+      // The row's mode is left as written (not forced to 'paper'): nothing was opened in any mode.
+      for (const c of h.repo.settleLiveDecision.mock.calls) expect((c[1] as { mode?: string }).mode).toBeUndefined();
       expect(h.repo.settleDecision).toHaveBeenCalledWith(sig[0].id, null, expect.stringContaining('PLAN_OWNS_REENTRY'), null);
     });
 
@@ -235,6 +237,7 @@ describe('ReentryWatchService', () => {
       expect(h.executor.place).not.toHaveBeenCalled();
       expect(h.paper.open).not.toHaveBeenCalled();
       expect(limitsOf(h.repo).every((l) => l === 'PLAN_OWNERSHIP_UNKNOWN')).toBe(true);
+      for (const c of h.repo.settleLiveDecision.mock.calls) expect((c[1] as { mode?: string }).mode).toBeUndefined();
     });
 
     it('the port says not owned (TRADE_PLAN_REENTRY=off) ⇒ exactly today: the judge decides, the live path runs', async () => {

@@ -78,6 +78,8 @@ export class TargetWatchService {
   private readonly crossed = new Map<string, CrossState>();
   private busy = false;
   private warnedNoMarket = false;
+  /** Trackers whose plan-ownership read is currently failing (one warning per error streak). */
+  private readonly ownershipErrored = new Set<string>();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -112,6 +114,7 @@ export class TargetWatchService {
     if (this.cfg.mode === 'off' || !owner) return;
     const loaded = await this.load(owner, now);
     for (const id of [...this.crossed.keys()]) if (!loaded.some((p) => p.trackerId === id)) this.crossed.delete(id);
+    for (const id of [...this.ownershipErrored]) if (!loaded.some((p) => p.trackerId === id)) this.ownershipErrored.delete(id);
     const positions = await this.notPlanOwned(loaded);
     if (positions.length === 0) return;
     if (!this.market) {
@@ -146,19 +149,27 @@ export class TargetWatchService {
   /**
    * M1 §6.6 one decider per trade: drop the positions a trade plan owns (no wake, no lock / TARGET_LOCK alarm, no
    * paper stop here — the plan acts on them; the hard-loss backstop and kill switch live elsewhere and are untouched).
-   * An owned position's cross state is cleared. Ownership unreadable ⇒ that position is skipped this pass (never two
-   * deciders) but its cross state is kept, so the next pass carries on where it stood. No port ⇒ all, as before.
+   * An owned position's cross state is cleared. No port ⇒ all, as before.
+   *
+   * Ownership unreadable (the port throws) ⇒ FAIL OPEN: the position is treated as NOT owned and handled exactly as
+   * today. Asymmetry on purpose: this watch only wakes the manager, tightens / locks profit and closes paper stops —
+   * protective, exit-side, never-loosen actions, so failing open cannot add risk. Entry-side writers fail CLOSED instead
+   * (the re-entry watch SKIPs with PLAN_OWNERSHIP_UNKNOWN). Logged once per tracker per error streak.
    */
   private async notPlanOwned(positions: ManagedPosition[]): Promise<ManagedPosition[]> {
-    if (!this.ownership || positions.length === 0) return positions;
+    const port = this.ownership;
+    if (!port || positions.length === 0) return positions;
     const out: ManagedPosition[] = [];
     for (const p of positions) {
-      let owned: boolean;
+      let owned = false;
       try {
-        owned = (await (this.ownership as Pick<PlanOwnershipPort, 'ownsTracker'>).ownsTracker(p.trackerId)) === true;
+        owned = (await port.ownsTracker(p.trackerId)) === true;
+        this.ownershipErrored.delete(p.trackerId);
       } catch (err) {
-        this.logger.warn(`[desk-target] ${p.symbol} (tracker ${p.trackerId}): plan ownership unreadable (${errText(err)}) — skipped this pass`);
-        continue;
+        if (!this.ownershipErrored.has(p.trackerId)) {
+          this.ownershipErrored.add(p.trackerId);
+          this.logger.warn(`[desk-target] ${p.symbol} (tracker ${p.trackerId}): plan ownership unreadable (${errText(err)}) — treated as not owned, acting as today (logged once until it reads again)`);
+        }
       }
       if (owned) {
         this.crossed.delete(p.trackerId);

@@ -3426,6 +3426,10 @@ model SignalOrder {
   source          String? @default("signal")
   /// For source 'reentry': the watch ('<table>:<id>' of the original exit) the order is a re-entry of.
   reentryWatchKey String? @map("reentry_watch_key")
+  /// M1 trade plans: the trade_plans.id this order belongs to (null for every non-plan order).
+  planId          String? @map("plan_id")
+  /// M1 trade plans: why the plan placed it — ENTRY | ADD | BOOK | EXIT | REENTRY (null for non-plan orders).
+  planIntent      String? @map("plan_intent")
   createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt     DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
 
@@ -3434,6 +3438,7 @@ model SignalOrder {
   @@index([token, status])
   @@index([reentryWatchKey])
   @@index([source, createdAt])
+  @@index([planId])
   @@map("signal_orders")
 }
 
@@ -4531,4 +4536,127 @@ model GateBlockGrade {
   @@unique([source, refId])
   @@index([at])
   @@map("gate_block_grades")
+}
+
+// ============================================
+// Trade plans (M1 Supreme trader, 2026-12-01, apps/api/src/modules/trade-plans). Migration
+// 202612011000_trade_plans, expand-only. Text ids, no FKs. Everything behind TRADE_PLANS (default off).
+// ============================================
+
+/// One stored, versioned plan per trade idea, owned by one trading agent; the Supreme creates and steers it.
+model TradePlan {
+  id             String    @id
+  userId         String    @map("user_id")
+  underlying     String
+  direction      String // LONG | SHORT
+  setup          String // RANGE | TREND_PULLBACK | DEFAULT
+  status         String // WATCHING | ENTRY_PENDING | IN_TRADE | STOOD_ASIDE | DONE | CANCELLED
+  ownerAgent     String    @map("owner_agent")
+  trackerId      String?   @map("tracker_id")
+  createdBy      String    @map("created_by")
+  mode           String // shadow | paper | live
+  body           Json
+  currentSl      Float?    @map("current_sl")
+  currentTargets Json      @default("[]") @map("current_targets")
+  lotsOpen       Int       @default(0) @map("lots_open")
+  lotsMax        Int       @default(1) @map("lots_max")
+  reEntriesUsed  Int       @default(0) @map("re_entries_used")
+  version        Int       @default(1)
+  validUntil     DateTime  @map("valid_until") @db.Timestamptz(6)
+  lastLookAt     DateTime? @map("last_look_at") @db.Timestamptz(6)
+  nextLookAt     DateTime? @map("next_look_at") @db.Timestamptz(6)
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([status, nextLookAt])
+  @@index([userId, status])
+  @@index([trackerId])
+  // Plus a partial unique index in migration 202612011000_trade_plans (Prisma cannot express it):
+  // trade_plans_tracker_live_key ON (tracker_id) WHERE tracker_id IS NOT NULL AND status NOT IN ('DONE','CANCELLED').
+  @@map("trade_plans")
+}
+
+/// Every fill-bearing step of a plan: ENTRY | ADD | BOOK | EXIT | REENTRY, in PAPER | LIVE | OWNER mode.
+model TradePlanLeg {
+  id              String    @id
+  planId          String    @map("plan_id")
+  kind            String // ENTRY | ADD | BOOK | EXIT | REENTRY
+  mode            String // PAPER | LIVE | OWNER
+  signalOrderId   String?   @map("signal_order_id")
+  trackerId       String?   @map("tracker_id")
+  exchange        String
+  token           String
+  tradingsymbol   String
+  lots            Int
+  qty             Int
+  price           Float
+  underlyingPrice Float?    @map("underlying_price")
+  at              DateTime  @db.Timestamptz(6)
+  decidedBy       String    @map("decided_by")
+  closedAt        DateTime? @map("closed_at") @db.Timestamptz(6)
+  exitPrice       Float?    @map("exit_price")
+  pnl             Float?
+  charges         Float?
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([planId, at])
+  @@index([mode, closedAt])
+  @@map("trade_plan_legs")
+}
+
+/// The plan's audit trail: every change, who made it, at which plan version.
+model TradePlanEvent {
+  id      String    @id
+  planId  String    @map("plan_id")
+  at      DateTime  @db.Timestamptz(6)
+  actor   String // supreme | trade-agent | code | owner
+  kind    String
+  payload Json
+  barTs   DateTime? @map("bar_ts") @db.Timestamptz(6)
+  version Int
+
+  @@index([planId, at])
+  @@index([kind, at])
+  @@map("trade_plan_events")
+}
+
+/// Every trading-agent decision per 15m bar (applied or not), with the legacy path's call and a later grade.
+model TradePlanDecision {
+  id              String    @id
+  planId          String    @map("plan_id")
+  userId          String    @map("user_id")
+  at              DateTime  @db.Timestamptz(6)
+  barTs           DateTime  @map("bar_ts") @db.Timestamptz(6)
+  action          String
+  mode            String
+  underlying      String
+  direction       String
+  underlyingPrice Float?    @map("underlying_price")
+  payload         Json
+  applied         Boolean
+  applyNote       String?   @map("apply_note")
+  legacy          Json?
+  grade           Json?
+  gradedAt        DateTime? @map("graded_at") @db.Timestamptz(6)
+  latencyMs       Int?      @map("latency_ms")
+
+  @@index([at])
+  @@index([planId, at])
+  @@index([gradedAt])
+  @@map("trade_plan_decisions")
+}
+
+/// One row per running agent (the Supreme, one trading agent per plan) with its heartbeat.
+model AgentInstance {
+  id          String   @id
+  kind        String
+  subjectId   String   @map("subject_id")
+  status      String // RUNNING | IDLE | STOPPED | FAILED
+  heartbeatAt DateTime @map("heartbeat_at") @db.Timestamptz(6)
+  lastError   String?  @map("last_error")
+  startedAt   DateTime @map("started_at") @db.Timestamptz(6)
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@unique([kind, subjectId])
+  @@map("agent_instances")
 }

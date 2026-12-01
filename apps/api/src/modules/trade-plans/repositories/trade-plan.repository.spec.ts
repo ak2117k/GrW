@@ -1,5 +1,5 @@
 import { Prisma } from '@prisma/client';
-import { SETTLE_MS, TradePlanRepository } from './trade-plan.repository';
+import { LATE_GRACE_MS, SETTLE_MS, TradePlanRepository } from './trade-plan.repository';
 import { capturedSql } from '../../market-hub/testing/captured-sql';
 import { analysisMinuteFilter } from '../../market-hub/candles/session-sql';
 import type { NewPlan, PlanBody } from '../domain/plan.types';
@@ -161,11 +161,45 @@ describe('TradePlanRepository', () => {
       expect(bars.map((b) => b.ts)).toEqual([IST('2026-12-01T10:00:00').getTime()]);
     });
 
-    it('a bucket missing its 14th minute is not closed (dropped)', async () => {
-      const p = prismaMock();
-      p.$queryRaw.mockResolvedValueOnce([bucketRow('09:45', 101), bucketRow('10:00', 102, 13)]);
-      const bars = await new TradePlanRepository(p as never).closed15mBars('NSE', '26000', IST('2026-12-01T09:15:00'), IST('2026-12-01T10:30:00'));
-      expect(bars.map((b) => b.ts)).toEqual([IST('2026-12-01T09:45:00').getTime()]);
+    it('LATE_GRACE_MS is 2 min', () => {
+      expect(LATE_GRACE_MS).toBe(120_000);
+    });
+
+    it('an illiquid bucket missing its 14th minute: not closed at +15 s, closed at +2 min (never stuck)', async () => {
+      const read = async (now: string) => {
+        const p = prismaMock();
+        p.$queryRaw.mockResolvedValueOnce([bucketRow('09:45', 101), bucketRow('10:00', 102, 13)]);
+        const bars = await new TradePlanRepository(p as never).closed15mBars('NFO', '777', IST('2026-12-01T09:15:00'), IST(`2026-12-01T${now}`));
+        return bars.map((b) => b.ts);
+      };
+      const t0945 = IST('2026-12-01T09:45:00').getTime();
+      const t1000 = IST('2026-12-01T10:00:00').getTime();
+      expect(await read('10:15:16')).toEqual([t0945]);
+      expect(await read('10:16:59')).toEqual([t0945]);
+      expect(await read('10:17:00')).toEqual([t0945, t1000]);
+    });
+
+    it('MCX 23:45 bucket ends at the 23:55 session close: last minute 23:54 → closed at 23:55:16, not at 23:55:10', async () => {
+      const b = IST('2026-12-01T23:45:00');
+      const row = { b, last: IST('2026-12-01T23:54:00'), open: 1, high: 2, low: 1, close: 2 };
+      const read = async (now: string) => {
+        const p = prismaMock();
+        p.$queryRaw.mockResolvedValueOnce([row]);
+        return (await new TradePlanRepository(p as never).closed15mBars('MCX', '1234', IST('2026-12-01T23:00:00'), IST(`2026-12-01T${now}`))).length;
+      };
+      expect(await read('23:55:10')).toBe(0);
+      expect(await read('23:55:16')).toBe(1);
+    });
+
+    it('NSE analysis regime unchanged: the 2026-12-01 15:00 bucket (cut 15:15) needs its 15:14 minute', async () => {
+      const read = async (lastMin: number, now: string) => {
+        const p = prismaMock();
+        p.$queryRaw.mockResolvedValueOnce([bucketRow('15:00', 100, lastMin)]);
+        return (await new TradePlanRepository(p as never).closed15mBars('NSE', '26000', IST('2026-12-01T14:00:00'), IST(`2026-12-01T${now}`))).length;
+      };
+      expect(await read(14, '15:15:16')).toBe(1);
+      expect(await read(13, '15:15:16')).toBe(0);
+      expect(await read(13, '15:17:00')).toBe(1);
     });
 
     it('`from` is floored to its 15m boundary', async () => {

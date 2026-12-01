@@ -3,6 +3,7 @@ import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { analysisMinuteFilter } from '../../market-hub/candles/session-sql';
+import { analysisSession, istMinuteOf } from '../../exit-discipline/session-bars';
 import {
   BAR_MS,
   TERMINAL_PLAN_STATUSES,
@@ -72,8 +73,20 @@ type Row = Record<string, unknown>;
 
 /** A 15m bucket counts as closed only this long after its end (hub-engine TICK_GRACE_MS 2 s + TICK_FLUSH_MS 5 s, with margin). */
 export const SETTLE_MS = 15_000;
-/** Open of a bucket's 14th (last) minute, relative to the bucket open. */
-const LAST_MINUTE_OFFSET_MS = 14 * 60_000;
+/** After this long past its end a bucket counts as closed even without its last minute (illiquid lines never get stuck). */
+export const LATE_GRACE_MS = 120_000;
+const MINUTE_MS = 60_000;
+
+/**
+ * When the bucket opening at `b` really ends, and the open of its last possible minute: the 15m end, or earlier when
+ * the venue's analysis session (exit-discipline/session-bars: MCX 23:55, NSE family's dated auction cut) ends inside it.
+ */
+function bucketBounds(exchange: string, b: number): { end: number; lastMinute: number } {
+  let end = b + BAR_MS;
+  const s = analysisSession(exchange, b);
+  if (s) end = Math.min(end, b + (s.toMin - istMinuteOf(b)) * MINUTE_MS);
+  return { end, lastMinute: end - MINUTE_MS };
+}
 
 const NOT_TERMINAL = { notIn: [...TERMINAL_PLAN_STATUSES] as string[] };
 /** Order rows that never became a re-entry (the order gate counts every other status, pending included). */
@@ -464,9 +477,10 @@ export class TradePlanRepository implements PlanGateReader {
    * CLOSED 15m bars of a line from candles_1m, oldest first: the SignalTraderRepository.hub15mBars roll-up (epoch
    * 15-minute buckets = IST quarter-hours) restricted to minutes in [from, now) and to the venue's ANALYSIS window
    * (analysisMinuteFilter: NSE family ends at the dated closing-auction cut, MCX its session), keeping only buckets
-   * that are settled — never the forming bar. A bucket is closed only when (a) its end + SETTLE_MS ≤ now (the hub
-   * writes a minute's row 2–7 s after it ends: TICK_GRACE_MS + TICK_FLUSH_MS) and (b) its newest minute is the 14th
-   * (open + 14 min). `from` is floored to its 15m boundary so the first bucket is never partial.
+   * that are settled — never the forming bar. A bucket's end is open + 15 min, or the venue's analysis-session end
+   * when that comes first (MCX 23:45 bucket → 23:55). It is closed when end + SETTLE_MS ≤ now (the hub writes a
+   * minute's row 2–7 s after it ends: TICK_GRACE_MS + TICK_FLUSH_MS) AND either its newest stored minute is its last
+   * possible minute (end − 1 min) or now ≥ end + LATE_GRACE_MS (an illiquid line with no tick in that minute). `from` is floored to its 15m boundary so the first bucket is never partial.
    */
   async closed15mBars(exchange: string, token: string, from: Date, now: Date): Promise<Bar15[]> {
     const fromBucket = new Date(Math.floor(from.getTime() / BAR_MS) * BAR_MS);
@@ -485,7 +499,9 @@ export class TradePlanRepository implements PlanGateReader {
       .filter((r) => {
         const b = (r.b as Date).getTime();
         const last = r.last instanceof Date ? r.last.getTime() : null;
-        return b + BAR_MS + SETTLE_MS <= cutoff && last === b + LAST_MINUTE_OFFSET_MS;
+        const { end, lastMinute } = bucketBounds(exchange, b);
+        if (end + SETTLE_MS > cutoff) return false;
+        return (last !== null && last >= lastMinute) || cutoff >= end + LATE_GRACE_MS;
       })
       .map((r) => ({ ts: (r.b as Date).getTime(), open: num(r.open) ?? 0, high: num(r.high) ?? 0, low: num(r.low) ?? 0, close: num(r.close) ?? 0 }));
   }

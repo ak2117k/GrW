@@ -1,0 +1,348 @@
+import { Prisma } from '@prisma/client';
+import { TradePlanRepository } from './trade-plan.repository';
+import { capturedSql } from '../../market-hub/testing/captured-sql';
+import { analysisMinuteFilter } from '../../market-hub/candles/session-sql';
+import type { NewPlan, PlanBody } from '../domain/plan.types';
+
+const BODY: PlanBody = {
+  setup: 'DEFAULT',
+  underlyingRef: null,
+  contract: null,
+  entry: null,
+  sl: { underlying: 24500, premium: null, rule: 'swing' },
+  targets: { underlying: [24700], premium: [], rule: 'r' },
+  trail: { rule: 'NONE' },
+  add: { allowed: false, minProfitRisk: 1, maxLots: 2 },
+  book: { rule: 'none' },
+  reentry: { max: 4 },
+  waitFor: null,
+  standAside: null,
+  range: null,
+  expiresAt: '2026-12-01T10:00:00Z',
+  source: 'DEFAULT_SIGNAL',
+};
+
+const NEW_PLAN: NewPlan = {
+  userId: 'owner',
+  underlying: 'NIFTY',
+  direction: 'LONG',
+  setup: 'DEFAULT',
+  status: 'IN_TRADE',
+  ownerAgent: 'trade-agent:t1',
+  trackerId: 't1',
+  createdBy: 'handoff',
+  mode: 'shadow',
+  body: BODY,
+  currentSl: 24500,
+  currentTargets: [24700],
+  lotsOpen: 1,
+  lotsMax: 2,
+  reEntriesUsed: 0,
+  validUntil: new Date('2026-12-01T10:00:00Z'),
+  lastLookAt: null,
+  nextLookAt: null,
+};
+
+function dbPlan(over: Record<string, unknown> = {}) {
+  return {
+    id: 'p1',
+    ...NEW_PLAN,
+    body: BODY as unknown,
+    currentTargets: [24700] as unknown,
+    version: 3,
+    createdAt: new Date('2026-12-01T04:00:00Z'),
+    updatedAt: new Date('2026-12-01T04:00:00Z'),
+    ...over,
+  };
+}
+
+function prismaMock() {
+  const d = () => ({
+    create: jest.fn(async (a: { data: Record<string, unknown> }) => ({ ...a.data })),
+    findFirst: jest.fn(async () => null as unknown),
+    findUnique: jest.fn(async () => null as unknown),
+    findMany: jest.fn(async () => [] as unknown[]),
+    updateMany: jest.fn(async () => ({ count: 0 })),
+    update: jest.fn(async (a: { data: Record<string, unknown> }) => ({ ...a.data })),
+    upsert: jest.fn(async () => ({})),
+    count: jest.fn(async () => 0),
+  });
+  return {
+    tradePlan: d(),
+    tradePlanLeg: d(),
+    tradePlanEvent: d(),
+    tradePlanDecision: d(),
+    agentInstance: d(),
+    signalOrder: d(),
+    instrument: d(),
+    $queryRaw: jest.fn(async () => [] as unknown[]),
+  };
+}
+
+const IST = (s: string) => new Date(`${s}+05:30`);
+
+describe('TradePlanRepository', () => {
+  describe('update (optimistic version lock)', () => {
+    it('a stale version → null, updateMany called with { id, version: 3 }', async () => {
+      const p = prismaMock();
+      p.tradePlan.updateMany.mockResolvedValueOnce({ count: 0 });
+      const r = await new TradePlanRepository(p as never).update('p1', 3, { status: 'DONE' });
+      expect(r).toBeNull();
+      const arg = (p.tradePlan.updateMany.mock.calls[0] as unknown as [{ where: unknown; data: Record<string, unknown> }])[0];
+      expect(arg.where).toEqual({ id: 'p1', version: 3 });
+      expect(arg.data).toMatchObject({ status: 'DONE', version: { increment: 1 } });
+      expect(p.tradePlan.findUnique).not.toHaveBeenCalled();
+    });
+
+    it('the current version → the row with version 4', async () => {
+      const p = prismaMock();
+      p.tradePlan.updateMany.mockResolvedValueOnce({ count: 1 });
+      p.tradePlan.findUnique.mockResolvedValueOnce(dbPlan({ version: 4, currentSl: 24550 }));
+      const r = await new TradePlanRepository(p as never).update('p1', 3, { currentSl: 24550, currentTargets: [24800] });
+      expect(r?.version).toBe(4);
+      expect(r?.currentSl).toBe(24550);
+      expect(r?.body.sl.underlying).toBe(24500);
+      const arg = (p.tradePlan.updateMany.mock.calls[0] as unknown as [{ data: Record<string, unknown> }])[0];
+      expect(arg.data.currentTargets).toEqual([24800]);
+    });
+  });
+
+  describe('createForTracker', () => {
+    it('the partial unique index rejects → the existing non-terminal plan, created false', async () => {
+      const p = prismaMock();
+      p.tradePlan.create.mockRejectedValueOnce(
+        new Prisma.PrismaClientKnownRequestError('Unique constraint failed', { code: 'P2002', clientVersion: 'x' }),
+      );
+      p.tradePlan.findFirst.mockResolvedValueOnce(dbPlan({ id: 'existing' }));
+      const r = await new TradePlanRepository(p as never).createForTracker({ ...NEW_PLAN, trackerId: 't1' });
+      expect(r.created).toBe(false);
+      expect(r.row.id).toBe('existing');
+      const where = (p.tradePlan.findFirst.mock.calls[0] as unknown as [{ where: Record<string, unknown> }])[0].where;
+      expect(where).toEqual({ trackerId: 't1', status: { notIn: ['DONE', 'CANCELLED'] } });
+    });
+
+    it('a fresh tracker → created true, version 1 from the insert', async () => {
+      const p = prismaMock();
+      p.tradePlan.create.mockImplementationOnce(async (a: { data: Record<string, unknown> }) => ({ ...dbPlan(), ...a.data, version: 1 }));
+      const r = await new TradePlanRepository(p as never).createForTracker({ ...NEW_PLAN, trackerId: 't9' });
+      expect(r.created).toBe(true);
+      expect(r.row.trackerId).toBe('t9');
+      expect(r.row.version).toBe(1);
+    });
+
+    it('any other error is rethrown', async () => {
+      const p = prismaMock();
+      p.tradePlan.create.mockRejectedValueOnce(new Error('db down'));
+      await expect(new TradePlanRepository(p as never).createForTracker({ ...NEW_PLAN, trackerId: 't1' })).rejects.toThrow('db down');
+    });
+  });
+
+  describe('closed15mBars', () => {
+    const bucketRow = (istHm: string, c: number) => ({ b: IST(`2026-12-01T${istHm}:00`), open: c, high: c + 5, low: c - 5, close: c });
+
+    it('at 10:14:50 IST drops the 10:00 bucket (end 10:15 > now)', async () => {
+      const p = prismaMock();
+      p.$queryRaw.mockResolvedValueOnce([bucketRow('09:30', 100), bucketRow('09:45', 101), bucketRow('10:00', 102)]);
+      const now = IST('2026-12-01T10:14:50');
+      const bars = await new TradePlanRepository(p as never).closed15mBars('NSE', '26000', IST('2026-12-01T09:15:00'), now);
+      expect(bars.map((b) => b.ts)).toEqual([IST('2026-12-01T09:30:00').getTime(), IST('2026-12-01T09:45:00').getTime()]);
+      expect(bars[1]).toEqual({ ts: IST('2026-12-01T09:45:00').getTime(), open: 101, high: 106, low: 96, close: 101 });
+    });
+
+    it('at exactly 10:15:00 IST the 10:00 bucket is closed and kept', async () => {
+      const p = prismaMock();
+      p.$queryRaw.mockResolvedValueOnce([bucketRow('10:00', 102)]);
+      const bars = await new TradePlanRepository(p as never).closed15mBars('NSE', '26000', IST('2026-12-01T09:15:00'), IST('2026-12-01T10:15:00'));
+      expect(bars).toHaveLength(1);
+    });
+
+    it("SQL includes the session (dated analysis) filter for 'NSE', bounded [from, now)", async () => {
+      const p = prismaMock();
+      const from = IST('2026-12-01T09:15:00');
+      const now = IST('2026-12-01T10:14:50');
+      await new TradePlanRepository(p as never).closed15mBars('NSE', '26000', from, now);
+      const q = capturedSql(p.$queryRaw.mock.calls as unknown as unknown[][]);
+      const f = analysisMinuteFilter('NSE');
+      expect(q.text).toMatch(/FROM "candles_1m"/);
+      expect(q.text).toMatch(/date_bin\('15 minutes'/);
+      expect(q.text.replace(/\$\d+/g, '?')).toContain(f.sql);
+      expect(q.values.join('|')).toContain(f.values.join('|'));
+      expect(q.values).toContain('NSE');
+      expect(q.values).toContain('26000');
+      expect(q.values).toContain(from.toISOString());
+      expect(q.values).toContain(now.toISOString());
+      expect(q.text).toMatch(/ts < \$\d+::timestamptz/);
+    });
+
+    it('MCX uses its own session filter (no NSE auction cut)', async () => {
+      const p = prismaMock();
+      await new TradePlanRepository(p as never).closed15mBars('MCX', '1234', IST('2026-12-01T09:00:00'), IST('2026-12-01T20:00:00'));
+      const q = capturedSql(p.$queryRaw.mock.calls as unknown as unknown[][]);
+      const f = analysisMinuteFilter('MCX');
+      expect(q.text.replace(/\$\d+/g, '?')).toContain(f.sql);
+      expect(q.values).toContain('09:00');
+      expect(q.values).toContain('23:55');
+    });
+  });
+
+  describe('facts', () => {
+    const now = IST('2026-12-01T11:00:00');
+
+    it('counts 2 live + 1 paper re-entries today and ignores a FAILED order and yesterday’s leg', async () => {
+      const p = prismaMock();
+      p.tradePlan.findUnique.mockResolvedValueOnce(dbPlan({ reEntriesUsed: 1 }));
+      p.signalOrder.findMany.mockResolvedValueOnce([
+        { status: 'FILLED', createdAt: IST('2026-12-01T09:40:00') },
+        { status: 'PLACED', createdAt: IST('2026-12-01T10:40:00') },
+        { status: 'FAILED', createdAt: IST('2026-12-01T10:41:00') },
+      ]);
+      // REENTRY legs (both modes, opened or closed today): planId resolves to the user via tradePlan.findMany.
+      p.tradePlanLeg.findMany
+        .mockResolvedValueOnce([
+          { id: 'l1', planId: 'p1', kind: 'REENTRY', mode: 'PAPER', at: IST('2026-12-01T10:00:00'), closedAt: IST('2026-12-01T10:30:00'), pnl: -500 },
+          { id: 'l2', planId: 'p1', kind: 'REENTRY', mode: 'PAPER', at: IST('2026-11-30T14:00:00'), closedAt: IST('2026-11-30T14:30:00'), pnl: -700 },
+          { id: 'l3', planId: 'p1', kind: 'REENTRY', mode: 'LIVE', at: IST('2026-12-01T09:41:00'), closedAt: IST('2026-12-01T09:55:00'), pnl: -300 },
+          { id: 'l4', planId: 'pOther', kind: 'REENTRY', mode: 'PAPER', at: IST('2026-12-01T09:50:00'), closedAt: null, pnl: null },
+        ])
+        // open entry-side legs of this plan (avg entry on the underlying)
+        .mockResolvedValueOnce([
+          { id: 'e1', kind: 'ENTRY', lots: 1, underlyingPrice: 24600, closedAt: null },
+        ]);
+      p.tradePlan.findMany.mockResolvedValueOnce([{ id: 'p1' }]);
+      const f = await new TradePlanRepository(p as never).facts('p1', 'owner', now);
+      expect(f).not.toBeNull();
+      expect(f!.reentriesToday).toBe(3);
+      expect(f!.reentryLossesToday).toBe(2);
+      expect(f!.ownerRestingOrder).toBeNull();
+      expect(f!.reEntriesUsed).toBe(1);
+      expect(f!.currentSlUnderlying).toBe(24500);
+      expect(f!.avgEntryUnderlying).toBe(24600);
+      const so = (p.signalOrder.findMany.mock.calls[0] as unknown as [{ where: Record<string, unknown> }])[0].where;
+      expect(so).toEqual({
+        userId: 'owner',
+        planIntent: 'REENTRY',
+        createdAt: { gte: IST('2026-12-01T00:00:00') },
+        status: { notIn: ['FAILED', 'REJECTED', 'CANCELLED'] },
+      });
+    });
+
+    it('another user’s plan or a missing plan → null', async () => {
+      const p = prismaMock();
+      p.tradePlan.findUnique.mockResolvedValueOnce(dbPlan({ userId: 'someone' }));
+      expect(await new TradePlanRepository(p as never).facts('p1', 'owner', now)).toBeNull();
+      expect(await new TradePlanRepository(p as never).facts('nope', 'owner', now)).toBeNull();
+    });
+  });
+
+  it('heartbeat upserts on (kind, subject_id)', async () => {
+    const p = prismaMock();
+    await new TradePlanRepository(p as never).heartbeat('trade-agent', 'p1', 'RUNNING', 'boom');
+    const arg = (p.agentInstance.upsert.mock.calls[0] as unknown as [
+      { where: unknown; create: Record<string, unknown>; update: Record<string, unknown> },
+    ])[0];
+    expect(arg.where).toEqual({ kind_subjectId: { kind: 'trade-agent', subjectId: 'p1' } });
+    expect(arg.create).toMatchObject({ kind: 'trade-agent', subjectId: 'p1', status: 'RUNNING', lastError: 'boom' });
+    expect(typeof arg.create.id).toBe('string');
+    expect(arg.create.startedAt).toBeInstanceOf(Date);
+    expect(arg.update).toMatchObject({ status: 'RUNNING', lastError: 'boom' });
+    expect(arg.update.heartbeatAt).toBeInstanceOf(Date);
+    expect(arg.update).not.toHaveProperty('startedAt');
+  });
+
+  it('heartbeat without an error leaves last_error untouched on update', async () => {
+    const p = prismaMock();
+    await new TradePlanRepository(p as never).heartbeat('supreme', 'owner', 'IDLE');
+    const arg = (p.agentInstance.upsert.mock.calls[0] as unknown as [{ update: Record<string, unknown> }])[0];
+    expect(arg.update).not.toHaveProperty('lastError');
+  });
+
+  describe('bar_ts epoch-ms ⇄ TIMESTAMPTZ', () => {
+    it('event barTs round-trips: written as a Date, read back as the same epoch ms', async () => {
+      const p = prismaMock();
+      const repo = new TradePlanRepository(p as never);
+      const barTs = IST('2026-12-01T10:00:00').getTime();
+      await repo.appendEvent({ planId: 'p1', at: IST('2026-12-01T10:15:02'), actor: 'code', kind: 'WAIT_MET', payload: { x: 1 }, barTs, version: 3 });
+      const data = (p.tradePlanEvent.create.mock.calls[0] as unknown as [{ data: Record<string, unknown> }])[0].data;
+      expect(data.barTs).toBeInstanceOf(Date);
+      expect((data.barTs as Date).getTime()).toBe(barTs);
+      p.tradePlanEvent.findMany.mockResolvedValueOnce([{ ...data }]);
+      const [ev] = await repo.events('p1', 10);
+      expect(ev.barTs).toBe(barTs);
+      expect(ev.payload).toEqual({ x: 1 });
+    });
+
+    it('a null event barTs stays null', async () => {
+      const p = prismaMock();
+      const repo = new TradePlanRepository(p as never);
+      await repo.appendEvent({ planId: 'p1', at: new Date(), actor: 'owner', kind: 'REPORT', payload: { text: 'x' }, barTs: null, version: 1 });
+      const data = (p.tradePlanEvent.create.mock.calls[0] as unknown as [{ data: Record<string, unknown> }])[0].data;
+      expect(data.barTs).toBeNull();
+    });
+
+    it('decision barTs round-trips through recordDecision / decisionsOn', async () => {
+      const p = prismaMock();
+      const repo = new TradePlanRepository(p as never);
+      const barTs = IST('2026-12-01T10:00:00').getTime();
+      const id = await repo.recordDecision({
+        planId: 'p1', userId: 'owner', at: IST('2026-12-01T10:15:05'), barTs, action: 'HOLD', mode: 'shadow', underlying: 'NIFTY',
+        direction: 'LONG', underlyingPrice: 24610, payload: { a: 1 }, applied: false, applyNote: null, legacy: null, latencyMs: 900,
+      });
+      const data = (p.tradePlanDecision.create.mock.calls[0] as unknown as [{ data: Record<string, unknown> }])[0].data;
+      expect(data.id).toBe(id);
+      expect((data.barTs as Date).getTime()).toBe(barTs);
+      p.tradePlanDecision.findMany.mockResolvedValueOnce([{ ...data, grade: null, gradedAt: null }]);
+      const [d] = await repo.decisionsOn('2026-12-01');
+      expect(d.barTs).toBe(barTs);
+      const where = (p.tradePlanDecision.findMany.mock.calls[0] as unknown as [{ where: Record<string, unknown> }])[0].where;
+      expect(where).toEqual({ at: { gte: IST('2026-12-01T00:00:00'), lt: IST('2026-12-02T00:00:00') } });
+    });
+  });
+
+  it('reportsSince reads REPORT events of the user’s plans via a join, newest first', async () => {
+    const p = prismaMock();
+    const at = IST('2026-12-01T10:20:00');
+    p.$queryRaw.mockResolvedValueOnce([{ id: 'e1', plan_id: 'p1', at, actor: 'trade-agent', kind: 'REPORT', payload: { text: 'hi' }, bar_ts: null, version: 2 }]);
+    const since = IST('2026-12-01T08:00:00');
+    const rows = await new TradePlanRepository(p as never).reportsSince('owner', since, 20);
+    expect(rows).toEqual([{ id: 'e1', planId: 'p1', at, actor: 'trade-agent', kind: 'REPORT', payload: { text: 'hi' }, barTs: null, version: 2 }]);
+    const q = capturedSql(p.$queryRaw.mock.calls as unknown as unknown[][]);
+    expect(q.text).toMatch(/JOIN "trade_plans"/);
+    expect(q.text).toMatch(/ORDER BY e\.at DESC/);
+    expect(q.values).toEqual(expect.arrayContaining(['owner', 'REPORT', since, 20]));
+  });
+
+  it('openLegs: entry-side legs of the plan with no close, oldest first', async () => {
+    const p = prismaMock();
+    await new TradePlanRepository(p as never).openLegs('p1');
+    const arg = (p.tradePlanLeg.findMany.mock.calls[0] as unknown as [{ where: unknown; orderBy: unknown }])[0];
+    expect(arg.where).toEqual({ planId: 'p1', closedAt: null, kind: { in: ['ENTRY', 'ADD', 'REENTRY'] } });
+    expect(arg.orderBy).toEqual({ at: 'asc' });
+  });
+
+  it('nonTerminal / active / activeOnUnderlying exclude DONE and CANCELLED', async () => {
+    const p = prismaMock();
+    const repo = new TradePlanRepository(p as never);
+    await repo.nonTerminal();
+    await repo.active('owner');
+    await repo.activeOnUnderlying('owner', 'nifty');
+    const wheres = (p.tradePlan.findMany.mock.calls as unknown as Array<[{ where: Record<string, unknown> }]>).map((c) => c[0].where);
+    expect(wheres).toEqual([
+      { status: { notIn: ['DONE', 'CANCELLED'] } },
+      { userId: 'owner', status: { notIn: ['DONE', 'CANCELLED'] } },
+      { userId: 'owner', underlying: 'NIFTY', status: { notIn: ['DONE', 'CANCELLED'] } },
+    ]);
+  });
+
+  it('nearestFuture: the same master query as the signal trader (nearest active FUT on NFO/BFO/MCX)', async () => {
+    const p = prismaMock();
+    p.instrument.findFirst.mockResolvedValueOnce({ id: 'i1', symbol: 'NIFTY30DEC26FUT', exchange: 'NFO', token: '555' });
+    const from = IST('2026-12-01T00:00:00');
+    const r = await new TradePlanRepository(p as never).nearestFuture('nifty', from);
+    expect(r).toEqual({ exchange: 'NFO', token: '555', symbol: 'NIFTY30DEC26FUT' });
+    const arg = (p.instrument.findFirst.mock.calls[0] as unknown as [{ where: unknown; orderBy: unknown }])[0];
+    expect(arg.where).toEqual({
+      name: 'NIFTY', exchange: { in: ['NFO', 'BFO', 'MCX'] }, optionType: null, symbol: { endsWith: 'FUT' }, isActive: true, expiry: { gte: from },
+    });
+    expect(arg.orderBy).toEqual({ expiry: 'asc' });
+  });
+});

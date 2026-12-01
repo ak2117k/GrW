@@ -70,6 +70,11 @@ export interface AgentInstanceRow {
 
 type Row = Record<string, unknown>;
 
+/** A 15m bucket counts as closed only this long after its end (hub-engine TICK_GRACE_MS 2 s + TICK_FLUSH_MS 5 s, with margin). */
+export const SETTLE_MS = 15_000;
+/** Open of a bucket's 14th (last) minute, relative to the bucket open. */
+const LAST_MINUTE_OFFSET_MS = 14 * 60_000;
+
 const NOT_TERMINAL = { notIn: [...TERMINAL_PLAN_STATUSES] as string[] };
 /** Order rows that never became a re-entry (the order gate counts every other status, pending included). */
 const DEAD_ORDER_STATUSES = ['FAILED', 'REJECTED', 'CANCELLED'];
@@ -281,7 +286,11 @@ export class TradePlanRepository implements PlanGateReader {
 
   /** The plan's newest `limit` events, newest first. */
   async events(planId: string, limit: number): Promise<PlanEventRow[]> {
-    const rows = await this.prisma.tradePlanEvent.findMany({ where: { planId }, orderBy: { at: 'desc' }, take: limit });
+    const rows = await this.prisma.tradePlanEvent.findMany({
+      where: { planId },
+      orderBy: [{ at: 'desc' }, { version: 'desc' }, { id: 'desc' }],
+      take: limit,
+    });
     return rows.map((r) => toEvent(r as unknown as Row));
   }
 
@@ -455,23 +464,30 @@ export class TradePlanRepository implements PlanGateReader {
    * CLOSED 15m bars of a line from candles_1m, oldest first: the SignalTraderRepository.hub15mBars roll-up (epoch
    * 15-minute buckets = IST quarter-hours) restricted to minutes in [from, now) and to the venue's ANALYSIS window
    * (analysisMinuteFilter: NSE family ends at the dated closing-auction cut, MCX its session), keeping only buckets
-   * whose end (open + 15 min) is ≤ now — never the forming bar.
+   * that are settled — never the forming bar. A bucket is closed only when (a) its end + SETTLE_MS ≤ now (the hub
+   * writes a minute's row 2–7 s after it ends: TICK_GRACE_MS + TICK_FLUSH_MS) and (b) its newest minute is the 14th
+   * (open + 14 min). `from` is floored to its 15m boundary so the first bucket is never partial.
    */
   async closed15mBars(exchange: string, token: string, from: Date, now: Date): Promise<Bar15[]> {
+    const fromBucket = new Date(Math.floor(from.getTime() / BAR_MS) * BAR_MS);
     const rows = await this.prisma.$queryRaw<Row[]>`
       SELECT date_bin('15 minutes', ts, TIMESTAMPTZ '1970-01-01 00:00:00+00') AS b,
              (array_agg(open ORDER BY ts))[1] AS open, max(high) AS high, min(low) AS low,
-             (array_agg(close ORDER BY ts DESC))[1] AS close
+             (array_agg(close ORDER BY ts DESC))[1] AS close, max(ts) AS last
       FROM "candles_1m"
       WHERE exchange = ${exchange} AND token = ${token}
-        AND ts >= ${from.toISOString()}::timestamptz AND ts < ${now.toISOString()}::timestamptz
+        AND ts >= ${fromBucket.toISOString()}::timestamptz AND ts < ${now.toISOString()}::timestamptz
         AND low > 0 AND high >= low${analysisMinuteFilter(exchange)}
       GROUP BY b
       ORDER BY b`;
     const cutoff = now.getTime();
     return rows
-      .map((r) => ({ ts: (r.b as Date).getTime(), open: num(r.open) ?? 0, high: num(r.high) ?? 0, low: num(r.low) ?? 0, close: num(r.close) ?? 0 }))
-      .filter((b) => b.ts + BAR_MS <= cutoff);
+      .filter((r) => {
+        const b = (r.b as Date).getTime();
+        const last = r.last instanceof Date ? r.last.getTime() : null;
+        return b + BAR_MS + SETTLE_MS <= cutoff && last === b + LAST_MINUTE_OFFSET_MS;
+      })
+      .map((r) => ({ ts: (r.b as Date).getTime(), open: num(r.open) ?? 0, high: num(r.high) ?? 0, low: num(r.low) ?? 0, close: num(r.close) ?? 0 }));
   }
 
   private planCreateData(p: NewPlan): Prisma.TradePlanCreateInput {

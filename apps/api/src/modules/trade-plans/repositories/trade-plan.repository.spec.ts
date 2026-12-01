@@ -1,5 +1,5 @@
 import { Prisma } from '@prisma/client';
-import { TradePlanRepository } from './trade-plan.repository';
+import { SETTLE_MS, TradePlanRepository } from './trade-plan.repository';
 import { capturedSql } from '../../market-hub/testing/captured-sql';
 import { analysisMinuteFilter } from '../../market-hub/candles/session-sql';
 import type { NewPlan, PlanBody } from '../domain/plan.types';
@@ -138,7 +138,43 @@ describe('TradePlanRepository', () => {
   });
 
   describe('closed15mBars', () => {
-    const bucketRow = (istHm: string, c: number) => ({ b: IST(`2026-12-01T${istHm}:00`), open: c, high: c + 5, low: c - 5, close: c });
+    const bucketRow = (istHm: string, c: number, lastMin = 14) => {
+      const b = IST(`2026-12-01T${istHm}:00`);
+      return { b, last: new Date(b.getTime() + lastMin * 60_000), open: c, high: c + 5, low: c - 5, close: c };
+    };
+
+    it('SETTLE_MS is 15 s', () => {
+      expect(SETTLE_MS).toBe(15_000);
+    });
+
+    it('at 10:15:03 IST the 10:00 bucket is dropped (the hub may still be flushing its 10:14 minute)', async () => {
+      const p = prismaMock();
+      p.$queryRaw.mockResolvedValueOnce([bucketRow('09:45', 101), bucketRow('10:00', 102)]);
+      const bars = await new TradePlanRepository(p as never).closed15mBars('NSE', '26000', IST('2026-12-01T09:15:00'), IST('2026-12-01T10:15:03'));
+      expect(bars.map((b) => b.ts)).toEqual([IST('2026-12-01T09:45:00').getTime()]);
+    });
+
+    it('at 10:15:16 IST with the 10:14 minute present the 10:00 bucket is kept', async () => {
+      const p = prismaMock();
+      p.$queryRaw.mockResolvedValueOnce([bucketRow('10:00', 102)]);
+      const bars = await new TradePlanRepository(p as never).closed15mBars('NSE', '26000', IST('2026-12-01T09:15:00'), IST('2026-12-01T10:15:16'));
+      expect(bars.map((b) => b.ts)).toEqual([IST('2026-12-01T10:00:00').getTime()]);
+    });
+
+    it('a bucket missing its 14th minute is not closed (dropped)', async () => {
+      const p = prismaMock();
+      p.$queryRaw.mockResolvedValueOnce([bucketRow('09:45', 101), bucketRow('10:00', 102, 13)]);
+      const bars = await new TradePlanRepository(p as never).closed15mBars('NSE', '26000', IST('2026-12-01T09:15:00'), IST('2026-12-01T10:30:00'));
+      expect(bars.map((b) => b.ts)).toEqual([IST('2026-12-01T09:45:00').getTime()]);
+    });
+
+    it('`from` is floored to its 15m boundary', async () => {
+      const p = prismaMock();
+      await new TradePlanRepository(p as never).closed15mBars('NSE', '26000', IST('2026-12-01T09:22:31'), IST('2026-12-01T10:30:00'));
+      const q = capturedSql(p.$queryRaw.mock.calls as unknown as unknown[][]);
+      expect(q.values).toContain(IST('2026-12-01T09:15:00').toISOString());
+      expect(q.text).toMatch(/max\(ts\) AS last/);
+    });
 
     it('at 10:14:50 IST drops the 10:00 bucket (end 10:15 > now)', async () => {
       const p = prismaMock();
@@ -147,13 +183,6 @@ describe('TradePlanRepository', () => {
       const bars = await new TradePlanRepository(p as never).closed15mBars('NSE', '26000', IST('2026-12-01T09:15:00'), now);
       expect(bars.map((b) => b.ts)).toEqual([IST('2026-12-01T09:30:00').getTime(), IST('2026-12-01T09:45:00').getTime()]);
       expect(bars[1]).toEqual({ ts: IST('2026-12-01T09:45:00').getTime(), open: 101, high: 106, low: 96, close: 101 });
-    });
-
-    it('at exactly 10:15:00 IST the 10:00 bucket is closed and kept', async () => {
-      const p = prismaMock();
-      p.$queryRaw.mockResolvedValueOnce([bucketRow('10:00', 102)]);
-      const bars = await new TradePlanRepository(p as never).closed15mBars('NSE', '26000', IST('2026-12-01T09:15:00'), IST('2026-12-01T10:15:00'));
-      expect(bars).toHaveLength(1);
     });
 
     it("SQL includes the session (dated analysis) filter for 'NSE', bounded [from, now)", async () => {
@@ -269,6 +298,9 @@ describe('TradePlanRepository', () => {
       const [ev] = await repo.events('p1', 10);
       expect(ev.barTs).toBe(barTs);
       expect(ev.payload).toEqual({ x: 1 });
+      const ord = (p.tradePlanEvent.findMany.mock.calls[0] as unknown as [{ orderBy: unknown; take: number }])[0];
+      expect(ord.orderBy).toEqual([{ at: 'desc' }, { version: 'desc' }, { id: 'desc' }]);
+      expect(ord.take).toBe(10);
     });
 
     it('a null event barTs stays null', async () => {

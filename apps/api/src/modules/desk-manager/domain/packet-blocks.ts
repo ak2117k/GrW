@@ -19,6 +19,14 @@ export const RECENT_EXIT_WINDOW_MS = 90 * 60_000;
 export const BUSY_PROPOSAL_MS = 30 * 60_000;
 /** Today's decisions in the memory block. */
 export const MEMORY_DECISIONS_CAP = 30;
+/** Today's WATCH notes in memory.watches (TRADE_PLANS shadow / on), newest first. */
+export const WATCH_MEMORY_CAP = 20;
+/** Plan views in the plans block (max live plans per user is 8); a plan holding a tracker is never cut. */
+export const PLAN_VIEWS_CAP = 12;
+/** Agent reports in the plans block, newest first; each report's text is cut to TEXT_CAP (untrusted model text = data). */
+export const PLAN_REPORTS_CAP = 10;
+/** Open ops incidents in health.incidents; each note cut to TEXT_CAP. */
+export const OPS_INCIDENTS_CAP = 10;
 /** Level-book levels per underlying, nearest the price first. */
 export const LEVELS_PER_INSTRUMENT = 6;
 /** Free text (judge summaries, reasons) is cut to this many characters. */

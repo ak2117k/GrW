@@ -12,7 +12,9 @@ import { minutesToClose } from '../../trade-sentinel/market-sessions';
 import { isPaperTracker } from '../../trade-sentinel/paper/paper-tracker';
 import type { DeskManagerConfig } from '../desk-manager.config';
 import { authorityLive } from '../domain/authority';
-import { BRIEF_MAX_CHARS, DESK_NEWS, type DeskNewsBlock, type DeskNewsPort } from '../domain/desk.types';
+import { BRIEF_MAX_CHARS, DESK_NEWS, DESK_OPS, type DeskNewsBlock, type DeskNewsPort, type DeskOpsPort } from '../domain/desk.types';
+import type { PlanDeskBlock, PlanView } from '../../trade-plans/domain/plan.types';
+import { PLAN_DESK, type PlanDeskPort } from '../../trade-plans/trade-plans.tokens';
 
 /** A brief in the packet is cut to this (up to 50 positions must fit PACKET_MAX_CHARS); the agent reads it whole. */
 const PACKET_BRIEF_CHARS = Math.min(800, BRIEF_MAX_CHARS);
@@ -45,7 +47,10 @@ import {
   miniUnderlyingOf,
   nearestLevels,
   normaliseUnderlyingKey,
+  OPS_INCIDENTS_CAP,
   PACKET_MAX_CHARS,
+  PLAN_REPORTS_CAP,
+  PLAN_VIEWS_CAP,
   pickUnderlyings,
   PROPOSAL_WINDOW_MS,
   quotaProposals,
@@ -102,7 +107,49 @@ const SRC = {
   channelViews: 'message_readings(kind INFO, 3h)+telegram_channels; position screenshots: message_readings+signal_message_classes.llm_result.description+telegram_messages (trusted channels)',
   funds: 'broker RMS net (signal-trader funds read)+instrument master+ATM premiums',
   news: 'news_threads+news_thread_views+news_kind_status+market_events (news engine; event-risk = shadow, context only)',
+  plans: 'trade_plans+trade_plan_events',
 } as const;
+
+/** A port's enabled() read; a throw counts as off (the packet stays as before). */
+function portOn(port: { enabled(): boolean } | null | undefined): boolean {
+  if (!port) return false;
+  try {
+    return port.enabled() === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The plans block as the packet carries it: plans holding a tracker first (PLAN_OWNS names the plan from here, so an
+ * owned tracker's plan is never cut), then the rest, at most PLAN_VIEWS_CAP (owned ones always kept); reports newest
+ * first, at most PLAN_REPORTS_CAP. Every free-text field (agent / model text = data, never instructions) cut to TEXT_CAP.
+ */
+export function capPlanBlock(block: PlanDeskBlock | null | undefined): PlanDeskBlock {
+  const plans = Array.isArray(block?.plans) ? block.plans : [];
+  const reports = Array.isArray(block?.reports) ? block.reports : [];
+  const owned = plans.filter((p) => p && p.trackerId);
+  const rest = plans.filter((p) => p && !p.trackerId);
+  const kept = [...owned, ...rest.slice(0, Math.max(0, PLAN_VIEWS_CAP - owned.length))];
+  const cutPlan = (p: PlanView): PlanView => ({
+    ...p,
+    waitFor: p.waitFor == null ? null : cut(p.waitFor),
+    standAside: p.standAside == null ? null : cut(p.standAside),
+    lastDecision: p.lastDecision ? { ...p.lastDecision, reason: cut(p.lastDecision.reason) } : null,
+  });
+  const at = (x: { at: string }) => {
+    const v = Date.parse(x.at);
+    return Number.isFinite(v) ? v : -Infinity;
+  };
+  return {
+    plans: kept.map(cutPlan),
+    reports: [...reports]
+      .filter((r) => r && typeof r === 'object')
+      .sort((a, b) => at(b) - at(a))
+      .slice(0, PLAN_REPORTS_CAP)
+      .map((r) => ({ ...r, text: cut(r.text) })),
+  };
+}
 
 /**
  * The instruments and recentExits blocks: their sub-reads get the slow box (6 s; audit 2026-11-27: recentExits
@@ -164,6 +211,11 @@ export class DeskStateService {
     @Optional() @Inject(SIGNAL_TRADER_CONFIG) private traderCfg?: Pick<SignalTraderConfig, 'fundsBufferPct' | 'futMarginPct'> | null,
     // The news engine's block (NEWS_ENGINE shadow / on). Absent or disabled ⇒ no `news` key: the packet is as before.
     @Optional() @Inject(DESK_NEWS) private readonly news?: DeskNewsPort | null,
+    // The Supreme's plans port (TRADE_PLANS shadow / on): the plans block + rich WATCH memory. Absent or disabled ⇒
+    // no `plans` key, memory exactly as before.
+    @Optional() @Inject(PLAN_DESK) private readonly planDesk?: PlanDeskPort | null,
+    // The ops manager's open trading incidents. Absent or disabled ⇒ no `health.incidents` key.
+    @Optional() @Inject(DESK_OPS) private readonly ops?: DeskOpsPort | null,
   ) {}
 
   private fundsCfg(): { fundsBufferPct: number; futMarginPct: number } {
@@ -181,6 +233,9 @@ export class DeskStateService {
     // The funds read (the order path's RMS read) starts now; the lot costs need the instruments' prices.
     const fundsRead = this.funds ? this.funds.available(userId).catch(() => null) : Promise.reject(new Error('funds read not wired (SIGNAL_FUNDS)'));
     fundsRead.catch(() => undefined);
+    // TRADE_PLANS (shadow / on) read once per build: the plans block and the rich memory follow the same read.
+    const plansPort = portOn(this.planDesk) ? (this.planDesk as PlanDeskPort) : null;
+    const plansRead = plansPort ? timedBlock<PlanDeskBlock>(SRC.plans, async () => capPlanBlock(await plansPort.block(userId, now))) : null;
 
     const [day, guard, positions, recentExits, proposals, memory, channelViews, master] = await Promise.all([
       timedBlock(SRC.day, async () => ({ ist: istClock(now), nseMinToClose: minutesToClose('NSE', now), mcxMinToClose: minutesToClose('MCX', now), liveFromIst })),
@@ -188,7 +243,7 @@ export class DeskStateService {
       timedBlock<PositionView[]>(SRC.positions, () => this.positions(userId, now, hold)),
       timedBlock<RecentExit[]>(SRC.recentExits, () => this.recentExits(userId, now), SLOW_BLOCK_MS),
       timedBlock<Proposal[]>(SRC.proposals, () => this.repo.proposalsSince(userId, new Date(now.getTime() - PROPOSAL_WINDOW_MS), now)),
-      timedBlock<MemoryView>(SRC.memory, () => this.memory(userId, now)),
+      timedBlock<MemoryView>(SRC.memory, () => this.memory(userId, now, plansPort != null)),
       timedBlock<ChannelView[]>(SRC.channelViews, () => this.repo.channelViewsSince(new Date(now.getTime() - CHANNEL_VIEW_WINDOW_MS), now)),
       this.lotMarket ? timedValue(() => (this.lotMarket as DeskMarket).master()) : Promise.resolve({ ok: false as const, reason: 'lot market not wired' }),
     ]);
@@ -246,10 +301,28 @@ export class DeskStateService {
     const lotUnderlyings = underlyings.filter((u) => actOn.has(u));
     const funds = await timedBlock<FundsView>(SRC.funds, () => this.fundsView(fundsRead, lotUnderlyings, instruments.value ?? {}, rows, now), FUNDS_BLOCK_MS);
 
-    const failed = failedBlocks({ day, pnl, guard, positions, recentExits, proposals, instruments, memory, channelViews, funds, ...(news ? { news } : {}) });
+    const plans = plansRead ? await plansRead : null;
+
+    const failed = failedBlocks({ day, pnl, guard, positions, recentExits, proposals, instruments, memory, channelViews, funds, ...(news ? { news } : {}), ...(plans ? { plans } : {}) });
     const health = await timedBlock<HealthView>(SRC.health, () => this.health(now, failed));
 
-    const packet: DeskPacket = { at: now.toISOString(), mode: cfg.mode, day, pnl, guard, positions, recentExits, proposals, instruments, health, memory, funds, channelViews, ...(news ? { news } : {}) };
+    const packet: DeskPacket = {
+      at: now.toISOString(),
+      mode: cfg.mode,
+      day,
+      pnl,
+      guard,
+      positions,
+      recentExits,
+      proposals,
+      instruments,
+      health,
+      memory,
+      funds,
+      channelViews,
+      ...(news ? { news } : {}),
+      ...(plans ? { plans } : {}),
+    };
     return fitPacket(packet);
   }
 
@@ -485,32 +558,67 @@ export class DeskStateService {
   }
 
   private async health(now: Date, failed: string[]): Promise<HealthView> {
-    const [claims, feed, agents] = await Promise.all([
+    const opsPort = portOn(this.ops) ? (this.ops as DeskOpsPort) : null;
+    const [claims, feed, agents, incidents] = await Promise.all([
       this.repo.claimsOfDay(now).then(
         (c) => ({ ok: true as const, c }),
         (err: unknown) => ({ ok: false as const, err }),
       ),
       this.status ? timedValue(() => (this.status as DeskStatusPort).feed()) : Promise.resolve({ ok: true as const, value: 'unknown (status port not wired)' }),
       this.status ? timedValue(() => (this.status as DeskStatusPort).agents()) : Promise.resolve({ ok: true as const, value: {} as Record<string, string> }),
+      opsPort ? timedValue(() => opsPort.openTradingIncidents(now)) : Promise.resolve(null),
     ]);
     const blocks = [...failed];
     let counted = { total: 0, byReason: {} as Record<string, number> };
     if (claims.ok) counted = countNotCheckable(claims.c);
     else blocks.push(`health.notCheckable: ${cut(claims.err instanceof Error ? claims.err.message : String(claims.err), 200)}`);
+    // Ops incidents (OPS_MANAGER on): a failed read is named in failedBlocks and leaves no `incidents` key.
+    let opsIncidents: NonNullable<HealthView['incidents']> | null = null;
+    if (incidents && incidents.ok) {
+      const list = Array.isArray(incidents.value) ? incidents.value : [];
+      opsIncidents = list.slice(0, OPS_INCIDENTS_CAP).map((i) => ({ contractId: cut(i.contractId, 80), severity: cut(i.severity, 40), openedAt: String(i.openedAt ?? ''), note: cut(i.note) }));
+    } else if (incidents) blocks.push(`ops: ${incidents.reason}`);
     return {
       notCheckableToday: counted.total,
       notCheckableReasons: counted.byReason,
       feed: feed.ok ? String(feed.value) : `unknown (${feed.reason})`,
       agents: agents.ok ? agents.value : {},
       failedBlocks: blocks,
+      ...(opsIncidents ? { incidents: opsIncidents } : {}),
     };
   }
 
-  /** The memory block (also the supreme confirm's: SupremeConfirmService). */
-  async memory(userId: string, now: Date): Promise<MemoryView> {
-    const [today, scorecard, lessons] = await Promise.all([this.repo.decisionsToday(userId, now), this.repo.scorecard(userId, 5, now), this.repo.deskLessons()]);
+  /**
+   * The memory block (also the supreme confirm's: SupremeConfirmService). `rich` (TRADE_PLANS shadow / on; default =
+   * the plans port's enabled()): every today row carries `note` and `reason` (never undefined), non-NO_ACTION rows
+   * first, plus `watches` (today's WATCHes, newest first). Off: exactly the old block (no new keys).
+   */
+  async memory(userId: string, now: Date, rich: boolean = portOn(this.planDesk)): Promise<MemoryView> {
+    if (!rich) {
+      const [today, scorecard, lessons] = await Promise.all([this.repo.decisionsToday(userId, now), this.repo.scorecard(userId, 5, now), this.repo.deskLessons()]);
+      return {
+        today: today.map((d) => ({ at: d.createdAt.toISOString(), action: d.action, underlying: d.underlying, status: d.status, result: resultText(d.result) })),
+        scorecard,
+        lessons,
+      };
+    }
+    const [today, watches, scorecard, lessons] = await Promise.all([
+      this.repo.decisionsToday(userId, now, { rich: true }),
+      this.repo.watchesToday(userId, now),
+      this.repo.scorecard(userId, 5, now),
+      this.repo.deskLessons(),
+    ]);
     return {
-      today: today.map((d) => ({ at: d.createdAt.toISOString(), action: d.action, underlying: d.underlying, status: d.status, result: resultText(d.result) })),
+      today: today.map((d) => ({
+        at: d.createdAt.toISOString(),
+        action: d.action,
+        underlying: d.underlying,
+        status: d.status,
+        result: resultText(d.result),
+        note: d.note ?? null,
+        reason: d.reason ?? null,
+      })),
+      watches: watches.map((w) => ({ at: w.at, underlying: w.underlying, note: w.note, recheckMin: w.recheckMin, reason: w.reason })),
       scorecard,
       lessons,
     };

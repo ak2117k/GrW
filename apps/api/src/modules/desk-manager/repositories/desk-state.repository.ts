@@ -14,6 +14,7 @@ import {
   TEXT_CAP,
   timedValue,
   underlyingFromSymbol,
+  WATCH_MEMORY_CAP,
 } from '../domain/packet-blocks';
 import { positionOpenPnl } from '../domain/pnl-path';
 import { DESK_MANAGER_TAG, DESK_NEWS, NEWS_LEAD_TAG, type ChannelView, type DeskNewsPort, type Proposal, type Scorecard, type TradeOrigin } from '../domain/desk.types';
@@ -145,6 +146,27 @@ export interface TodayDecisionRow {
   underlying: string | null;
   status: string;
   result: unknown;
+  /** Rich rows only (TRADE_PLANS shadow / on): a WATCH's note (else null) and the decision's reason (null when none). */
+  note?: string | null;
+  reason?: string | null;
+}
+
+/** One WATCH of the day for memory.watches. */
+export interface WatchMemoryRow {
+  at: string;
+  underlying: string;
+  note: string;
+  recheckMin: number;
+  reason: string;
+}
+
+function payloadOf(payload: unknown): Record<string, unknown> {
+  return payload && typeof payload === 'object' && !Array.isArray(payload) ? (payload as Record<string, unknown>) : {};
+}
+
+/** Model free text as data: a trimmed non-empty string cut to TEXT_CAP, else null. */
+function textOrNull(v: unknown): string | null {
+  return typeof v === 'string' && v.trim() ? cut(v.trim(), TEXT_CAP) : null;
 }
 
 /** The grade JSON Task 6 writes on desk_manager_decisions. */
@@ -485,12 +507,51 @@ export class DeskStateRepository {
     return rows.map((r) => r.claims);
   }
 
-  async decisionsToday(userId: string, now: Date): Promise<TodayDecisionRow[]> {
-    return this.prisma.deskManagerDecision.findMany({
-      where: { userId, createdAt: { gte: istMidnight(now) } },
-      select: { createdAt: true, action: true, underlying: true, status: true, result: true },
+  /**
+   * Today's decisions for the memory block. Plain (TRADE_PLANS off): the newest 30, exactly as before. `rich`
+   * (TRADE_PLANS shadow / on): every non-NO_ACTION decision first (newest first), then the newest NO_ACTIONs, total
+   * ≤ MEMORY_DECISIONS_CAP, each with `note` (a WATCH's note, else null) and `reason` (null when none), cut to TEXT_CAP —
+   * 180 NO_ACTIONs can no longer push a "wait for X" WATCH out of the Supreme's memory.
+   */
+  async decisionsToday(userId: string, now: Date, opts: { rich?: boolean } = {}): Promise<TodayDecisionRow[]> {
+    if (!opts.rich) {
+      return this.prisma.deskManagerDecision.findMany({
+        where: { userId, createdAt: { gte: istMidnight(now) } },
+        select: { createdAt: true, action: true, underlying: true, status: true, result: true },
+        orderBy: { createdAt: 'desc' },
+        take: MEMORY_DECISIONS_CAP,
+      });
+    }
+    const since = istMidnight(now);
+    const select = { createdAt: true, action: true, underlying: true, status: true, result: true, payload: true } as const;
+    const [acts, idle] = await Promise.all([
+      this.prisma.deskManagerDecision.findMany({ where: { userId, createdAt: { gte: since }, action: { not: 'NO_ACTION' } }, select, orderBy: { createdAt: 'desc' }, take: MEMORY_DECISIONS_CAP }),
+      this.prisma.deskManagerDecision.findMany({ where: { userId, createdAt: { gte: since }, action: 'NO_ACTION' }, select, orderBy: { createdAt: 'desc' }, take: MEMORY_DECISIONS_CAP }),
+    ]);
+    return [...acts, ...idle].slice(0, MEMORY_DECISIONS_CAP).map(({ payload, ...r }) => {
+      const p = payloadOf(payload);
+      return { ...r, note: r.action === 'WATCH' ? textOrNull(p.note) : null, reason: textOrNull(p.reason) };
+    });
+  }
+
+  /** Every WATCH decision of the IST day (≤ WATCH_MEMORY_CAP), newest first: the Supreme's "wait for X" notes. */
+  async watchesToday(userId: string, now: Date): Promise<WatchMemoryRow[]> {
+    const rows = await this.prisma.deskManagerDecision.findMany({
+      where: { userId, createdAt: { gte: istMidnight(now) }, action: 'WATCH' },
+      select: { createdAt: true, underlying: true, payload: true },
       orderBy: { createdAt: 'desc' },
-      take: MEMORY_DECISIONS_CAP,
+      take: WATCH_MEMORY_CAP,
+    });
+    return rows.map((r) => {
+      const p = payloadOf(r.payload);
+      const recheck = p.recheckMin;
+      return {
+        at: r.createdAt.toISOString(),
+        underlying: String(r.underlying ?? p.underlying ?? '').trim().toUpperCase(),
+        note: textOrNull(p.note) ?? '',
+        recheckMin: typeof recheck === 'number' && Number.isFinite(recheck) ? recheck : 0,
+        reason: textOrNull(p.reason) ?? '',
+      };
     });
   }
 

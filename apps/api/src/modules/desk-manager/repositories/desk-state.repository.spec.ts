@@ -413,3 +413,83 @@ describe('DeskStateRepository news leads (5th proposal source, news engine)', ()
     expect(Date.now() - started).toBeLessThan(2_900);
   });
 });
+
+describe('DeskStateRepository decisions memory (M1 Task 14)', () => {
+  const MIDNIGHT_IST = new Date('2026-11-25T18:30:00Z');
+  const call = (fm: jest.Mock, i: number) => (fm.mock.calls[i] as unknown as [{ where: Record<string, unknown>; select: Record<string, boolean>; orderBy: unknown; take: number }])[0];
+
+  it('decisionsToday without rich: exactly the old query (no payload, newest 30), rows unchanged', async () => {
+    const p = prismaMock();
+    const row = { createdAt: NOW, action: 'WATCH', underlying: 'NIFTY', status: 'RECORDED', result: null };
+    p.deskManagerDecision.findMany.mockResolvedValueOnce([row]);
+    const out = await new DeskStateRepository(p as never).decisionsToday('owner', NOW);
+    expect(out).toEqual([row]);
+    expect(p.deskManagerDecision.findMany).toHaveBeenCalledTimes(1);
+    expect(call(p.deskManagerDecision.findMany, 0)).toEqual({
+      where: { userId: 'owner', createdAt: { gte: MIDNIGHT_IST } },
+      select: { createdAt: true, action: true, underlying: true, status: true, result: true },
+      orderBy: { createdAt: 'desc' },
+      take: 30,
+    });
+  });
+
+  it('decisionsToday rich: non-NO_ACTION first, then the newest NO_ACTIONs, total ≤ 30; note (WATCH only) and reason (cut to TEXT_CAP) on every row', async () => {
+    const p = prismaMock();
+    const at = (m: number) => new Date(NOW.getTime() - m * 60_000);
+    const acts = [
+      { createdAt: at(5), action: 'WATCH', underlying: 'NIFTY', status: 'RECORDED', result: null, payload: { note: 'wait 24600', recheckMin: 15, reason: 'x'.repeat(900) } },
+      { createdAt: at(9), action: 'OPEN', underlying: 'GOLD', status: 'DONE', result: { status: 'DONE' }, payload: { note: 'not a watch', reason: 'breakout' } },
+      { createdAt: at(10), action: 'TIGHTEN', underlying: 'GOLD', status: 'DONE', result: null, payload: {} },
+    ];
+    const idle = Array.from({ length: 30 }, (_, i) => ({ createdAt: at(i), action: 'NO_ACTION', underlying: null, status: 'RECORDED', result: null, payload: { reason: `idle ${i}` } }));
+    p.deskManagerDecision.findMany.mockImplementation((async (q: { where: { action: unknown } }) => (q.where.action === 'NO_ACTION' ? idle : acts)) as never);
+    const out = await new DeskStateRepository(p as never).decisionsToday('owner', NOW, { rich: true });
+    expect(out).toHaveLength(30);
+    expect(out.slice(0, 3).map((r) => r.action)).toEqual(['WATCH', 'OPEN', 'TIGHTEN']);
+    expect(out.slice(3).every((r) => r.action === 'NO_ACTION')).toBe(true);
+    expect(out[3].reason).toBe('idle 0');
+    expect(out[0].note).toBe('wait 24600');
+    expect(out[0].reason?.length).toBe(300);
+    expect(out[1]).toMatchObject({ note: null, reason: 'breakout' });
+    expect(out[2]).toMatchObject({ note: null, reason: null });
+    for (const r of out) {
+      expect(r.reason).not.toBeUndefined();
+      expect(r.note).not.toBeUndefined();
+      expect('payload' in r).toBe(false);
+    }
+    const wheres = p.deskManagerDecision.findMany.mock.calls.map((_, i) => call(p.deskManagerDecision.findMany, i).where);
+    expect(wheres).toEqual(
+      expect.arrayContaining([
+        { userId: 'owner', createdAt: { gte: MIDNIGHT_IST }, action: { not: 'NO_ACTION' } },
+        { userId: 'owner', createdAt: { gte: MIDNIGHT_IST }, action: 'NO_ACTION' },
+      ]),
+    );
+  });
+
+  it('decisionsToday rich: 40 action rows → the newest 30 actions, no NO_ACTION', async () => {
+    const p = prismaMock();
+    const acts = Array.from({ length: 30 }, (_, i) => ({ createdAt: new Date(NOW.getTime() - i * 60_000), action: 'WATCH', underlying: 'NIFTY', status: 'RECORDED', result: null, payload: { note: `n${i}`, reason: `r${i}`, recheckMin: 5 } }));
+    p.deskManagerDecision.findMany.mockImplementation((async (q: { where: { action: unknown } }) => (q.where.action === 'NO_ACTION' ? [{ createdAt: NOW, action: 'NO_ACTION', underlying: null, status: 'RECORDED', result: null, payload: {} }] : acts)) as never);
+    const out = await new DeskStateRepository(p as never).decisionsToday('owner', NOW, { rich: true });
+    expect(out).toHaveLength(30);
+    expect(out.every((r) => r.action === 'WATCH')).toBe(true);
+  });
+
+  it('watchesToday: every WATCH today, newest first, at most 20; note / reason cut; recheckMin from the payload', async () => {
+    const p = prismaMock();
+    p.deskManagerDecision.findMany.mockResolvedValueOnce([
+      { createdAt: NOW, underlying: 'NIFTY', payload: { underlying: 'NIFTY', note: 'n'.repeat(900), recheckMin: 15, reason: 'range top' } },
+      { createdAt: new Date(NOW.getTime() - 60_000), underlying: null, payload: { underlying: 'gold', note: 'retest', recheckMin: '10', reason: null } },
+    ]);
+    const out = await new DeskStateRepository(p as never).watchesToday('owner', NOW);
+    expect(out).toEqual([
+      { at: NOW.toISOString(), underlying: 'NIFTY', note: 'n'.repeat(299) + '…', recheckMin: 15, reason: 'range top' },
+      { at: new Date(NOW.getTime() - 60_000).toISOString(), underlying: 'GOLD', note: 'retest', recheckMin: 0, reason: '' },
+    ]);
+    expect(call(p.deskManagerDecision.findMany, 0)).toMatchObject({
+      where: { userId: 'owner', createdAt: { gte: MIDNIGHT_IST }, action: 'WATCH' },
+      orderBy: { createdAt: 'desc' },
+      take: 20,
+    });
+  });
+});

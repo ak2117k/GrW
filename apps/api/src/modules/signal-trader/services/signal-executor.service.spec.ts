@@ -4,6 +4,7 @@ import { setCoreKillSwitchReader } from '../../trade-core/risk-wall/kill-gate';
 import { parseStoredTrigger } from '../../sentinel-executor/domain/stored-trigger';
 import type { EntryPlan } from '../domain/gate';
 import { SignalExecutorService, type PlaceInput } from './signal-executor.service';
+import { Logger } from '@nestjs/common';
 import { OrderGateService } from './order-gate.service';
 import { SignalTraderRepository } from '../repositories/signal-trader.repository';
 import { parseTradePlansConfig } from '../../trade-plans/trade-plans.config';
@@ -274,8 +275,24 @@ describe('SignalExecutorService', () => {
       expect(await l.svc.place(input)).toMatchObject({ kind: 'PLACED' });
     });
 
-    it('source signal at minutesToClose 20, ORDER_GATE unset → order sent, one order-gate.observe row', async () => {
+    it('flags all unset: a would-block legacy order at 15:10 → sent, no row, no warn (gate off)', async () => {
       at(AT_1510);
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+      const g = gateWith({ tradePlans: '' });
+      const t = make({ gate: g.gate });
+      t.svc.followUp = jest.fn(async () => undefined);
+      expect(await t.svc.place({ ...input, underlying: 'NIFTY', underlyingPrice: 25900 })).toMatchObject({ kind: 'PLACED', brokerOrderId: 'B1' });
+      await Promise.resolve();
+      expect(t.session.placeOrderClassified).toHaveBeenCalledTimes(1);
+      expect(g.blocks.record).not.toHaveBeenCalled();
+      expect(g.reader.facts).not.toHaveBeenCalled();
+      expect(warn.mock.calls.filter((c) => String(c[0]).includes('order-gate'))).toEqual([]);
+      warn.mockRestore();
+    });
+
+    it('source signal at minutesToClose 20, ORDER_GATE=observe → order sent, one order-gate.observe row', async () => {
+      at(AT_1510);
+      process.env.ORDER_GATE = 'observe';
       const g = gateWith();
       const t = make({ gate: g.gate });
       t.svc.followUp = jest.fn(async () => undefined);
@@ -300,8 +317,9 @@ describe('SignalExecutorService', () => {
       expect(g.blocks.record).toHaveBeenCalledWith(expect.objectContaining({ source: 'order-gate', underlying: 'LUPIN' }));
     });
 
-    it('same manager order with ORDER_GATE unset → sent as before (observe only)', async () => {
+    it('same manager order with ORDER_GATE=observe → sent as before (recorded only)', async () => {
       at(AT_1512);
+      process.env.ORDER_GATE = 'observe';
       const lupin = { ...plan, tradingsymbol: 'LUPIN30DEC262100CE', token: '222' };
       const g = gateWith();
       const t = make({ guard: allow, gate: g.gate });
@@ -377,6 +395,16 @@ describe('SignalExecutorService', () => {
       await expect(t.svc.handOff('o1', 101.4, new Date(), input)).resolves.toMatch(/^thesis set; SL trigger proposed /);
     });
 
+    it('a slow onEntryFill is bounded at 2 s: handOff returns the thesis message', async () => {
+      const handoff = { onEntryFill: jest.fn(() => new Promise<void>(() => undefined)) };
+      const t = seeded({ handoff });
+      const started = Date.now();
+      await expect(t.svc.handOff('o1', 101.4, new Date(), input)).resolves.toMatch(/^thesis set; SL trigger proposed /);
+      const took = Date.now() - started;
+      expect(took).toBeGreaterThanOrEqual(1_900);
+      expect(took).toBeLessThan(4_000);
+    }, 10_000);
+
     it('no PLAN_HANDOFF provider → hand-off exactly as before', async () => {
       const t = seeded();
       await expect(t.svc.handOff('o1', 101.4, new Date(), input)).resolves.toBe('thesis set; SL trigger proposed (verdict v_sl) — armed by the price-trigger watch');
@@ -385,12 +413,10 @@ describe('SignalExecutorService', () => {
     it('a resumed plan order keeps its plan identity (an ADD fill after restart never overwrites the SL)', async () => {
       const handoff = { onEntryFill: jest.fn(async () => undefined) };
       const t = make({ handoff });
-      const real = SignalExecutorService.prototype.followUp;
       const spy = jest.fn(async () => undefined);
       t.svc.followUp = spy as never;
       await t.svc.resume([{ id: 'o9', brokerOrderId: 'B9', orderTag: 'sgx', userId: 'owner', exchange: 'NFO', token: '111', tradingsymbol: 'NIFTY28OCT2625000CE', side: 'BUY', qty: 75, lots: 1, limitPrice: 101.5, sl: 90, targets: [120], planId: 'p1', planIntent: 'ADD', source: 'plan' }], 10);
       expect(spy).toHaveBeenCalledWith('o9', 'B9', 'sgx', expect.objectContaining({ planId: 'p1', intent: 'ADD', source: 'plan' }));
-      void real;
     });
   });
 });

@@ -433,18 +433,30 @@ export class TradePlanRepository implements PlanGateReader {
    * - worstCaseRupeesAfter / firstLotRiskRupees / ownerRestingOrder: null here — they need quotes / the broker, so the
    *   gate service fills them (null = not proven).
    */
-  async facts(planId: string, userId: string, now: Date): Promise<PlanGateFacts | null> {
+  /**
+   * `excludeOrderId`: the order being gated (Task 11) — its own CLAIMED signal_orders row is already in the table when the
+   * gate reads, and must not count against the re-entry day cap. Excluded by id (never by subtracting one).
+   */
+  async facts(planId: string, userId: string, now: Date, excludeOrderId: string | null = null): Promise<PlanGateFacts | null> {
     const plan = await this.byId(planId);
     if (!plan || plan.userId !== userId) return null;
     const dayStart = istDayStart(now);
     const today = (d: Date | null | undefined) => !!d && d.getTime() >= dayStart.getTime() && d.getTime() <= now.getTime();
 
     const orders = await this.prisma.signalOrder.findMany({
-      where: { userId, planIntent: 'REENTRY', createdAt: { gte: dayStart }, status: { notIn: DEAD_ORDER_STATUSES } },
-      select: { status: true, createdAt: true },
+      where: {
+        userId,
+        planIntent: 'REENTRY',
+        createdAt: { gte: dayStart },
+        status: { notIn: DEAD_ORDER_STATUSES },
+        ...(excludeOrderId ? { id: { not: excludeOrderId } } : {}),
+      },
+      select: { id: true, status: true, createdAt: true },
     });
     // The where clause already narrows; re-checked here so a widened query can never over-count.
-    const liveReentries = orders.filter((o) => !DEAD_ORDER_STATUSES.includes(o.status) && today(o.createdAt)).length;
+    const liveReentries = orders.filter(
+      (o) => !DEAD_ORDER_STATUSES.includes(o.status) && today(o.createdAt) && (!excludeOrderId || o.id !== excludeOrderId),
+    ).length;
 
     const legs = (await this.prisma.tradePlanLeg.findMany({
       where: { kind: 'REENTRY', OR: [{ at: { gte: dayStart } }, { closedAt: { gte: dayStart } }] },

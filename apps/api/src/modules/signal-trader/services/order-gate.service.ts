@@ -11,6 +11,11 @@ import type { GuardState } from '../../desk-manager/domain/desk.types';
 import { TRADE_PLAN_DEFAULTS, type TradePlansConfig } from '../../trade-plans/trade-plans.config';
 import { PLAN_GATE_READER, TRADE_PLANS_CONFIG, type PlanGateReader } from '../../trade-plans/trade-plans.tokens';
 import type { OrderIntent, PlanGateFacts } from '../../trade-plans/domain/plan.types';
+
+/** The plan reader as the gate calls it: TradePlanRepository.facts takes the gated order's row id to exclude it. */
+type GateFactsReader = PlanGateReader & {
+  facts(planId: string, userId: string, now: Date, excludeOrderId?: string | null): Promise<PlanGateFacts | null>;
+};
 import { evaluateOrderGate, type OrderGateLimit, type OrderGateLimits } from '../domain/order-gate';
 import { riskCapFor, riskValueFactor } from '../domain/gate';
 import { parseSignalTraderConfig } from '../domain/signal-trader.config';
@@ -19,28 +24,35 @@ import type { PlaceInput } from './signal-executor.service';
 export type OrderSource = 'signal' | 'reentry' | 'manager' | 'plan';
 export type OrderGateGuard = GuardState | null | 'NOT_REQUIRED';
 export type OrderGateVerdict = { ok: true } | { ok: false; limit: OrderGateLimit; detail: string; enforced: boolean };
-export type OrderGateMode = 'observe' | 'enforce';
+export type OrderGateMode = 'off' | 'observe' | 'enforce';
 
 type Env = Record<string, string | undefined>;
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const finite = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n);
 
+const LEGACY_SOURCES: ReadonlySet<string> = new Set(['signal', 'reentry', 'manager']);
+
 /**
  * The order's source, from the CALL PATH, never from an agent-writable field: every caller of `place()` sets
  * `source` as a code constant ('reentry' in ReentryWatchService, 'manager' in DeskActionsService, absent in the signal
- * trader). Anything that carries plan identity (a planId or an intent) IS a plan order whatever `source` says, so a
- * plan order can never escape enforcement by being labelled as a legacy source.
+ * trader). Default-deny: anything that carries plan identity (a planId or an intent), or any source that is not
+ * exactly a legacy one, IS a plan order (always enforced) — a plan order can never escape the gate by its label.
  */
 export function orderSourceOf(i: Pick<PlaceInput, 'source' | 'planId' | 'intent'>): OrderSource {
   const hasPlanId = typeof i.planId === 'string' && i.planId !== '';
-  if (i.source === 'plan' || hasPlanId || i.intent !== undefined) return 'plan';
-  return i.source ?? 'signal';
+  if (hasPlanId || i.intent !== undefined) return 'plan';
+  if (i.source === undefined) return 'signal';
+  return LEGACY_SOURCES.has(i.source as string) ? (i.source as OrderSource) : 'plan';
 }
 
-/** ORDER_GATE=observe (default) | enforce — for LEGACY sources only. Anything else = observe (legacy unchanged). */
+/**
+ * ORDER_GATE for LEGACY sources only (plan orders are always enforced): unset / anything else = off (not evaluated, no
+ * log, no row — today's behaviour); 'observe' = evaluate and record only; 'enforce' = binding.
+ */
 export function orderGateMode(env: Env = process.env): OrderGateMode {
-  return String(env.ORDER_GATE ?? '').trim().toLowerCase() === 'enforce' ? 'enforce' : 'observe';
+  const v = String(env.ORDER_GATE ?? '').trim().toLowerCase();
+  return v === 'enforce' || v === 'observe' ? v : 'off';
 }
 
 /** The order's direction on the UNDERLYING (a bought PE is SHORT the underlying; a SELL flips). */
@@ -66,9 +78,9 @@ export function orderRiskRupees(p: PlaceInput['plan'], env: Env = process.env): 
  * claim and the desk guard, before the owner session. Wraps the pure `evaluateOrderGate` (domain/order-gate.ts) with the
  * facts only the order path knows.
  *
- * Enforcement (controller ruling): source 'plan' is ALWAYS enforced. Legacy sources ('signal' | 'reentry' | 'manager')
- * are evaluated and RECORDED only (ORDER_GATE unset/observe) — their placement is unchanged; ORDER_GATE=enforce makes the
- * verdict binding for them too (owner's call). A plan order also needs TRADE_PLANS=on and the plan reader; anything
+ * Enforcement (controller rulings): source 'plan' is ALWAYS enforced. Legacy sources ('signal' | 'reentry' | 'manager')
+ * are not evaluated at all with ORDER_GATE unset (off, today's behaviour); ORDER_GATE=observe evaluates and RECORDS only
+ * (placement unchanged); ORDER_GATE=enforce makes the verdict binding for them too (owner's call). A plan order also needs TRADE_PLANS=on and the plan reader; anything
  * missing fails closed.
  *
  * Every non-ok verdict becomes one gate_block_grades row (source 'order-gate' when enforced, 'order-gate.observe' when
@@ -81,14 +93,17 @@ export class OrderGateService {
 
   constructor(
     @Optional() @Inject(TRADE_PLANS_CONFIG) private readonly cfg?: TradePlansConfig,
-    @Optional() @Inject(PLAN_GATE_READER) private readonly plans?: PlanGateReader,
+    @Optional() @Inject(PLAN_GATE_READER) private readonly plans?: GateFactsReader,
     @Optional() private readonly blocks?: GateBlockRepository,
     @Optional() private readonly sessions?: OwnerBrokerSessionProvider,
   ) {}
 
   async check(i: PlaceInput, guard: OrderGateGuard, now: Date, orderRowId: string | null = null): Promise<OrderGateVerdict> {
     const source = orderSourceOf(i);
-    const enforced = source === 'plan' || orderGateMode() === 'enforce';
+    const mode = orderGateMode();
+    // Legacy source with ORDER_GATE off (the default): not evaluated at all — exactly today's behaviour.
+    if (source !== 'plan' && mode === 'off') return { ok: true };
+    const enforced = source === 'plan' || mode === 'enforce';
     let facts: PlanGateFacts | null = null;
     let verdict: { ok: true } | { ok: false; limit: OrderGateLimit; detail: string };
     try {
@@ -133,7 +148,8 @@ export class OrderGateService {
   private async planFacts(i: PlaceInput, now: Date, orderRowId: string | null): Promise<PlanGateFacts | null> {
     let f: PlanGateFacts | null;
     try {
-      f = await (this.plans as PlanGateReader).facts(i.planId as string, i.ownerUserId, now);
+      // The gated order's own claimed row is excluded by id from the re-entry day count.
+      f = await (this.plans as GateFactsReader).facts(i.planId as string, i.ownerUserId, now, orderRowId);
     } catch (err) {
       this.logger.error(`[order-gate] plan facts for ${i.planId} unreadable: ${errText(err)}`);
       return null;
@@ -141,11 +157,6 @@ export class OrderGateService {
     if (!f) return null;
     const intent: OrderIntent = i.intent ?? 'ENTRY';
     const out: PlanGateFacts = { ...f };
-    // facts() counts today's non-dead REENTRY signal_orders rows — THIS order's row was claimed (CLAIMED, planIntent
-    // REENTRY) just before the gate, so it is in that count; the gate asks "how many before this one".
-    if (intent === 'REENTRY' && orderRowId !== null && finite(out.reentriesToday) && out.reentriesToday > 0) {
-      out.reentriesToday = out.reentriesToday - 1;
-    }
     if (intent === 'ADD') {
       const risk = orderRiskRupees(i.plan);
       const lots = Number(i.plan.lots);

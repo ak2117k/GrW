@@ -296,6 +296,32 @@ describe('TradePlanRepository', () => {
       });
     });
 
+    it('excludeOrderId: the gated order’s own CLAIMED row is excluded by id; another order’s row still counts', async () => {
+      const p = prismaMock();
+      p.tradePlan.findUnique.mockResolvedValueOnce(dbPlan({ reEntriesUsed: 1 }));
+      // The mock ignores `where`, so the JS re-check must drop the own row too.
+      p.signalOrder.findMany.mockResolvedValueOnce([
+        { id: 'own', status: 'CLAIMED', createdAt: IST('2026-12-01T10:59:00') },
+        { id: 'other', status: 'PLACED', createdAt: IST('2026-12-01T10:40:00') },
+      ]);
+      p.tradePlanLeg.findMany.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
+      const f = await new TradePlanRepository(p as never).facts('p1', 'owner', now, 'own');
+      expect(f!.reentriesToday).toBe(1);
+      const so = (p.signalOrder.findMany.mock.calls[0] as unknown as [{ where: Record<string, unknown> }])[0].where;
+      expect(so).toMatchObject({ id: { not: 'own' }, planIntent: 'REENTRY', userId: 'owner' });
+
+      const q = prismaMock();
+      q.tradePlan.findUnique.mockResolvedValueOnce(dbPlan({ reEntriesUsed: 1 }));
+      q.signalOrder.findMany.mockResolvedValueOnce([
+        { id: 'own', status: 'CLAIMED', createdAt: IST('2026-12-01T10:59:00') },
+        { id: 'other', status: 'PLACED', createdAt: IST('2026-12-01T10:40:00') },
+      ]);
+      q.tradePlanLeg.findMany.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
+      expect((await new TradePlanRepository(q as never).facts('p1', 'owner', now))!.reentriesToday).toBe(2);
+      const w = (q.signalOrder.findMany.mock.calls[0] as unknown as [{ where: Record<string, unknown> }])[0].where;
+      expect(w).not.toHaveProperty('id');
+    });
+
     it('another user’s plan or a missing plan → null', async () => {
       const p = prismaMock();
       p.tradePlan.findUnique.mockResolvedValueOnce(dbPlan({ userId: 'someone' }));

@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { parseTradePlansConfig } from '../../trade-plans/trade-plans.config';
 import type { PlanGateFacts } from '../../trade-plans/domain/plan.types';
 import type { EntryPlan } from '../domain/gate';
@@ -52,12 +53,15 @@ describe('order-gate helpers', () => {
     expect(orderSourceOf({ source: 'signal', planId: 'p1' })).toBe('plan');
     expect(orderSourceOf({ source: 'manager', intent: 'ADD' })).toBe('plan');
     expect(orderSourceOf({ source: 'signal', planId: null })).toBe('signal');
+    // default-deny: an unknown label is a plan order (always enforced)
+    expect(orderSourceOf({ source: 'Signal' as never })).toBe('plan');
+    expect(orderSourceOf({ source: '' as never })).toBe('plan');
   });
 
-  it('ORDER_GATE: only "enforce" enforces; unset / junk = observe', () => {
-    expect(orderGateMode({})).toBe('observe');
-    expect(orderGateMode({ ORDER_GATE: 'observe' })).toBe('observe');
-    expect(orderGateMode({ ORDER_GATE: 'junk' })).toBe('observe');
+  it('ORDER_GATE: unset / junk = off; observe and enforce only when explicit', () => {
+    expect(orderGateMode({})).toBe('off');
+    expect(orderGateMode({ ORDER_GATE: 'junk' })).toBe('off');
+    expect(orderGateMode({ ORDER_GATE: ' Observe ' })).toBe('observe');
     expect(orderGateMode({ ORDER_GATE: ' Enforce ' })).toBe('enforce');
   });
 
@@ -73,13 +77,27 @@ describe('order-gate helpers', () => {
 
 describe('OrderGateService.check', () => {
   const OLD = process.env.ORDER_GATE;
+  beforeEach(() => {
+    process.env.ORDER_GATE = 'observe';
+  });
   afterEach(() => {
     if (OLD === undefined) delete process.env.ORDER_GATE;
     else process.env.ORDER_GATE = OLD;
   });
 
-  it('legacy signal in the last 30 min, ORDER_GATE unset → would-block verdict, NOT enforced, one observe row', async () => {
+  it('ORDER_GATE unset: a would-block legacy order is not evaluated — ok, no row, no warn, no read', async () => {
     delete process.env.ORDER_GATE;
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const t = make();
+    expect(await t.svc.check(base, 'NOT_REQUIRED', AT_1510, 'o1')).toEqual({ ok: true });
+    await Promise.resolve();
+    expect(t.blocks.record).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+    expect(t.reader.facts).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it('legacy signal in the last 30 min, ORDER_GATE=observe → would-block verdict, NOT enforced, one observe row', async () => {
     const t = make();
     const v = await t.svc.check(base, 'NOT_REQUIRED', AT_1510, 'o1');
     expect(v).toMatchObject({ ok: false, limit: 'LAST_30_MIN', enforced: false });
@@ -108,7 +126,7 @@ describe('OrderGateService.check', () => {
     const t = make({ facts: { ...facts, reEntriesUsed: 4 } });
     const v = await t.svc.check({ ...base, source: 'plan', planId: 'p1', intent: 'REENTRY' }, allow, AT_1100, 'o1');
     expect(v).toMatchObject({ ok: false, limit: 'REENTRY_PER_PLAN', enforced: true });
-    expect(t.reader.facts).toHaveBeenCalledWith('p1', 'owner', AT_1100);
+    expect(t.reader.facts).toHaveBeenCalledWith('p1', 'owner', AT_1100, 'o1');
     expect(t.blocks.record).toHaveBeenCalledWith(expect.objectContaining({ source: 'order-gate', refId: 'o1' }));
   });
 
@@ -142,12 +160,13 @@ describe('OrderGateService.check', () => {
     expect(await t.svc.check({ ...base, plan: big, planId: 'p1', intent: 'ENTRY' }, allow, AT_1100, 'o1')).toMatchObject({ ok: false, limit: 'RISK_PER_ORDER' });
   });
 
-  it('REENTRY: the claimed row itself is not counted against the day cap', async () => {
+  it('REENTRY: the reader is asked to exclude the claimed row by id; its count is used as-is', async () => {
     const one = { ...plan, lots: 1, qty: 75 };
-    const at6 = make({ facts: { ...facts, reentriesToday: 6 } }); // 5 before + this claimed one
-    expect(await at6.svc.check({ ...base, plan: one, planId: 'p1', intent: 'REENTRY' }, allow, AT_1100, 'o1')).toEqual({ ok: true });
-    const at7 = make({ facts: { ...facts, reentriesToday: 7 } });
-    expect(await at7.svc.check({ ...base, plan: one, planId: 'p1', intent: 'REENTRY' }, allow, AT_1100, 'o1')).toMatchObject({ ok: false, limit: 'REENTRY_PER_DAY' });
+    const at5 = make({ facts: { ...facts, reentriesToday: 5 } });
+    expect(await at5.svc.check({ ...base, plan: one, planId: 'p1', intent: 'REENTRY' }, allow, AT_1100, 'o1')).toEqual({ ok: true });
+    expect(at5.reader.facts).toHaveBeenCalledWith('p1', 'owner', AT_1100, 'o1');
+    const at6 = make({ facts: { ...facts, reentriesToday: 6 } });
+    expect(await at6.svc.check({ ...base, plan: one, planId: 'p1', intent: 'REENTRY' }, allow, AT_1100, 'o1')).toMatchObject({ ok: false, limit: 'REENTRY_PER_DAY' });
   });
 
   describe('ADD', () => {

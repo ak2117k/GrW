@@ -29,6 +29,8 @@ const TAG_LOOKUP_DELAY_MS = 2_000;
 const POLL_MS = 5_000;
 const TRACKER_TRIES = 5;
 const TRACKER_RETRY_MS = 3_000;
+/** The plan hand-off on a fill is bounded so it never delays the fill alert (M1 Task 11). */
+const PLAN_HANDOFF_TIMEOUT_MS = 2_000;
 
 export type PlaceResult =
   | { kind: 'DUPLICATE' }
@@ -387,8 +389,9 @@ export class SignalExecutorService {
     const lots = p.qty > 0 && qty !== p.qty ? Math.max(0, Math.round((p.lots * qty) / p.qty)) : p.lots;
     const sym = String(p.tradingsymbol ?? '').toUpperCase();
     const kind: 'CE' | 'PE' | 'FUT' = sym.endsWith('CE') ? 'CE' : sym.endsWith('PE') ? 'PE' : 'FUT';
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await this.planHandoff.onEntryFill({
+      const call = this.planHandoff.onEntryFill({
         userId: i.ownerUserId,
         trackerId,
         orderRowId: rowId,
@@ -406,8 +409,18 @@ export class SignalExecutorService {
         underlying: i.underlying ?? null,
         underlyingPrice: i.underlyingPrice ?? null,
       });
+      // Bounded: a slow plan store never delays the fill alert. A late failure is still logged.
+      call.catch((err) => this.logger.error(`[signal-exec] plan hand-off for ${rowId} (${intent}) failed late: ${errText(err)}`));
+      const timeout = new Promise<'TIMEOUT'>((resolve) => {
+        timer = setTimeout(() => resolve('TIMEOUT'), PLAN_HANDOFF_TIMEOUT_MS);
+      });
+      if ((await Promise.race([call, timeout])) === 'TIMEOUT') {
+        this.logger.error(`[signal-exec] plan hand-off for ${rowId} (${intent}) timed out after ${PLAN_HANDOFF_TIMEOUT_MS} ms`);
+      }
     } catch (err) {
       this.logger.error(`[signal-exec] plan hand-off for ${rowId} (${intent}) failed: ${errText(err)}`);
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 

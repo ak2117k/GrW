@@ -24,7 +24,7 @@ const MAX_TOKENS = 4_000;
 const DEFAULT_MODEL = 'claude-opus-5';
 
 /** Why a look produced no decision. The look (Task 21) records a NO_LOOK decision row; nothing is guessed. */
-export type PlanNoLookCause = 'OFF' | 'NOT_WIRED' | 'BUSY' | 'TIMEOUT' | 'TRANSPORT' | 'REFUSED' | 'MALFORMED';
+export type PlanNoLookCause = 'OFF' | 'NOT_WIRED' | 'BUSY' | 'TIMEOUT' | 'TRANSPORT' | 'REFUSED' | 'MALFORMED' | 'INTERNAL';
 
 export type PlanAgentResult =
   | { ok: true; reply: PlanReply; latencyMs: number; model: string; promptVersion: string }
@@ -52,6 +52,17 @@ class PlanReplyError extends Error {
     super(message);
     this.name = 'PlanReplyError';
   }
+}
+
+const DETERMINISTIC_STATUS: ReadonlySet<number> = new Set([400, 401, 403, 404]);
+
+/** An error that a resend of the same request would hit again: HTTP 400/401/403/404, invalid_request or a grammar refusal. */
+function isDeterministic(err: unknown): boolean {
+  if (err && typeof err === 'object') {
+    const status = (err as { status?: unknown }).status;
+    if (typeof status === 'number' && DETERMINISTIC_STATUS.has(status)) return true;
+  }
+  return /invalid_request|grammar/i.test(msgOf(err));
 }
 
 function isBusy(err: unknown): boolean {
@@ -159,6 +170,8 @@ export class PlanAgentLlmService {
       } catch (err) {
         if (isBusy(err)) return noLook('BUSY', msgOf(err));
         if (err instanceof PlanTimeoutError) return noLook('TIMEOUT', err.message);
+        // A deterministic refusal (bad request, auth, not found, grammar) fails the same way twice: no retry.
+        if (isDeterministic(err)) return noLook('TRANSPORT', msgOf(err));
         const left = deadline - Date.now();
         if (left < PLAN_AGENT_RETRY_MIN_LEFT_MS) return noLook('TRANSPORT', msgOf(err));
         this.logger.warn(`[trade.plan] transport error, one retry: ${msgOf(err)}`);
@@ -179,7 +192,8 @@ export class PlanAgentLlmService {
         return noLook('MALFORMED', `malformed: ${msgOf(err)}`);
       }
     } catch (err) {
-      return noLook('TRANSPORT', msgOf(err));
+      // Our own code failed (prompt build, packet serialisation, ...), not the provider.
+      return noLook('INTERNAL', msgOf(err));
     }
   }
 

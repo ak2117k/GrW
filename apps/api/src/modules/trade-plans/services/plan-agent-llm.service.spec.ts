@@ -66,6 +66,40 @@ describe('PlanAgentLlmService.decide', () => {
     expect(create).toHaveBeenCalledTimes(2);
   });
 
+  it('deterministic transport error (status 400) → NO_LOOK TRANSPORT, no second call', async () => {
+    const e = Object.assign(new Error('400 bad request'), { status: 400 });
+    const create = jest.fn().mockRejectedValue(e);
+    const r = await make(create).decide(packet, 'u1');
+    expect(!r.ok && r.cause).toBe('TRANSPORT');
+    expect(!r.ok && r.reason).toContain('400 bad request');
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([401, 403, 404])('status %s → no retry', async (status) => {
+    const create = jest.fn().mockRejectedValue(Object.assign(new Error(`err ${status}`), { status }));
+    await make(create).decide(packet, 'u1');
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it('invalid_request / grammar message → no retry', async () => {
+    const create = jest.fn().mockRejectedValue(new Error('invalid_request_error: compiled grammar is too large'));
+    const r = await make(create).decide(packet, 'u1');
+    expect(!r.ok && r.cause).toBe('TRANSPORT');
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it('unexpected internal error (system prompt throws) → cause INTERNAL, no model call', async () => {
+    const create = jest.fn();
+    const svc = make(create);
+    jest.spyOn(svc, 'systemPrompt').mockImplementation(() => {
+      throw new Error('boom');
+    });
+    const r = await svc.decide(packet, 'u1');
+    expect(!r.ok && r.cause).toBe('INTERNAL');
+    expect(!r.ok && r.reason).toContain('boom');
+    expect(create).not.toHaveBeenCalled();
+  });
+
   it('reply with two decisions → ok false malformed, no retry', async () => {
     const create = jest.fn().mockResolvedValue(msg(JSON.stringify({ decisions: [hold, hold], report: 'x', cancelWait: null })));
     const r = await make(create).decide(packet, 'u1');

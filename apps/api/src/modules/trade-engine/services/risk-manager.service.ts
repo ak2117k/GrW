@@ -225,6 +225,11 @@ export class RiskManagerService {
     maxDailyLoss: number,
     request: ExecuteTradeDto,
   ): Promise<RiskValidation> {
+    // The daily loss limit guards REAL money only (owner 2026-12-01): a GOLD paper re-entry was refused
+    // "Max daily loss limit reached: loss=8822.15, limit=5000" by today's live loss. A paper trade risks no
+    // money and is the experiment that measures the rule, so a paper request skips this check entirely.
+    if (request.isPaper === true) return { allowed: true };
+
     // A LIVE order counts only LIVE closed trades (prod 2026-11-19): the paper learning track lost ₹19,166
     // on paper, and that blocked three approved live MCX calls (GOLD 120000 PE, CRUDEOIL 7400/7450 PE)
     // as "Max daily loss limit reached" — the same paper-counts-as-real bug as the positions check above.

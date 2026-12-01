@@ -214,9 +214,9 @@ describe('RiskManagerService — trade-rejection logging', () => {
       // A real loss over the limit still blocks it.
       repo.getDailyPnL.mockImplementation(async () => -6000);
       expect((await svc.validateTrade(liveGold as any)).reason).toMatch(/Max daily loss limit reached: loss=6000/);
-      // A paper order still counts every trade, as before.
+      // A paper order is not subject to the daily loss limit at all (owner 2026-12-01): it risks no money.
       repo.getDailyPnL.mockImplementation(async (_d: Date, o?: { isPaperTrade?: boolean }) => (o?.isPaperTrade === false ? 0 : -19166));
-      expect((await svc.validateTrade({ ...liveGold, isPaper: true, strategy: undefined } as any)).reason).toMatch(/Max daily loss limit reached: loss=19166/);
+      expect(await svc.validateTrade({ ...liveGold, isPaper: true, strategy: undefined } as any)).toEqual({ allowed: true });
     });
 
     it('RISK_LIVE_POSITIONS_LIVE_ONLY=false rolls back to counting every open trade for a live order', async () => {
@@ -461,6 +461,27 @@ describe('RiskManagerService — F4: blocks carry their numbers; paper never cou
     } finally {
       if (saved === undefined) delete process.env.RISK_LIVE_POSITIONS_LIVE_ONLY;
       else process.env.RISK_LIVE_POSITIONS_LIVE_ONLY = saved;
+    }
+  });
+
+  it('2026-12-01: the daily loss limit guards real money only — a paper request is not blocked by today\'s live loss', async () => {
+    // The 12-01 GOLD paper re-entry: today's live loss 8822.15 vs limit 5000.
+    const paperGold = { ...liveGold, isPaper: true, strategy: undefined };
+    expect(await (await svcWith({ dailyPnl: -8822.15 })).validateTrade(paperGold as any)).toEqual({ allowed: true });
+    // A live request with the same loss is still rejected, with its numbers.
+    expect(await (await svcWith({ dailyPnl: -8822.15 })).validateTrade(liveGold as any)).toMatchObject({ allowed: false, limitName: 'MAX_DAILY_LOSS', limitValue: 5000, exposureUsed: 8822.15 });
+    // The paper request still meets its other checks: kill switch, market hours.
+    const k = await svcWith({ dailyPnl: -8822.15 });
+    k.activateKillSwitch('halt');
+    expect(await k.validateTrade(paperGold as any)).toMatchObject({ allowed: false, limitName: 'KILL_SWITCH' });
+    const realDate = Date;
+    const fixed = new realDate('2026-05-18T03:00:00+05:30');
+    jest.spyOn(global, 'Date').mockImplementation(((...args: any[]) => (args.length ? new (realDate as any)(...args) : fixed)) as any);
+    try {
+      const h = await (await svcWith({ dailyPnl: -8822.15, settings: { ...settings, tradingHoursOnly: true } })).validateTrade({ ...paperGold, orderType: 'MARKET' } as any);
+      expect(h).toMatchObject({ allowed: false, limitName: 'MARKET_HOURS' });
+    } finally {
+      (global.Date as any).mockRestore();
     }
   });
 

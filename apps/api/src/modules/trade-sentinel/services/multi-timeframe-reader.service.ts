@@ -1,7 +1,7 @@
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { contractByToken } from '../../../common/instruments/contract-by-token';
 import { PrismaService } from '../../../common/prisma/prisma.service';
-import { sessionMinuteFilter } from '../../market-hub/candles/session-sql';
+import { analysisMinuteFilter, sessionMinuteFilter } from '../../market-hub/candles/session-sql';
 import { INDEX_UNDERLYINGS } from '../../market-hub/underlying';
 import { multiTimeframeView, type Bar, type MultiTimeframeView } from './multi-timeframe';
 
@@ -194,7 +194,8 @@ export class MultiTimeframeReaderService {
   /**
    * 15m bars rolled up from the hub's candles_1m (2026-11-25): the `candles` table's 15m rows stopped months ago for
    * many names (NATURALGAS: newest 15m bar 21 Aug while trading 24 Nov), so the judges were told "15m stale" in live
-   * MCX hours. Session minutes only, bucketed on 15-minute epoch boundaries (IST 09:00 / 09:15 are multiples of 15 min
+   * MCX hours. ANALYSIS minutes only (analysisMinuteFilter, final review 2026-12-01: NSE-family closing-auction bars
+   * 15:15–15:29 dropped while the 15:15 auction applies, so the EMA/MACD read matches N15), bucketed on 15-minute epoch boundaries (IST 09:00 / 09:15 are multiples of 15 min
    * from the UTC epoch because +5:30 is), OHLC = first open / max high / min low / last close, last
    * BROKER_FETCH['15m'].days days; newest `take` buckets, oldest first. Empty on failure.
    */
@@ -205,7 +206,7 @@ export class MultiTimeframeReaderService {
                (array_agg(open ORDER BY ts ASC))[1] AS open, max(high) AS high, min(low) AS low,
                (array_agg(close ORDER BY ts DESC))[1] AS close
         FROM "candles_1m"
-        WHERE exchange = ${inst.exchange} AND token = ${inst.token} AND ts >= ${new Date(Date.now() - BROKER_FETCH['15m'].days * 86_400_000)}${sessionMinuteFilter(inst.exchange)}
+        WHERE exchange = ${inst.exchange} AND token = ${inst.token} AND ts >= ${new Date(Date.now() - BROKER_FETCH['15m'].days * 86_400_000)}${analysisMinuteFilter(inst.exchange)}
         GROUP BY 1 ORDER BY 1 DESC LIMIT ${take}`;
       return rows.reverse().map((r) => ({ ts: Number(r.bucket_s) * 1000, open: Number(r.open), high: Number(r.high), low: Number(r.low), close: Number(r.close) }));
     } catch {

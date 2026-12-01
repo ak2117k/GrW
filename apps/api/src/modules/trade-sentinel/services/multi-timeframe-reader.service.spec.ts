@@ -176,9 +176,44 @@ describe('MultiTimeframeReaderService 15m / 1d fall back to the hub candles_1m r
       const qDay = capturedSql(calls, iDay);
       expect(q15.text).toMatch(/FROM "candles_1m"/);
       expect(q15.text).toMatch(/900/);
-      expect(sessionBounds(q15)).toEqual(bounds);
-      expect(sessionBounds(qDay)).toEqual(bounds);
+      // 15m = the ANALYSIS window (final review 2026-12-01): MCX unchanged; NSE is dated (next test).
+      if (ex === 'MCX') expect(sessionBounds(q15)).toEqual(bounds);
+      expect(sessionBounds(qDay)).toEqual(bounds); // daily bars keep the full session (the day's close)
       expect(q15.text.indexOf('AT TIME ZONE')).toBeLessThan(q15.text.indexOf('LIMIT'));
+    }
+  });
+
+  // Final review 2026-12-01: the sentinel / entry-judge 15m EMA/MACD read uses the dated analysis cut (as N15 does):
+  // closing-auction bars 15:15–15:29 are dropped while the 15:15 auction applies (to 2026-12-06), kept from 2026-12-07.
+  it('NSE hub 15m SQL is the dated analysis filter: a 2026-12-01 read drops 15:15–15:29 bars, a 2026-12-08 read keeps them', async () => {
+    const { capturedSql } = await import('../../market-hub/testing/captured-sql');
+    const { analysisMinuteFilter } = await import('../../market-hub/candles/session-sql');
+    const prisma = fake({});
+    await new MultiTimeframeReaderService(prisma as never).read('ADANIGREEN', 'NSE', null);
+    const calls = prisma.$queryRaw.mock.calls;
+    const q15 = capturedSql(calls, calls.findIndex((c) => isHub15(c[0] as string[])));
+    const f = analysisMinuteFilter('NSE');
+    // The captured query embeds exactly the analysis filter (its text, $n renumbered, and its values in order).
+    expect(q15.text.replace(/\$\d+/g, '?')).toContain(f.sql);
+    expect(q15.values.join('|')).toContain(f.values.join('|'));
+    // Evaluate that filter on an IST (date, time): the SQL's date/time casts → D / T, its params → literals.
+    let k = 0;
+    const expr = f.sql
+      .replace(/\(ts AT TIME ZONE 'Asia\/Kolkata'\)::date/g, 'D')
+      .replace(/\(ts AT TIME ZONE 'Asia\/Kolkata'\)::time/g, 'T')
+      .replace(/\?::(date|time)/g, () => JSON.stringify(f.values[k++]))
+      .replace(/^\s*AND\s+/, '')
+      .replace(/\bAND\b/g, '&&')
+      .replace(/\bOR\b/g, '||');
+    const keeps = new Function('D', 'T', `return ${expr};`) as (d: string, t: string) => boolean;
+    for (const t of ['15:15', '15:29']) {
+      expect(keeps('2026-12-01', t)).toBe(false);
+      expect(keeps('2026-12-08', t)).toBe(true);
+    }
+    for (const d of ['2026-12-01', '2026-12-08']) {
+      expect(keeps(d, '15:14')).toBe(true);
+      expect(keeps(d, '09:14')).toBe(false);
+      expect(keeps(d, '15:30')).toBe(false);
     }
   });
 

@@ -13,6 +13,8 @@ export interface DeskWakeEvent {
 const REASONS: ReadonlySet<string> = new Set<WakeReason>([
   'cadence', 'reading_call', 'claim_on_open', 'tracker_opened', 'tracker_closed', 'sentinel_exit', 'sentinel_hold_loss',
   'judge_take_skipped', 'guard_change', 'target_crossed', 'watch_recheck', 'manual',
+  // M1 Task 15: a plan agent / code report (trade-plans PlanStore emits it); the runner throttles report-only wakes.
+  'plan_report',
 ]);
 
 @Injectable()

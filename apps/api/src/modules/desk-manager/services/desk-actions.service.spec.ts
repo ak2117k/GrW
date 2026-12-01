@@ -6,6 +6,7 @@ import type { DeskMarket, DeskRef } from './desk-actions.ports';
 import { DESK_RUNNER_HEALTH } from './desk-actions.ports';
 import { DeskActionsService, watchPacket, type OpenDecision } from './desk-actions.service';
 import { PendingEntryWatchService } from './pending-entry-watch.service';
+import type { PlanDeskPort } from '../../trade-plans/trade-plans.tokens';
 
 // 2026-11-26 11:00 IST (a Thursday; NSE open).
 const NOW = new Date('2026-11-26T05:30:00.000Z');
@@ -36,7 +37,7 @@ function open(over: Partial<OpenDecision> = {}): OpenDecision {
   } as OpenDecision;
 }
 
-function setup(o: { mode?: 'live' | 'shadow' | 'off'; spot?: number; premium?: number; guard?: Partial<GuardState>; entries?: number; busy?: Map<string, string>; minutesToClose?: number | null; health?: boolean; place?: jest.Mock; authority?: boolean; news?: { actsNow: jest.Mock }; scoped?: boolean; env?: Record<string, string> } = {}) {
+function setup(o: { mode?: 'live' | 'shadow' | 'off'; spot?: number; premium?: number; guard?: Partial<GuardState>; entries?: number; busy?: Map<string, string>; minutesToClose?: number | null; health?: boolean; place?: jest.Mock; authority?: boolean; news?: { actsNow: jest.Mock }; planDesk?: Partial<PlanDeskPort>; scoped?: boolean; env?: Record<string, string> } = {}) {
   const cfg = cfgOf(o.mode ?? 'live');
   const rows = new Map<string, PendingEntryRow>();
   let seq = 0;
@@ -102,7 +103,7 @@ function setup(o: { mode?: 'live' | 'shadow' | 'off'; spot?: number; premium?: n
   const briefs = { write: jest.fn(async () => undefined) };
   const authority = o.authority === undefined ? undefined : { isLive: () => o.authority as boolean };
   const briefPort = o.authority === undefined ? undefined : briefs;
-  const svc = new DeskActionsService(cfg, traderCfg, store as never, market, { place } as never, paper as never, quotes, funds, guard, exits, undefined, moduleRef as never, { ...ENV, ...o.env }, briefPort, authority, o.news);
+  const svc = new DeskActionsService(cfg, traderCfg, store as never, market, { place } as never, paper as never, quotes, funds, guard, exits, undefined, moduleRef as never, { ...ENV, ...o.env }, briefPort, authority, o.news, o.planDesk as PlanDeskPort | undefined);
   const ctx = (decisionId = 'dec-1'): ActionContext => ({ runId: 'run-1', decisionId, now: NOW, packet: watchPacket(NOW, cfg.mode), cfg });
   const watch = new PendingEntryWatchService(cfg, store as never, market, svc, exits, briefPort, authority);
   return { svc, store, market, place, paper, guard, exits, moduleRef, rows, ctx, watch, cfg, briefs };
@@ -581,5 +582,115 @@ describe('DeskActionsService OPEN on a news lead (news engine, plan Task 7)', ()
     expect((await t.svc.execute(open({ proposalRef: 'reading:m1' }), t.ctx())).status).toBe('DONE');
     expect(t.place).toHaveBeenCalledTimes(1);
     expect(t.store.entriesToday).toHaveBeenCalledWith(OWNER, NOW, undefined, 'desk');
+  });
+});
+
+describe('DISPATCH_PLAN and plan-owned trades (M1 Task 15)', () => {
+  const why = { reason: 'r', evidence: ['x 1'] };
+  const DISPATCH = {
+    action: 'DISPATCH_PLAN',
+    underlying: 'NIFTY',
+    direction: 'LONG',
+    setup: 'RANGE',
+    entry: { low: 25950, high: 25980 },
+    stop: { underlying: 25900 },
+    targets: { underlying: [26080, 26140] },
+    waitFor: null,
+    standAsideIf: null,
+    maxReentries: 2,
+    validMin: 120,
+    note: 'range low retest',
+    ...why,
+  } as unknown as ManagerDecision;
+  const port = (o: { enabled?: boolean; owns?: boolean | Error } = {}) => ({
+    enabled: jest.fn(() => o.enabled ?? true),
+    block: jest.fn(),
+    dispatch: jest.fn(async (): Promise<{ status: 'DONE' | 'REFUSED' | 'FAILED'; detail: string; planId?: string }> => ({ status: 'DONE', detail: 'plan set', planId: 'plan-1' })),
+    ownsTracker: jest.fn(async () => {
+      if (o.owns instanceof Error) throw o.owns;
+      return o.owns ?? false;
+    }),
+  });
+
+  it('DISPATCH_PLAN with an enabled port: dispatch called with the owner id; result DONE, ref plan-1', async () => {
+    const p = port();
+    const t = setup({ planDesk: p });
+    const r = await t.svc.execute(DISPATCH, t.ctx('dec-9'));
+    expect(r).toEqual({ status: 'DONE', detail: 'plan set', ref: 'plan-1' });
+    expect(p.dispatch).toHaveBeenCalledTimes(1);
+    const [input, c] = p.dispatch.mock.calls[0] as unknown as [Record<string, unknown>, Record<string, unknown>];
+    expect(c).toEqual({ userId: OWNER, runId: 'run-1', decisionId: 'dec-9', now: NOW });
+    expect(input).toMatchObject({ underlying: 'NIFTY', direction: 'LONG', setup: 'RANGE', reason: 'r', note: 'range low retest', maxReentries: 2 });
+    expect(input).not.toHaveProperty('action');
+    expect(input).not.toHaveProperty('evidence');
+  });
+
+  it('DISPATCH_PLAN: port absent: REFUSED plans not wired', async () => {
+    const t = setup();
+    expect(await t.svc.execute(DISPATCH, t.ctx())).toEqual({ status: 'REFUSED', detail: 'plans not wired' });
+  });
+
+  it('DISPATCH_PLAN: port disabled: REFUSED plans not wired, no dispatch', async () => {
+    const p = port({ enabled: false });
+    const t = setup({ planDesk: p });
+    expect(await t.svc.execute(DISPATCH, t.ctx())).toEqual({ status: 'REFUSED', detail: 'plans not wired' });
+    expect(p.dispatch).not.toHaveBeenCalled();
+  });
+
+  it('DISPATCH_PLAN: desk mode off: REFUSED, no dispatch', async () => {
+    const p = port();
+    const t = setup({ mode: 'off', planDesk: p });
+    expect(await t.svc.execute(DISPATCH, t.ctx())).toMatchObject({ status: 'REFUSED', detail: 'mode off' });
+    expect(p.dispatch).not.toHaveBeenCalled();
+  });
+
+  it('DISPATCH_PLAN: a REFUSED dispatch maps through; no planId means no ref', async () => {
+    const p = port();
+    p.dispatch.mockResolvedValueOnce({ status: 'REFUSED', detail: 'max live plans 8' });
+    const t = setup({ planDesk: p });
+    expect(await t.svc.execute(DISPATCH, t.ctx())).toEqual({ status: 'REFUSED', detail: 'max live plans 8' });
+  });
+
+  it('TIGHTEN on a tracker owned by a plan: REFUSED PLAN_OWNS and exits.tighten not called', async () => {
+    const p = port({ owns: true });
+    const t = setup({ planDesk: p });
+    const r = await t.svc.execute({ action: 'TIGHTEN', trackerId: 'trk-1', underlyingStop: 26000, ...why } as ManagerDecision, t.ctx());
+    expect(r.status).toBe('REFUSED');
+    expect(r.detail).toMatch(/^PLAN_OWNS: plan .+ owns this trade$/);
+    expect(p.ownsTracker).toHaveBeenCalledWith('trk-1');
+    expect(t.exits.tighten).not.toHaveBeenCalled();
+  });
+
+  it('EXIT / BOOK on a plan-owned tracker: REFUSED PLAN_OWNS, exits.exit not called', async () => {
+    const p = port({ owns: true });
+    const t = setup({ planDesk: p });
+    for (const action of ['EXIT', 'BOOK'] as const) {
+      const r = await t.svc.execute({ action, trackerId: 'trk-1', ...why } as ManagerDecision, t.ctx());
+      expect(r.status).toBe('REFUSED');
+      expect(r.detail).toMatch(/^PLAN_OWNS: /);
+    }
+    expect(t.exits.exit).not.toHaveBeenCalled();
+  });
+
+  it('TIGHTEN when ownsTracker false: unchanged path', async () => {
+    const p = port({ owns: false });
+    const t = setup({ planDesk: p });
+    const r = await t.svc.execute({ action: 'TIGHTEN', trackerId: 'trk-1', underlyingStop: 26000, ...why } as ManagerDecision, t.ctx());
+    expect(r).toEqual({ status: 'RECORDED', detail: 'trigger armed', ref: 'v-1' });
+    expect(t.exits.tighten).toHaveBeenCalledWith('trk-1', 26000, 'r', expect.any(Object));
+  });
+
+  it('ownership read throws: protective path stays legacy (EXIT goes through)', async () => {
+    const p = port({ owns: new Error('db down') });
+    const t = setup({ planDesk: p });
+    expect(await t.svc.execute({ action: 'EXIT', trackerId: 'trk-1', ...why } as ManagerDecision, t.ctx())).toMatchObject({ status: 'DONE' });
+    expect(t.exits.exit).toHaveBeenCalledTimes(1);
+  });
+
+  it('port disabled: ownership is never read (no I/O) and EXIT is unchanged', async () => {
+    const p = port({ enabled: false, owns: true });
+    const t = setup({ planDesk: p });
+    expect(await t.svc.execute({ action: 'EXIT', trackerId: 'trk-1', ...why } as ManagerDecision, t.ctx())).toMatchObject({ status: 'DONE' });
+    expect(p.ownsTracker).not.toHaveBeenCalled();
   });
 });

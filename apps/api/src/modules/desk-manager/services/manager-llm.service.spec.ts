@@ -1,7 +1,7 @@
 import * as slot from '../../ai-assist/assist-slot';
 import { parseDeskManagerConfig } from '../desk-manager.config';
 import type { DeskPacket } from '../domain/desk.types';
-import { managerSystemPrompt } from '../domain/manager-prompt';
+import { managerPromptVersion, managerSystemPrompt } from '../domain/manager-prompt';
 import { MANAGER_JOB, ManagerLlmService, SUPREME_CONFIRM_JOB } from './manager-llm.service';
 
 const REPLY = { summary: 'quiet', decisions: [{ action: 'NO_ACTION', reason: 'nothing', evidence: ['ltp 1'] }] };
@@ -111,5 +111,21 @@ describe('ManagerLlmService.decide', () => {
     expect(b.req().system[0].text).toBe(managerSystemPrompt(b.cfg, { news: true }));
     expect(outB.promptVersion).toBe('desk-manager-v5');
     expect(b.svc.systemPrompt()).toBe(managerSystemPrompt(b.cfg));
+  });
+});
+
+describe('ManagerLlmService: plans prompt (M1 Task 15)', () => {
+  it('decide(..., { plans: true }) sends the PLANS section and the +plans version; without it the prompt is exactly today\'s', async () => {
+    const off = make();
+    const outOff = await off.svc.decide('owner-1', packet);
+    expect(off.req().system[0].text).toBe(managerSystemPrompt(off.cfg));
+    expect(outOff.promptVersion).toBe(managerPromptVersion({}));
+
+    const on = make();
+    const out = await on.svc.decide('owner-1', packet, { plans: true });
+    expect(on.req().system[0].text).toBe(managerSystemPrompt(on.cfg, { plans: true }));
+    expect(on.req().system[0].text).toContain('DISPATCH_PLAN');
+    expect(out.promptVersion).toBe(managerPromptVersion({ plans: true }));
+    expect(on.svc.systemPrompt({ plans: false })).toBe(managerSystemPrompt(on.cfg));
   });
 });

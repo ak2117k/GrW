@@ -1,5 +1,6 @@
-import { Inject, Injectable, Logger, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
 import { sendOpsAlert } from '../../../common/utils/ops-alert';
+import { PLAN_DESK, type PlanDeskPort } from '../../trade-plans/trade-plans.tokens';
 import { isAnyVenueOpen, istYmd, liveSessionClock } from '../../trade-sentinel/overnight/overnight-calendar';
 import { DESK_MANAGER_CONFIG, type DeskManagerConfig } from '../desk-manager.config';
 import { DESK_ACTIONS, type ActionResult, type DeskActionsPort, type DeskPacket, type DeskWakePort, type ManagerDecision, type WakeReason } from '../domain/desk.types';
@@ -28,8 +29,11 @@ export const FAILED_RUN_ALERT_MS = 30 * 60_000;
 const WATCH_MIN = 1;
 const WATCH_MAX = 60;
 
-/** Acting order: protect first (EXIT / BOOK / TIGHTEN), then PAUSE / RESUME, then OPEN, then the record-only ones. */
-const ORDER: Record<ManagerDecision['action'], number> = { EXIT: 0, BOOK: 0, TIGHTEN: 0, PAUSE_ENTRIES: 1, RESUME: 1, OPEN: 2, WATCH: 3, FLAG_DATA_HOLE: 3, NO_ACTION: 3, BRIEF: 3 };
+/**
+ * Acting order: protect first (EXIT / BOOK / TIGHTEN), then PAUSE / RESUME, then OPEN / DISPATCH_PLAN (M1 Task 15:
+ * exits first, so a plan never starts from a position the same reply closes), then the record-only ones.
+ */
+const ORDER: Record<ManagerDecision['action'], number> = { EXIT: 0, BOOK: 0, TIGHTEN: 0, PAUSE_ENTRIES: 1, RESUME: 1, OPEN: 2, DISPATCH_PLAN: 2, WATCH: 3, FLAG_DATA_HOLE: 3, NO_ACTION: 3, BRIEF: 3 };
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e)).slice(0, 500);
 const istMidnight = (now: Date) => new Date(Date.parse(`${istYmd(now)}T00:00:00.000+05:30`));
@@ -83,6 +87,9 @@ export class ManagerRunnerService implements DeskWakePort, OnModuleInit, OnModul
     @Inject(DESK_ACTIONS) private readonly actions: DeskActionsPort,
     private readonly llm: ManagerLlmService,
     private readonly repo: DeskManagerRepository,
+    // M1 Task 15 (Task 27 wires): enabled() ⇒ the reply may carry DISPATCH_PLAN and the prompt has the PLANS section.
+    // Absent / disabled ⇒ parse, prompt and wakes exactly as before.
+    @Optional() @Inject(PLAN_DESK) private readonly planDesk?: Pick<PlanDeskPort, 'enabled'> | null,
   ) {}
 
   onModuleInit(): void {
@@ -112,6 +119,9 @@ export class ManagerRunnerService implements DeskWakePort, OnModuleInit, OnModul
   wake(reason: WakeReason, now: Date = new Date()): void {
     if (this.cfg.mode === 'off') return;
     this.pending.add(reason);
+    // A plan report is content to read, not an emergency: within busyEveryMin of the last run it waits (tick runs it
+    // once the gap has passed), so a stream of reports never becomes a run every 20 s. Other reasons are unaffected.
+    if (reason === 'plan_report' && this.reportThrottled(now)) return;
     if (this.firstWakeAt) return;
     this.firstWakeAt = now;
     this.wakeTimer = setTimeout(() => {
@@ -154,7 +164,7 @@ export class ManagerRunnerService implements DeskWakePort, OnModuleInit, OnModul
     if (!due) {
       const since = this.lastRunAt ? now.getTime() - this.lastRunAt.getTime() : Infinity;
       if (since >= this.cfg.idleEveryMin * 60_000) due = true;
-      else if (since >= this.cfg.busyEveryMin * 60_000) due = await this.builder.busy(owner, now).catch(() => true);
+      else if (since >= this.cfg.busyEveryMin * 60_000) due = this.pending.has('plan_report') || (await this.builder.busy(owner, now).catch(() => true));
     }
     if (!due) return;
     const reasons: WakeReason[] = this.pending.size ? [...this.pending] : ['cadence'];
@@ -198,6 +208,8 @@ export class ManagerRunnerService implements DeskWakePort, OnModuleInit, OnModul
     const runId = await this.repo.createRun({ userId: owner, startedAt: now, wakeReasons: reasons, mode: this.cfg.mode });
     state.runId = runId;
     const finish = (f: Parameters<DeskManagerRepository['finishRun']>[1]) => (state.abandoned ? Promise.resolve() : this.repo.finishRun(runId, f));
+    // One read per run: the prompt and the parser agree on whether DISPATCH_PLAN exists.
+    const plans = this.plansOn();
 
     const p0 = Date.now();
     let packet: DeskPacket;
@@ -216,7 +228,7 @@ export class ManagerRunnerService implements DeskWakePort, OnModuleInit, OnModul
     let text: string;
     let aiMs: number;
     try {
-      const r = await this.llm.decide(owner, packet);
+      const r = plans ? await this.llm.decide(owner, packet, { plans: true }) : await this.llm.decide(owner, packet);
       text = r.text;
       aiMs = r.ms;
     } catch (e) {
@@ -226,7 +238,7 @@ export class ManagerRunnerService implements DeskWakePort, OnModuleInit, OnModul
     }
     if (state.abandoned) return { runId, decisions: 0 };
 
-    const parsed = parseManagerReply(text);
+    const parsed = parseManagerReply(text, { plans });
     if (!parsed.ok) {
       this.runFailed(now, `reply: ${parsed.error}`);
       await finish({ finishedAt: this.at(now, startedReal), packet, packetMs, aiMs, reply: { raw: text.slice(0, 20_000) }, error: `reply: ${parsed.error}` });
@@ -303,6 +315,20 @@ export class ManagerRunnerService implements DeskWakePort, OnModuleInit, OnModul
     if (this.failAlertAt && now.getTime() - this.failAlertAt.getTime() < FAILED_RUN_ALERT_MS) return;
     this.failAlertAt = now;
     void this.alert('desk-manager-run-failed', `Desk manager run failed: ${error.slice(0, 400)}. Nothing from that run was acted on. Further failures in the next 30 min are not announced.`);
+  }
+
+  /** TRADE_PLANS shadow / on (PLAN_DESK wired and enabled). A throwing port counts as off. */
+  private plansOn(): boolean {
+    try {
+      return this.planDesk?.enabled() === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** A plan_report wake within busyEveryMin of the last run start is left to tick (no debounce timer). */
+  private reportThrottled(now: Date): boolean {
+    return this.lastRunAt !== null && now.getTime() - this.lastRunAt.getTime() < this.cfg.busyEveryMin * 60_000;
   }
 
   private capped(): boolean {

@@ -1,5 +1,7 @@
 import { parseDeskManagerConfig } from '../desk-manager.config';
 import type { ActionResult, DeskPacket, ManagerDecision } from '../domain/desk.types';
+import { PLAN_DESK_WAKE_EVENT, PLAN_REPORT_WAKE_REASON } from '../../trade-plans/services/plan-store.service';
+import { DESK_WAKE_EVENT, DeskWakeListener, type DeskWakeEvent } from './desk-wake.listener';
 import { ManagerRunnerService } from './manager-runner.service';
 
 const T0 = new Date('2026-11-26T04:30:00.000Z'); // 10:00 IST
@@ -24,11 +26,11 @@ const PAUSE = { action: 'PAUSE_ENTRIES', scope: 'all', minutes: 30, ...ev };
 const NO_ACTION = { action: 'NO_ACTION', ...ev };
 const reply = (...decisions: unknown[]) => JSON.stringify({ summary: 'ok', decisions });
 
-function make(o: { env?: Record<string, string>; busy?: boolean; text?: string; venueOpen?: boolean; calls?: number } = {}) {
+function make(o: { env?: Record<string, string>; busy?: boolean; text?: string; venueOpen?: boolean; calls?: number; planDesk?: { enabled: () => boolean }; packet?: DeskPacket } = {}) {
   const cfg = parseDeskManagerConfig({ DESK_MANAGER: 'shadow', HUB_OWNER_USER_ID: 'owner', ...o.env });
-  const builder = { build: jest.fn(async () => PACKET), busy: jest.fn(async () => o.busy ?? false) };
+  const builder = { build: jest.fn(async () => o.packet ?? PACKET), busy: jest.fn(async () => o.busy ?? false) };
   const actions = { execute: jest.fn(async (_d: ManagerDecision): Promise<ActionResult> => ({ status: 'RECORDED', detail: 'ok' })) };
-  const llm = { decide: jest.fn(async () => ({ text: o.text ?? reply(NO_ACTION), ms: 5, model: 'm' })) };
+  const llm = { decide: jest.fn(async (..._a: unknown[]) => ({ text: o.text ?? reply(NO_ACTION), ms: 5, model: 'm' })) };
   let n = 0;
   const repo = {
     createRun: jest.fn(async () => `run${++n}`),
@@ -37,7 +39,7 @@ function make(o: { env?: Record<string, string>; busy?: boolean; text?: string; 
     setDecisionResult: jest.fn(async () => undefined),
     countAiCallsSince: jest.fn(async () => o.calls ?? 0),
   };
-  const svc = new ManagerRunnerService(cfg, builder, actions, llm as never, repo as never);
+  const svc = new ManagerRunnerService(cfg, builder, actions, llm as never, repo as never, o.planDesk);
   const alerts: string[] = [];
   const texts: string[] = [];
   svc.venueOpen = () => o.venueOpen ?? true;
@@ -306,5 +308,105 @@ describe('ManagerRunnerService', () => {
     const m = make({ env: { HUB_OWNER_USER_ID: '' } });
     await m.svc.tick(T0);
     expect(m.llm.decide).not.toHaveBeenCalled();
+  });
+});
+
+describe('ManagerRunnerService: trade plans (M1 Task 15)', () => {
+  const PLANS_PACKET = { ...PACKET, plans: blk({ plans: [], reports: [] }) } as unknown as DeskPacket;
+  const DISPATCH = {
+    action: 'DISPATCH_PLAN',
+    planId: null,
+    trackerId: null,
+    underlying: 'NIFTY',
+    direction: 'LONG',
+    setup: 'RANGE',
+    entry: { low: 23980, high: 23990 },
+    stop: { underlying: 23950 },
+    targets: { underlying: [24100] },
+    waitFor: null,
+    standAsideIf: null,
+    maxReentries: 2,
+    validMin: 120,
+    note: 'range floor 23980',
+    ...ev,
+  };
+  const WATCH = { action: 'WATCH', underlying: 'NIFTY', note: 'n', recheckMin: 10, ...ev };
+
+  it('flag off (no PLAN_DESK): a DISPATCH_PLAN reply is ok:false as a whole, runFailed as before, nothing acted on', async () => {
+    const m = make({ text: reply(EXIT, DISPATCH) });
+    await m.svc.runOnce(['manual'], T0);
+    expect(m.actions.execute).not.toHaveBeenCalled();
+    expect(m.repo.insertDecision).not.toHaveBeenCalled();
+    expect(failedAlerts(m.alerts)).toHaveLength(1);
+    expect(m.texts[0]).toMatch(/unknown action DISPATCH_PLAN/);
+    expect((m.repo.finishRun.mock.calls[0] as unknown as [string, { error: string }])[1].error).toMatch(/^reply: .*unknown action DISPATCH_PLAN/);
+    // flag off: decide is called exactly as before (no third argument)
+    expect(m.llm.decide.mock.calls[0]).toHaveLength(2);
+  });
+
+  it('PLAN_DESK present but disabled: same as flag off', async () => {
+    const m = make({ text: reply(EXIT, DISPATCH), planDesk: { enabled: () => false } });
+    await m.svc.runOnce(['manual'], T0);
+    expect(m.actions.execute).not.toHaveBeenCalled();
+    expect(failedAlerts(m.alerts)).toHaveLength(1);
+    expect(m.llm.decide.mock.calls[0]).toHaveLength(2);
+  });
+
+  it('flag on: the reply parses, decide gets { plans: true }; ORDER puts EXIT before DISPATCH_PLAN before WATCH', async () => {
+    const m = make({ text: reply(WATCH, DISPATCH, EXIT), planDesk: { enabled: () => true }, packet: PLANS_PACKET });
+    await m.svc.runOnce(['manual'], T0);
+    expect(m.llm.decide).toHaveBeenCalledWith('owner', PLANS_PACKET, { plans: true });
+    expect(failedAlerts(m.alerts)).toHaveLength(0);
+    expect(m.actions.execute.mock.calls.map((c) => (c[0] as ManagerDecision).action)).toEqual(['EXIT', 'DISPATCH_PLAN', 'WATCH']);
+  });
+
+  it('a plan_report wake wakes the runner', async () => {
+    const m = make();
+    m.svc.wake('plan_report', T0);
+    await m.svc.tick(sec(20));
+    expect(m.llm.decide).toHaveBeenCalledTimes(1);
+    expect((m.repo.createRun.mock.calls[0] as unknown as [{ wakeReasons: string[] }])[0].wakeReasons).toEqual(['plan_report']);
+  });
+
+  it('plan_report storm: many reports in the debounce window are ONE run; reports right after a run wait for the busy gap', async () => {
+    const m = make();
+    for (let s = 0; s < 15; s++) m.svc.wake('plan_report', sec(s));
+    await m.svc.tick(sec(20));
+    expect(m.llm.decide).toHaveBeenCalledTimes(1);
+    // more reports 30 s after that run: no run until busyEveryMin (3) has passed since the last run
+    for (let s = 50; s < 120; s += 5) m.svc.wake('plan_report', sec(s));
+    await m.svc.tick(sec(75));
+    await m.svc.tick(sec(120));
+    await m.svc.tick(sec(180));
+    expect(m.llm.decide).toHaveBeenCalledTimes(1);
+    await m.svc.tick(sec(200));
+    expect(m.llm.decide).toHaveBeenCalledTimes(2);
+    expect((m.repo.createRun.mock.calls[1] as unknown as [{ wakeReasons: string[] }])[0].wakeReasons).toEqual(['plan_report']);
+  });
+
+  it('a throttled plan_report never delays an urgent wake', async () => {
+    const m = make();
+    await m.svc.tick(T0);
+    m.svc.wake('plan_report', sec(10));
+    m.svc.wake('sentinel_exit', sec(15));
+    await m.svc.tick(sec(35));
+    expect(m.llm.decide).toHaveBeenCalledTimes(2);
+    expect((m.repo.createRun.mock.calls[1] as unknown as [{ wakeReasons: string[] }])[0].wakeReasons.sort()).toEqual(['plan_report', 'sentinel_exit']);
+  });
+});
+
+describe('DeskWakeListener', () => {
+  it("a 'plan_report' desk.wake event wakes the runner; unknown reasons are still dropped", () => {
+    const runner = { wake: jest.fn() };
+    const l = new DeskWakeListener(runner as never);
+    l.onWake({ reason: 'plan_report' } as DeskWakeEvent);
+    expect(runner.wake).toHaveBeenCalledWith('plan_report');
+    l.onWake({ reason: 'bogus' } as unknown as DeskWakeEvent);
+    expect(runner.wake).toHaveBeenCalledTimes(1);
+  });
+
+  it('the trade-plans store emits the reason the listener accepts', () => {
+    expect(PLAN_REPORT_WAKE_REASON).toBe('plan_report');
+    expect(PLAN_DESK_WAKE_EVENT).toBe(DESK_WAKE_EVENT);
   });
 });

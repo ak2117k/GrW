@@ -53,6 +53,8 @@ export class ManagerLlmService {
   private authoritySystem: string | null = null;
   /** The news variants, keyed by the base prompt they extend. */
   private readonly newsSystem = new Map<string, string>();
+  /** M1 Task 15: the PLANS variants (TRADE_PLANS shadow / on), keyed by authority|news. */
+  private readonly plansSystem = new Map<string, string>();
 
   constructor(
     private readonly config: ConfigService,
@@ -68,7 +70,18 @@ export class ManagerLlmService {
    * The system prompt in force: today's (off), or with the trade-agents / briefs section (authority live).
    * `news`: the packet carries a news block (NEWS_ENGINE shadow / on) ⇒ plus the NEWS section; else unchanged.
    */
-  systemPrompt(opts: { news?: boolean } = {}): string {
+  systemPrompt(opts: { news?: boolean; plans?: boolean } = {}): string {
+    // M1 Task 15: `plans` (the runner's PLAN_DESK is enabled) adds the PLANS section; without it, unchanged.
+    if (opts.plans) {
+      const authority = authorityLive(this.authority);
+      const key = `${authority}|${opts.news === true}`;
+      let hit = this.plansSystem.get(key);
+      if (hit === undefined) {
+        hit = managerSystemPrompt(this.cfg, { authority, news: opts.news === true, plans: true });
+        this.plansSystem.set(key, hit);
+      }
+      return hit;
+    }
     const base = authorityLive(this.authority)
       ? (this.authoritySystem ??= managerSystemPrompt(this.cfg, { authority: true }))
       : (this.system ??= managerSystemPrompt(this.cfg));
@@ -103,16 +116,17 @@ export class ManagerLlmService {
       .join('');
   }
 
-  async decide(userId: string, packet: DeskPacket): Promise<ManagerLlmReply> {
+  async decide(userId: string, packet: DeskPacket, opts: { plans?: boolean } = {}): Promise<ManagerLlmReply> {
     const started = Date.now();
     const news = packet.news !== undefined;
+    const plans = opts.plans === true;
     const request: TransportRequest = {
       model: this.cfg.model,
       max_tokens: MAX_TOKENS,
       // No output_config.format: Vertex refused this schema ("compiled grammar is too large", 2026-11-27). The
       // prompt states the reply contract and parseManagerReply re-checks every field, so nothing is lost.
       output_config: { effort: 'high' },
-      system: [{ type: 'text', text: this.systemPrompt({ news }), cache_control: { type: 'ephemeral' } }],
+      system: [{ type: 'text', text: plans ? this.systemPrompt({ news, plans }) : this.systemPrompt({ news }), cache_control: { type: 'ephemeral' } }],
       messages: [{ role: 'user', content: managerUserMessage(packet) }],
       cli: { effort: 'high' },
     };
@@ -129,7 +143,7 @@ export class ManagerLlmService {
       .filter((b) => b.type === 'text')
       .map((b) => b.text ?? '')
       .join('');
-    return { text, ms: Date.now() - started, model: this.cfg.model, promptVersion: managerPromptVersion({ news }) };
+    return { text, ms: Date.now() - started, model: this.cfg.model, promptVersion: plans ? managerPromptVersion({ news, plans }) : managerPromptVersion({ news }) };
   }
 
   /**

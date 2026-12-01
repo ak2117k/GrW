@@ -13,6 +13,7 @@ import type { SignalView } from '../../signal-trader/domain/signal.types';
 import { preSendChecks } from '../../signal-trader/services/pre-send-checks';
 import { SignalExecutorService } from '../../signal-trader/services/signal-executor.service';
 import { SIGNAL_FUNDS, SIGNAL_QUOTES, SIGNAL_TRADER_CONFIG, type FundsLike, type QuotesLike } from '../../signal-trader/services/signal-trader.service';
+import { PLAN_DESK, type PlanDeskPort } from '../../trade-plans/trade-plans.tokens';
 import { DESK_MANAGER_CONFIG, type DeskManagerConfig } from '../desk-manager.config';
 import { authorityLive } from '../domain/authority';
 import {
@@ -215,6 +216,9 @@ export class DeskActionsService implements DeskActionsPort {
     @Optional() @Inject(AUTHORITY_STATE) private readonly authority?: AuthorityStatePort | null,
     // News engine: re-reads a news lead's kind state at act / fire time (I3). Absent ⇒ a news-lead OPEN is refused.
     @Optional() @Inject(DESK_NEWS) private readonly news?: Pick<DeskNewsPort, 'actsNow'> | null,
+    // M1 Task 15 (Task 27 wires): DISPATCH_PLAN goes through it; plan-owned trackers are read-only to EXIT/BOOK/TIGHTEN.
+    // Absent or disabled ⇒ DISPATCH_PLAN refused and every other action exactly as before.
+    @Optional() @Inject(PLAN_DESK) private readonly planDesk?: Pick<PlanDeskPort, 'enabled' | 'dispatch' | 'ownsTracker'> | null,
   ) {
     this.env = env ?? process.env;
   }
@@ -226,14 +230,22 @@ export class DeskActionsService implements DeskActionsPort {
         case 'OPEN':
           return await this.open(d, ctx);
         case 'EXIT':
-        case 'BOOK':
+        case 'BOOK': {
           if (mode === 'off') return refused('mode off');
           if (!this.exits) return failed('exit actions not wired');
+          const owned = await this.planOwns(d.trackerId, ctx);
+          if (owned) return owned;
           return await this.exits.exit(d.trackerId, d.action, d.reason, ctx);
-        case 'TIGHTEN':
+        }
+        case 'TIGHTEN': {
           if (mode === 'off') return refused('mode off');
           if (!this.exits) return failed('exit actions not wired');
+          const owned = await this.planOwns(d.trackerId, ctx);
+          if (owned) return owned;
           return await this.exits.tighten(d.trackerId, d.underlyingStop, d.reason, ctx);
+        }
+        case 'DISPATCH_PLAN':
+          return await this.dispatchPlan(d, ctx);
         case 'PAUSE_ENTRIES':
         case 'RESUME':
           return await this.pauseOrResume(d, ctx);
@@ -246,6 +258,44 @@ export class DeskActionsService implements DeskActionsPort {
       this.logger.warn(`[desk-manager] ${d.action} (decision ${ctx.decisionId}) failed: ${errText(err)}`);
       return failed(errText(err).slice(0, 300));
     }
+  }
+
+  /**
+   * M1 Task 15: the Supreme sets up (or re-sets) a trade plan. Desk mode off → refused; no PLAN_DESK or plans
+   * disabled (TRADE_PLANS off) → refused; else the plan desk dispatches it for the owner. `ref` = the plan id.
+   */
+  private async dispatchPlan(d: Extract<ManagerDecision, { action: 'DISPATCH_PLAN' }>, ctx: ActionContext): Promise<ActionResult> {
+    if (ctx.cfg.mode === 'off') return refused('mode off');
+    if (!this.planDesk || !this.planDesk.enabled()) return refused('plans not wired');
+    const owner = ctx.cfg.ownerUserId;
+    if (!owner) return refused('no owner (HUB_OWNER_USER_ID)');
+    // The plan's input is the decision minus the desk's own fields (action, evidence); reason stays.
+    const { action, evidence, ...input } = d;
+    void action;
+    void evidence;
+    const r = await this.planDesk.dispatch(input, { userId: owner, runId: ctx.runId, decisionId: ctx.decisionId, now: ctx.now });
+    return { status: r.status, detail: r.detail, ...(r.planId ? { ref: r.planId } : {}) };
+  }
+
+  /**
+   * M1 Task 15, one decider per trade: a tracker a plan owns (TRADE_PLANS=on, live plan) is read-only to the desk's
+   * EXIT / BOOK / TIGHTEN — the plan decides its exits. The hard-loss backstop and the kill switch are not desk actions
+   * and stay above everyone. Plans disabled → no ownership read at all (no I/O). A failed ownership read keeps the
+   * legacy protective path (fail open on exits, as target-watch does).
+   */
+  private async planOwns(trackerId: string, ctx: ActionContext): Promise<ActionResult | null> {
+    if (!this.planDesk || !this.planDesk.enabled()) return null;
+    let owned: boolean;
+    try {
+      owned = (await this.planDesk.ownsTracker(trackerId)) === true;
+    } catch (err) {
+      this.logger.warn(`[desk-manager] plan ownership read for ${trackerId} failed (${errText(err)}): desk action goes ahead`);
+      return null;
+    }
+    if (!owned) return null;
+    const plans = ctx.packet?.plans?.status === 'present' && Array.isArray(ctx.packet.plans.value?.plans) ? ctx.packet.plans.value.plans : [];
+    const planId = plans.find((p) => p.trackerId === trackerId)?.id ?? '?';
+    return refused(`PLAN_OWNS: plan ${planId} owns this trade`);
   }
 
   private async pauseOrResume(d: Extract<ManagerDecision, { action: 'PAUSE_ENTRIES' | 'RESUME' }>, ctx: ActionContext): Promise<ActionResult> {

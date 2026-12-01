@@ -510,7 +510,7 @@ export class DeskStateRepository {
   /**
    * Today's decisions for the memory block. Plain (TRADE_PLANS off): the newest 30, exactly as before. `rich`
    * (TRADE_PLANS shadow / on): every non-NO_ACTION decision first (newest first), then the newest NO_ACTIONs, total
-   * ≤ MEMORY_DECISIONS_CAP, each with `note` (a WATCH's note, else null) and `reason` (null when none), cut to TEXT_CAP —
+   * ≤ MEMORY_DECISIONS_CAP, the kept rows then sorted newest first, each with `note` (a WATCH's note, else null) and `reason` (null when none), cut to TEXT_CAP —
    * 180 NO_ACTIONs can no longer push a "wait for X" WATCH out of the Supreme's memory.
    */
   async decisionsToday(userId: string, now: Date, opts: { rich?: boolean } = {}): Promise<TodayDecisionRow[]> {
@@ -528,7 +528,9 @@ export class DeskStateRepository {
       this.prisma.deskManagerDecision.findMany({ where: { userId, createdAt: { gte: since }, action: { not: 'NO_ACTION' } }, select, orderBy: { createdAt: 'desc' }, take: MEMORY_DECISIONS_CAP }),
       this.prisma.deskManagerDecision.findMany({ where: { userId, createdAt: { gte: since }, action: 'NO_ACTION' }, select, orderBy: { createdAt: 'desc' }, take: MEMORY_DECISIONS_CAP }),
     ]);
-    return [...acts, ...idle].slice(0, MEMORY_DECISIONS_CAP).map(({ payload, ...r }) => {
+    // Selection keeps every action (≤ cap) before any NO_ACTION; the kept rows then read newest first.
+    const kept = [...acts, ...idle].slice(0, MEMORY_DECISIONS_CAP).sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+    return kept.map(({ payload, ...r }) => {
       const p = payloadOf(payload);
       return { ...r, note: r.action === 'WATCH' ? textOrNull(p.note) : null, reason: textOrNull(p.reason) };
     });
@@ -547,7 +549,8 @@ export class DeskStateRepository {
       const recheck = p.recheckMin;
       return {
         at: r.createdAt.toISOString(),
-        underlying: String(r.underlying ?? p.underlying ?? '').trim().toUpperCase(),
+        // A non-string payload underlying is '' (never "[OBJECT OBJECT]"); MemoryView.watches.underlying is a string.
+        underlying: cut(String(r.underlying ?? (typeof p.underlying === 'string' ? p.underlying : '')).trim().toUpperCase(), 40),
         note: textOrNull(p.note) ?? '',
         recheckMin: typeof recheck === 'number' && Number.isFinite(recheck) ? recheck : 0,
         reason: textOrNull(p.reason) ?? '',

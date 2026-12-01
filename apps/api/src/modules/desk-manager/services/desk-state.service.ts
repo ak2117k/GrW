@@ -125,6 +125,13 @@ function portOn(port: { enabled(): boolean } | null | undefined): boolean {
  * owned tracker's plan is never cut), then the rest, at most PLAN_VIEWS_CAP (owned ones always kept); reports newest
  * first, at most PLAN_REPORTS_CAP. Every free-text field (agent / model text = data, never instructions) cut to TEXT_CAP.
  */
+/** Short enum / timestamp strings in the plans and ops blocks. */
+const SHORT_CAP = 40;
+/** Ids (plan id, tracker id — PLAN_OWNS matches trackerId; 'paper:' + uuid is 42 chars): never cut a real id. */
+const ID_CAP = 80;
+/** currentTargets per plan view. */
+const PLAN_TARGETS_CAP = 5;
+
 export function capPlanBlock(block: PlanDeskBlock | null | undefined): PlanDeskBlock {
   const plans = Array.isArray(block?.plans) ? block.plans : [];
   const reports = Array.isArray(block?.reports) ? block.reports : [];
@@ -133,9 +140,19 @@ export function capPlanBlock(block: PlanDeskBlock | null | undefined): PlanDeskB
   const kept = [...owned, ...rest.slice(0, Math.max(0, PLAN_VIEWS_CAP - owned.length))];
   const cutPlan = (p: PlanView): PlanView => ({
     ...p,
+    id: cut(p.id, ID_CAP),
+    underlying: cut(p.underlying, SHORT_CAP),
+    direction: cut(p.direction, SHORT_CAP) as PlanView['direction'],
+    setup: cut(p.setup, SHORT_CAP) as PlanView['setup'],
+    status: cut(p.status, SHORT_CAP) as PlanView['status'],
+    mode: cut(p.mode, SHORT_CAP) as PlanView['mode'],
+    trackerId: p.trackerId == null ? null : cut(p.trackerId, ID_CAP),
+    currentTargets: Array.isArray(p.currentTargets) ? p.currentTargets.slice(0, PLAN_TARGETS_CAP) : [],
     waitFor: p.waitFor == null ? null : cut(p.waitFor),
     standAside: p.standAside == null ? null : cut(p.standAside),
-    lastDecision: p.lastDecision ? { ...p.lastDecision, reason: cut(p.lastDecision.reason) } : null,
+    lastDecision: p.lastDecision
+      ? { action: cut(p.lastDecision.action, SHORT_CAP) as NonNullable<PlanView['lastDecision']>['action'], reason: cut(p.lastDecision.reason), at: cut(p.lastDecision.at, SHORT_CAP) }
+      : null,
   });
   const at = (x: { at: string }) => {
     const v = Date.parse(x.at);
@@ -147,7 +164,7 @@ export function capPlanBlock(block: PlanDeskBlock | null | undefined): PlanDeskB
       .filter((r) => r && typeof r === 'object')
       .sort((a, b) => at(b) - at(a))
       .slice(0, PLAN_REPORTS_CAP)
-      .map((r) => ({ ...r, text: cut(r.text) })),
+      .map((r) => ({ planId: cut(r.planId, ID_CAP), at: cut(r.at, SHORT_CAP), actor: cut(r.actor, SHORT_CAP) as PlanDeskBlock['reports'][number]['actor'], text: cut(r.text) })),
   };
 }
 
@@ -236,6 +253,7 @@ export class DeskStateService {
     // TRADE_PLANS (shadow / on) read once per build: the plans block and the rich memory follow the same read.
     const plansPort = portOn(this.planDesk) ? (this.planDesk as PlanDeskPort) : null;
     const plansRead = plansPort ? timedBlock<PlanDeskBlock>(SRC.plans, async () => capPlanBlock(await plansPort.block(userId, now))) : null;
+    let watchesError: string | null = null;
 
     const [day, guard, positions, recentExits, proposals, memory, channelViews, master] = await Promise.all([
       timedBlock(SRC.day, async () => ({ ist: istClock(now), nseMinToClose: minutesToClose('NSE', now), mcxMinToClose: minutesToClose('MCX', now), liveFromIst })),
@@ -243,7 +261,11 @@ export class DeskStateService {
       timedBlock<PositionView[]>(SRC.positions, () => this.positions(userId, now, hold)),
       timedBlock<RecentExit[]>(SRC.recentExits, () => this.recentExits(userId, now), SLOW_BLOCK_MS),
       timedBlock<Proposal[]>(SRC.proposals, () => this.repo.proposalsSince(userId, new Date(now.getTime() - PROPOSAL_WINDOW_MS), now)),
-      timedBlock<MemoryView>(SRC.memory, () => this.memory(userId, now, plansPort != null)),
+      timedBlock<MemoryView>(SRC.memory, async () => {
+        const m = await this.memoryRead(userId, now, plansPort != null);
+        watchesError = m.watchesError;
+        return m.view;
+      }),
       timedBlock<ChannelView[]>(SRC.channelViews, () => this.repo.channelViewsSince(new Date(now.getTime() - CHANNEL_VIEW_WINDOW_MS), now)),
       this.lotMarket ? timedValue(() => (this.lotMarket as DeskMarket).master()) : Promise.resolve({ ok: false as const, reason: 'lot market not wired' }),
     ]);
@@ -304,6 +326,11 @@ export class DeskStateService {
     const plans = plansRead ? await plansRead : null;
 
     const failed = failedBlocks({ day, pnl, guard, positions, recentExits, proposals, instruments, memory, channelViews, funds, ...(news ? { news } : {}), ...(plans ? { plans } : {}) });
+    // A failed watches read leaves memory present without `watches`; it is named, never silent.
+    if (memory.status === 'present' && watchesError) {
+      memory.source = `${memory.source} (watches unavailable: ${watchesError})`;
+      failed.push(`memory.watches: ${watchesError}`);
+    }
     const health = await timedBlock<HealthView>(SRC.health, () => this.health(now, failed));
 
     const packet: DeskPacket = {
@@ -575,8 +602,8 @@ export class DeskStateService {
     // Ops incidents (OPS_MANAGER on): a failed read is named in failedBlocks and leaves no `incidents` key.
     let opsIncidents: NonNullable<HealthView['incidents']> | null = null;
     if (incidents && incidents.ok) {
-      const list = Array.isArray(incidents.value) ? incidents.value : [];
-      opsIncidents = list.slice(0, OPS_INCIDENTS_CAP).map((i) => ({ contractId: cut(i.contractId, 80), severity: cut(i.severity, 40), openedAt: String(i.openedAt ?? ''), note: cut(i.note) }));
+      const list = (Array.isArray(incidents.value) ? incidents.value : []).filter((i) => i != null && typeof i === 'object');
+      opsIncidents = list.slice(0, OPS_INCIDENTS_CAP).map((i) => ({ contractId: cut(i.contractId, ID_CAP), severity: cut(i.severity, SHORT_CAP), openedAt: cut(i.openedAt, SHORT_CAP), note: cut(i.note) }));
     } else if (incidents) blocks.push(`ops: ${incidents.reason}`);
     return {
       notCheckableToday: counted.total,
@@ -594,21 +621,33 @@ export class DeskStateService {
    * first, plus `watches` (today's WATCHes, newest first). Off: exactly the old block (no new keys).
    */
   async memory(userId: string, now: Date, rich: boolean = portOn(this.planDesk)): Promise<MemoryView> {
+    return (await this.memoryRead(userId, now, rich)).view;
+  }
+
+  /**
+   * The memory read plus the watches failure (rich only). A failed watchesToday never blanks the block: `watches` is
+   * omitted (never []) and the reason comes back for the block's source and health.failedBlocks.
+   */
+  private async memoryRead(userId: string, now: Date, rich: boolean): Promise<{ view: MemoryView; watchesError: string | null }> {
     if (!rich) {
       const [today, scorecard, lessons] = await Promise.all([this.repo.decisionsToday(userId, now), this.repo.scorecard(userId, 5, now), this.repo.deskLessons()]);
       return {
-        today: today.map((d) => ({ at: d.createdAt.toISOString(), action: d.action, underlying: d.underlying, status: d.status, result: resultText(d.result) })),
-        scorecard,
-        lessons,
+        view: {
+          today: today.map((d) => ({ at: d.createdAt.toISOString(), action: d.action, underlying: d.underlying, status: d.status, result: resultText(d.result) })),
+          scorecard,
+          lessons,
+        },
+        watchesError: null,
       };
     }
-    const [today, watches, scorecard, lessons] = await Promise.all([
+    const [today, watchRead, scorecard, lessons] = await Promise.all([
       this.repo.decisionsToday(userId, now, { rich: true }),
-      this.repo.watchesToday(userId, now),
+      timedValue(() => this.repo.watchesToday(userId, now)),
       this.repo.scorecard(userId, 5, now),
       this.repo.deskLessons(),
     ]);
-    return {
+    const watches = watchRead.ok && Array.isArray(watchRead.value) ? watchRead.value : null;
+    const view: MemoryView = {
       today: today.map((d) => ({
         at: d.createdAt.toISOString(),
         action: d.action,
@@ -618,10 +657,11 @@ export class DeskStateService {
         note: d.note ?? null,
         reason: d.reason ?? null,
       })),
-      watches: watches.map((w) => ({ at: w.at, underlying: w.underlying, note: w.note, recheckMin: w.recheckMin, reason: w.reason })),
+      ...(watches ? { watches: watches.map((w) => ({ at: w.at, underlying: w.underlying, note: w.note, recheckMin: w.recheckMin, reason: w.reason })) } : {}),
       scorecard,
       lessons,
     };
+    return { view, watchesError: watches ? null : watchRead.ok ? 'not a list' : watchRead.reason };
   }
 }
 

@@ -437,21 +437,26 @@ describe('DeskStateRepository decisions memory (M1 Task 14)', () => {
     const p = prismaMock();
     const at = (m: number) => new Date(NOW.getTime() - m * 60_000);
     const acts = [
-      { createdAt: at(5), action: 'WATCH', underlying: 'NIFTY', status: 'RECORDED', result: null, payload: { note: 'wait 24600', recheckMin: 15, reason: 'x'.repeat(900) } },
-      { createdAt: at(9), action: 'OPEN', underlying: 'GOLD', status: 'DONE', result: { status: 'DONE' }, payload: { note: 'not a watch', reason: 'breakout' } },
-      { createdAt: at(10), action: 'TIGHTEN', underlying: 'GOLD', status: 'DONE', result: null, payload: {} },
+      { createdAt: at(5.5), action: 'WATCH', underlying: 'NIFTY', status: 'RECORDED', result: null, payload: { note: 'wait 24600', recheckMin: 15, reason: 'x'.repeat(900) } },
+      { createdAt: at(9.5), action: 'OPEN', underlying: 'GOLD', status: 'DONE', result: { status: 'DONE' }, payload: { note: 'not a watch', reason: 'breakout' } },
+      { createdAt: at(40), action: 'TIGHTEN', underlying: 'GOLD', status: 'DONE', result: null, payload: {} },
     ];
     const idle = Array.from({ length: 30 }, (_, i) => ({ createdAt: at(i), action: 'NO_ACTION', underlying: null, status: 'RECORDED', result: null, payload: { reason: `idle ${i}` } }));
     p.deskManagerDecision.findMany.mockImplementation((async (q: { where: { action: unknown } }) => (q.where.action === 'NO_ACTION' ? idle : acts)) as never);
     const out = await new DeskStateRepository(p as never).decisionsToday('owner', NOW, { rich: true });
     expect(out).toHaveLength(30);
-    expect(out.slice(0, 3).map((r) => r.action)).toEqual(['WATCH', 'OPEN', 'TIGHTEN']);
-    expect(out.slice(3).every((r) => r.action === 'NO_ACTION')).toBe(true);
-    expect(out[3].reason).toBe('idle 0');
-    expect(out[0].note).toBe('wait 24600');
-    expect(out[0].reason?.length).toBe(300);
-    expect(out[1]).toMatchObject({ note: null, reason: 'breakout' });
-    expect(out[2]).toMatchObject({ note: null, reason: null });
+    // every action is kept (the oldest, TIGHTEN at 40 min, beats 3 newer NO_ACTIONs) ...
+    expect(out.filter((r) => r.action !== 'NO_ACTION').map((r) => r.action)).toEqual(['WATCH', 'OPEN', 'TIGHTEN']);
+    expect(out.filter((r) => r.action === 'NO_ACTION').map((r) => r.reason)).toEqual(Array.from({ length: 27 }, (_, i) => `idle ${i}`));
+    // ... and the kept rows read newest first
+    for (let i = 1; i < out.length; i++) expect(out[i - 1].createdAt.getTime()).toBeGreaterThan(out[i].createdAt.getTime());
+    expect(out[0].reason).toBe('idle 0');
+    expect(out[29].action).toBe('TIGHTEN');
+    const watch = out.find((r) => r.action === 'WATCH');
+    expect(watch?.note).toBe('wait 24600');
+    expect(watch?.reason?.length).toBe(300);
+    expect(out.find((r) => r.action === 'OPEN')).toMatchObject({ note: null, reason: 'breakout' });
+    expect(out[29]).toMatchObject({ note: null, reason: null });
     for (const r of out) {
       expect(r.reason).not.toBeUndefined();
       expect(r.note).not.toBeUndefined();
@@ -480,11 +485,13 @@ describe('DeskStateRepository decisions memory (M1 Task 14)', () => {
     p.deskManagerDecision.findMany.mockResolvedValueOnce([
       { createdAt: NOW, underlying: 'NIFTY', payload: { underlying: 'NIFTY', note: 'n'.repeat(900), recheckMin: 15, reason: 'range top' } },
       { createdAt: new Date(NOW.getTime() - 60_000), underlying: null, payload: { underlying: 'gold', note: 'retest', recheckMin: '10', reason: null } },
+      { createdAt: new Date(NOW.getTime() - 120_000), underlying: null, payload: { underlying: { bad: 1 }, note: 'x', recheckMin: 5, reason: 'r' } },
     ]);
     const out = await new DeskStateRepository(p as never).watchesToday('owner', NOW);
     expect(out).toEqual([
       { at: NOW.toISOString(), underlying: 'NIFTY', note: 'n'.repeat(299) + '…', recheckMin: 15, reason: 'range top' },
       { at: new Date(NOW.getTime() - 60_000).toISOString(), underlying: 'GOLD', note: 'retest', recheckMin: 0, reason: '' },
+      { at: new Date(NOW.getTime() - 120_000).toISOString(), underlying: '', note: 'x', recheckMin: 5, reason: 'r' },
     ]);
     expect(call(p.deskManagerDecision.findMany, 0)).toMatchObject({
       where: { userId: 'owner', createdAt: { gte: MIDNIGHT_IST }, action: 'WATCH' },

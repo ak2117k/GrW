@@ -592,17 +592,54 @@ describe('DeskStateService Supreme blocks (TRADE_PLANS: plans, WATCH memory, ops
     expect(watches).toHaveLength(3);
     expect(watches.map((w) => w.note)).toEqual(['wait for a 15m close above 24600', 'wait for a 15m close above 24601', 'wait for a 15m close above 24602']);
     expect(watches.map((w) => w.reason)).toEqual(['range top 0', 'range top 1', 'range top 2']);
-    expect(today.slice(0, 3).every((d) => d.action === 'WATCH')).toBe(true);
+    // newest first after selection: the 27 newest NO_ACTIONs, then the 3 (older) WATCHes — kept although older
+    expect(today.slice(27).every((d) => d.action === 'WATCH')).toBe(true);
+    for (let i = 1; i < today.length; i++) expect(Date.parse(today[i - 1].at)).toBeGreaterThan(Date.parse(today[i].at));
     for (const d of today) {
       expect(d.reason).not.toBeUndefined();
       expect(d.note).not.toBeUndefined();
     }
-    expect(today[3]).toMatchObject({ action: 'NO_ACTION', reason: 'idle 0', note: null });
+    expect(today[0]).toMatchObject({ action: 'NO_ACTION', reason: 'idle 0', note: null });
     expect(p.memory.value?.watches).toEqual([
       { at: new Date(NOW.getTime() - 30 * 60_000).toISOString(), underlying: 'NIFTY', note: 'wait for a 15m close above 24600', recheckMin: 15, reason: 'range top 0' },
       { at: new Date(NOW.getTime() - 90 * 60_000).toISOString(), underlying: 'NIFTY', note: 'wait for a 15m close above 24601', recheckMin: 15, reason: 'range top 1' },
       { at: new Date(NOW.getTime() - 150 * 60_000).toISOString(), underlying: 'NIFTY', note: 'wait for a 15m close above 24602', recheckMin: 15, reason: 'range top 2' },
     ]);
+  });
+
+  it('review r1: watchesToday rejects → memory present, today[] rich, no watches key, the failure named (source + failedBlocks)', async () => {
+    const repo = repoMock({
+      decisionsToday: jest.fn(async () => [{ createdAt: NOW, action: 'WATCH', underlying: 'NIFTY', status: 'RECORDED', result: null, note: 'wait 24600', reason: 'range top' }]),
+      watchesToday: jest.fn(async () => {
+        throw new Error('watch read down');
+      }),
+    });
+    const p = await withPorts(repo, planDesk({ plans: [], reports: [] })).build('owner', NOW, cfg);
+    expect(p.memory.status).toBe('present');
+    expect(p.memory.value?.today[0]).toMatchObject({ note: 'wait 24600', reason: 'range top' });
+    expect('watches' in (p.memory.value ?? {})).toBe(false);
+    expect(p.memory.source).toMatch(/watches unavailable: watch read down/);
+    expect(p.health.value?.failedBlocks).toContain('memory.watches: watch read down');
+  });
+
+  it('review r1: short plan strings cut to 40, currentTargets ≤ 5, report ids cut; a null incident element is skipped, openedAt cut to 40', async () => {
+    const big = 'q'.repeat(500);
+    const pd = planDesk({
+      plans: [planView(1, { id: big, underlying: big, status: big, mode: big, trackerId: big, direction: big, setup: big, currentTargets: [1, 2, 3, 4, 5, 6, 7, 8], lastDecision: { action: big, reason: 'r', at: big } })],
+      reports: [{ planId: big, at: big, actor: big, text: 't' }],
+    });
+    const ops = { enabled: () => true, openTradingIncidents: async () => [null, 'junk', { contractId: 'c1', severity: 'TRADING', openedAt: big, note: 'n' }] };
+    const p = await withPorts(repoMock(), pd, ops).build('owner', NOW, cfg);
+    const v = p.plans?.value?.plans[0];
+    for (const s of [v?.underlying, v?.status, v?.mode, v?.direction, v?.setup, v?.lastDecision?.action, v?.lastDecision?.at]) expect(String(s).length).toBeLessThanOrEqual(40);
+    // ids (PLAN_OWNS matches trackerId; 'paper:' + uuid is 42 chars) get the wider id cap, never 40
+    for (const s of [v?.id, v?.trackerId]) expect(String(s).length).toBeLessThanOrEqual(80);
+    expect(v?.currentTargets).toEqual([1, 2, 3, 4, 5]);
+    const r = p.plans?.value?.reports[0];
+    expect(String(r?.planId).length).toBeLessThanOrEqual(80);
+    for (const s of [r?.at, r?.actor]) expect(String(s).length).toBeLessThanOrEqual(40);
+    expect(p.health.value?.incidents).toHaveLength(1);
+    expect(p.health.value?.incidents?.[0].openedAt.length).toBeLessThanOrEqual(40);
   });
 
   it('DESK_OPS returns 1 TRADING incident → health.incidents length 1 (note cut)', async () => {

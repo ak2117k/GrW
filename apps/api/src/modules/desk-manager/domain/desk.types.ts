@@ -4,6 +4,7 @@
  */
 import type { NewsKind, NewsKindState, ThreadView } from '../../news-engine/domain/news-engine.types';
 import type { DeskManagerConfig } from '../desk-manager.config';
+import type { DispatchPlanInput, PlanDeskBlock } from '../../trade-plans/domain/plan.types';
 
 export type DeskMode = 'off' | 'shadow' | 'live';
 
@@ -153,7 +154,19 @@ export interface HealthView {
   feed: string;
   agents: Record<string, string>;
   failedBlocks: string[];
+  /**
+   * Open trading-affecting ops incidents (ops manager, via DeskOpsPort). Absent (no key at all) while the port is
+   * missing or off, so the packet is exactly as before.
+   */
+  incidents?: Array<{ contractId: string; severity: string; openedAt: string; note: string }>;
 }
+
+/** The ops manager's desk provider. Absent or enabled() false => no `health.incidents` key: the packet is unchanged. */
+export interface DeskOpsPort {
+  enabled(): boolean;
+  openTradingIncidents(now: Date): Promise<NonNullable<HealthView['incidents']>>;
+}
+export const DESK_OPS = Symbol('DESK_OPS');
 
 export interface Scorecard {
   sessions: number;
@@ -165,7 +178,13 @@ export interface Scorecard {
 }
 
 export interface MemoryView {
-  today: Array<{ at: string; action: string; underlying: string | null; status: string; result: string | null }>;
+  /**
+   * Today's decisions. `note` (a WATCH's note, else null) and `reason` (the decision's reason) are the Supreme's richer
+   * memory (TRADE_PLANS shadow / on); absent while TRADE_PLANS is off, so the packet is exactly as before.
+   */
+  today: Array<{ at: string; action: string; underlying: string | null; status: string; result: string | null; note?: string | null; reason?: string | null }>;
+  /** Today's WATCH notes, newest first (TRADE_PLANS shadow / on only; absent otherwise). */
+  watches?: Array<{ at: string; underlying: string; note: string; recheckMin: number; reason: string }>;
   scorecard: Scorecard | null;
   lessons: string[];
 }
@@ -188,6 +207,8 @@ export interface DeskPacket {
   channelViews?: Block<ChannelView[]>;
   /** News engine thread views + event-risk lines. Absent (no key at all) while NEWS_ENGINE is off or not wired. */
   news?: Block<DeskNewsBlock>;
+  /** Trade plans + their reports (the Supreme's plans port). Absent (no key at all) while TRADE_PLANS is off or not wired. */
+  plans?: Block<PlanDeskBlock>;
 }
 
 /** What an OPEN on a news lead may do: context = never OPEN on it; paper = NEWS_LEAD paper ledger; live = the normal path. */
@@ -270,10 +291,15 @@ export type ManagerDecision =
   | ({ action: 'FLAG_DATA_HOLE'; what: string; impact: string } & Why)
   | ({ action: 'NO_ACTION'; proposalRef?: string } & Why)
   /** Trade agent exit authority: the supreme writes (replaces) the trade brief of one live position. */
-  | ({ action: 'BRIEF'; trackerId: string; text: string } & Why);
+  | ({ action: 'BRIEF'; trackerId: string; text: string } & Why)
+  /**
+   * TRADE_PLANS shadow / on: set up (or re-set, with planId) a plan for a setup, with or without a position. The plan
+   * then owns SL / targets / re-entries of the trades it holds.
+   */
+  | ({ action: 'DISPATCH_PLAN' } & Omit<DispatchPlanInput, 'reason'> & Why);
 
 export type ManagerAction = ManagerDecision['action'];
-export const MANAGER_ACTIONS: readonly ManagerAction[] = ['OPEN', 'EXIT', 'BOOK', 'TIGHTEN', 'PAUSE_ENTRIES', 'RESUME', 'WATCH', 'FLAG_DATA_HOLE', 'NO_ACTION', 'BRIEF'];
+export const MANAGER_ACTIONS: readonly ManagerAction[] = ['OPEN', 'EXIT', 'BOOK', 'TIGHTEN', 'PAUSE_ENTRIES', 'RESUME', 'WATCH', 'FLAG_DATA_HOLE', 'NO_ACTION', 'BRIEF', 'DISPATCH_PLAN'];
 
 /** A trade brief's text bounds (the BRIEF action). */
 export const BRIEF_MIN_CHARS = 20;
@@ -323,6 +349,7 @@ export type WakeReason =
   | 'guard_change'
   | 'target_crossed'
   | 'watch_recheck'
+  | 'plan_report'
   | 'manual';
 
 /** Tags on the manager's paper trades (shadow mode) and signal_orders.source on its live orders. */

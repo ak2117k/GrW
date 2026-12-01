@@ -92,3 +92,85 @@ describe('validateDecision', () => {
     expect(validateDecision(b('t1', 'x'.repeat(1501)), packet()).join()).toMatch(/outside 20–1500/);
   });
 });
+
+describe('validateDecision DISPATCH_PLAN (Supreme M1, Task 10)', () => {
+  type Dispatch = Extract<ManagerDecision, { action: 'DISPATCH_PLAN' }>;
+  const D: Dispatch = {
+    action: 'DISPATCH_PLAN', underlying: 'LUPIN', direction: 'LONG', setup: 'RANGE', entry: { low: 1940, high: 1942 },
+    stop: { underlying: 1936 }, targets: { underlying: [1984] }, waitFor: null, standAsideIf: null, maxReentries: 2, validMin: 240,
+    note: 'range floor', reason: 'r', evidence: ['LUPIN ltp 1941'],
+  };
+  const d = (o: Partial<Dispatch>) => ({ ...D, ...o }) as ManagerDecision;
+  const plansPacket = (withPlans = true): DeskPacket => {
+    const p = packet();
+    (p.instruments.value as Record<string, InstrumentView>).LUPIN = inst('LUPIN', 1941);
+    if (withPlans)
+      p.plans = blk({
+        plans: [{ id: 'p1', underlying: 'LUPIN', direction: 'LONG', setup: 'RANGE', status: 'WATCHING', mode: 'shadow', trackerId: null, currentSl: 1936, currentTargets: [1984], lotsOpen: 0, reEntriesUsed: 0, waitFor: null, standAside: null, lastDecision: null }],
+        reports: [],
+      }) as DeskPacket['plans'];
+    return p;
+  };
+
+  it('a sound LONG range plan is valid (mid 1941, risk 5, reward 43); a SHORT one too; no entry measures from the LTP', () => {
+    expect(validateDecision(D, plansPacket())).toEqual([]);
+    expect(validateDecision(d({ direction: 'SHORT', entry: null, stop: { underlying: 1950 }, targets: { underlying: [1920] } }), plansPacket())).toEqual([]);
+    expect(validateDecision(d({ entry: null, stop: { underlying: 1930 }, targets: { underlying: [1960] } }), plansPacket())).toEqual([]);
+  });
+
+  it('validate LONG with stop above LTP → problem (and SHORT with stop below LTP)', () => {
+    expect(validateDecision(d({ stop: { underlying: 1945 } }), plansPacket()).join()).toMatch(/stop 1945.*LTP 1941/);
+    expect(validateDecision(d({ direction: 'SHORT', entry: null, stop: { underlying: 1938 }, targets: { underlying: [1900] } }), plansPacket()).join()).toMatch(/stop 1938.*LTP 1941/);
+    const p = plansPacket();
+    (p.instruments.value as Record<string, InstrumentView>).LUPIN.ltp = null;
+    expect(validateDecision(D, p).join()).toMatch(/no LTP for LUPIN/);
+  });
+
+  it('reward:risk 1.0 → problem', () => {
+    // mid 1941, stop 1936 (risk 5), target 1946 (reward 5) = 1.0
+    expect(validateDecision(d({ targets: { underlying: [1946] } }), plansPacket()).join()).toMatch(/reward 5 < 1\.2 × risk 5/);
+    expect(validateDecision(d({ targets: { underlying: [1930] } }), plansPacket()).join()).toMatch(/first target 1930 on the wrong side/);
+  });
+
+  it('maxReentries 5 → problem (0..4); validMin outside 15..390 → problem', () => {
+    expect(validateDecision(d({ maxReentries: 5 }), plansPacket()).join()).toMatch(/maxReentries 5/);
+    expect(validateDecision(d({ maxReentries: -1 }), plansPacket()).join()).toMatch(/maxReentries/);
+    expect(validateDecision(d({ maxReentries: 1.5 }), plansPacket()).join()).toMatch(/maxReentries/);
+    expect(validateDecision(d({ maxReentries: 0 }), plansPacket())).toEqual([]);
+    expect(validateDecision(d({ maxReentries: 4 }), plansPacket())).toEqual([]);
+    expect(validateDecision(d({ validMin: 10 }), plansPacket()).join()).toMatch(/validMin 10/);
+    expect(validateDecision(d({ validMin: 391 }), plansPacket()).join()).toMatch(/validMin 391/);
+    expect(validateDecision(d({ validMin: 15 }), plansPacket())).toEqual([]);
+    expect(validateDecision(d({ validMin: 390 }), plansPacket())).toEqual([]);
+  });
+
+  it('unknown planId → problem (also when the packet has no plans block); a known one passes; trackerId must be an open position', () => {
+    expect(validateDecision(d({ planId: 'p9' }), plansPacket()).join()).toMatch(/plan p9 not in packet\.plans/);
+    expect(validateDecision(d({ planId: 'p1' }), plansPacket(false)).join()).toMatch(/plan p1 not in packet\.plans/);
+    expect(validateDecision(d({ planId: 'p1' }), plansPacket())).toEqual([]);
+    expect(validateDecision(d({ trackerId: 't9' }), plansPacket()).join()).toMatch(/tracker t9 not in packet\.positions/);
+    expect(validateDecision(d({ trackerId: 't1' }), plansPacket())).toEqual([]);
+  });
+
+  it('waitFor / standAsideIf must parse; underlying must be in the packet; entry low <= high; evidence required', () => {
+    expect(validateDecision(d({ waitFor: { kind: 'CLOSE_ABOVE', level: 1942, closes: 3 } as never }), plansPacket()).join()).toMatch(/waitFor.*BAD_CLOSES/);
+    expect(validateDecision(d({ standAsideIf: { kind: 'CLOSE_BELOW', level: 1932, closes: 1, timeframe: '1m' } as never }), plansPacket()).join()).toMatch(/standAsideIf.*NO_TIMEFRAME_FIELD/);
+    expect(validateDecision(d({ waitFor: { kind: 'RETEST_HOLD', side: 'ABOVE', level: 1940, withinBars: 4 } }), plansPacket())).toEqual([]);
+    expect(validateDecision(d({ underlying: 'DABUR' }), plansPacket()).join()).toMatch(/DABUR.*not in packet\.instruments/);
+    expect(validateDecision(d({ entry: { low: 1942, high: 1940 } }), plansPacket()).join()).toMatch(/entry low 1942 > high 1940/);
+    expect(validateDecision(d({ evidence: [] }), plansPacket()).join()).toMatch(/evidence/);
+  });
+
+  it('TRADE_PLANS off (no plans block) or the block unavailable: any DISPATCH_PLAN is a problem', () => {
+    expect(validateDecision(D, plansPacket(false)).join()).toMatch(/plans are off or unavailable \(packet\.plans absent\)/);
+    const p = plansPacket();
+    p.plans = { status: 'unavailable', reason: 'db down', source: 'test' };
+    expect(validateDecision(D, p).join()).toMatch(/packet\.plans unavailable/);
+  });
+
+  it('the plan named by planId must be on the same underlying', () => {
+    const p = plansPacket();
+    (p.instruments.value as Record<string, InstrumentView>).CIPLA = inst('CIPLA', 1500);
+    expect(validateDecision(d({ planId: 'p1', underlying: 'CIPLA', entry: null, stop: { underlying: 1490 }, targets: { underlying: [1520] } }), p).join()).toMatch(/plan p1 is on LUPIN/);
+  });
+});

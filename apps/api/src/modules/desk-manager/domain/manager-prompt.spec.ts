@@ -1,7 +1,7 @@
 import { parseDeskManagerConfig } from '../desk-manager.config';
 import { createHash } from 'crypto';
 import { PAPER_WATCH_STRATEGIES } from '../../signal-trader/domain/paper';
-import { MANAGER_PROMPT_VERSION, MANAGER_PROMPT_VERSION_NEWS, managerPromptVersion, managerSystemPrompt, NEWS_SECTION } from './manager-prompt';
+import { MANAGER_PROMPT_VERSION, MANAGER_PROMPT_VERSION_NEWS, MANAGER_PROMPT_VERSION_PLANS, managerPromptVersion, managerSystemPrompt, NEWS_SECTION, PLANS_SECTION } from './manager-prompt';
 
 const cfg = parseDeskManagerConfig({ DESK_MANAGER: 'shadow', HUB_OWNER_USER_ID: 'owner' });
 
@@ -107,5 +107,40 @@ describe('manager system prompt v5: news (news engine, plan Task 7)', () => {
 
   it('NEWS_LEAD paper trades are managed by the paper watch', () => {
     expect(PAPER_WATCH_STRATEGIES).toContain('NEWS_LEAD');
+  });
+});
+
+describe('manager system prompt: plans (Supreme M1, Task 10)', () => {
+  const sha = (s: string) => createHash('sha256').update(s).digest('hex');
+  const V4_SHA = '5fda94ddfaede036aec12ac61c89074d387a55950d616177dabf0e443cb4b91f';
+  const V4_AUTHORITY_SHA = 'de20aa412db259af03f6dd81206ebab7a72fb7563f8dedc69521ae05e2d93825';
+
+  it('managerSystemPrompt(cfg, {authority, news}) is byte-identical to before (plans absent or false)', () => {
+    expect(sha(managerSystemPrompt(cfg, { plans: false }))).toBe(V4_SHA);
+    expect(sha(managerSystemPrompt(cfg, { authority: true, plans: false }))).toBe(V4_AUTHORITY_SHA);
+    expect(managerSystemPrompt(cfg, { authority: true, news: true, plans: false })).toBe(managerSystemPrompt(cfg, { authority: true, news: true }));
+    expect(managerSystemPrompt(cfg)).not.toMatch(/DISPATCH_PLAN|packet\.plans/);
+    expect(managerSystemPrompt(cfg, { authority: true, news: true })).not.toMatch(/DISPATCH_PLAN|packet\.plans/);
+    expect(managerPromptVersion({ news: true, plans: false })).toBe('desk-manager-v5');
+  });
+
+  it('with plans:true the prompt mentions DISPATCH_PLAN, the plans block, reports and plan ownership', () => {
+    const p = managerSystemPrompt(cfg, { authority: true, news: true, plans: true });
+    expect(p).toBe(`${managerSystemPrompt(cfg, { authority: true, news: true })}\n\n${PLANS_SECTION}`);
+    expect(managerSystemPrompt(cfg, { plans: true })).toBe(`${managerSystemPrompt(cfg)}\n\n${PLANS_SECTION}`);
+    expect(p).toContain('DISPATCH_PLAN');
+    expect(p).toContain('packet.plans');
+    expect(p).toMatch(/reports/);
+    expect(p).toMatch(/the plan owns SL\/targets\/re-entries of the trades it holds/);
+    expect(p).toMatch(/maxReentries 0-4/);
+    expect(p).toMatch(/validMin 15-390/);
+    expect(p).toMatch(/packet\.memory\.watches/);
+    expect(p).toMatch(/packet\.health\.incidents/);
+  });
+
+  it('the version reports the plans section', () => {
+    expect(MANAGER_PROMPT_VERSION_PLANS).toBe('desk-manager-v4+plans');
+    expect(managerPromptVersion({ plans: true })).toBe(MANAGER_PROMPT_VERSION_PLANS);
+    expect(managerPromptVersion({ news: true, plans: true })).toBe(`${MANAGER_PROMPT_VERSION_NEWS}+plans`);
   });
 });

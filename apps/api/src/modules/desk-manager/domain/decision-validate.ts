@@ -1,3 +1,4 @@
+import { parseWaitCondition } from '../../trade-plans/domain/wait-for';
 import { normaliseUnderlyingKey } from './packet-blocks';
 import { BRIEF_MAX_CHARS, BRIEF_MIN_CHARS, type DeskPacket, type InstrumentView, type ManagerDecision, type PositionView } from './desk.types';
 
@@ -5,10 +6,16 @@ import { BRIEF_MAX_CHARS, BRIEF_MIN_CHARS, type DeskPacket, type InstrumentView,
 export const MIN_REWARD_RISK = 1.2;
 export const PAUSE_MIN_MINUTES = 1;
 export const PAUSE_MAX_MINUTES = 390;
+/** DISPATCH_PLAN bounds (spec: re-entries at most 4 per plan; a plan lives 15 min .. one NSE session). */
+export const DISPATCH_MAX_REENTRIES = 4;
+export const DISPATCH_MIN_VALID_MIN = 15;
+export const DISPATCH_MAX_VALID_MIN = 390;
 
 type Open = Extract<ManagerDecision, { action: 'OPEN' }>;
+type Dispatch = Extract<ManagerDecision, { action: 'DISPATCH_PLAN' }>;
 
 const positionsOf = (p: DeskPacket): PositionView[] => (p.positions?.status === 'present' && Array.isArray(p.positions.value) ? p.positions.value : []);
+const plansOf = (p: DeskPacket) => (p.plans?.status === 'present' && Array.isArray(p.plans.value?.plans) ? p.plans.value.plans : []);
 const instrumentsOf = (p: DeskPacket): Record<string, InstrumentView> =>
   p.instruments?.status === 'present' && p.instruments.value ? p.instruments.value : {};
 
@@ -92,12 +99,65 @@ export function validateDecision(d: ManagerDecision, packet: DeskPacket): string
       }
       break;
     }
+    case 'DISPATCH_PLAN':
+      problems.push(...dispatchProblems(d, packet));
+      break;
     case 'PAUSE_ENTRIES':
       if (!Number.isInteger(d.minutes) || d.minutes < PAUSE_MIN_MINUTES || d.minutes > PAUSE_MAX_MINUTES) problems.push(`PAUSE minutes ${d.minutes} outside ${PAUSE_MIN_MINUTES}–${PAUSE_MAX_MINUTES}`);
       break;
     default:
       break;
   }
+  return problems;
+}
+
+/**
+ * DISPATCH_PLAN: the stop on the right side of the underlying LTP (below for LONG, above for SHORT); reward:risk from
+ * the entry mid (or the LTP when no entry zone) to the first target >= MIN_REWARD_RISK; maxReentries 0..4; validMin
+ * 15..390; planId (if given) a plan in packet.plans on the same underlying; trackerId (if given) an open position in
+ * packet.positions; waitFor / standAsideIf parse (closed 15m bars only, never a timeframe).
+ */
+function dispatchProblems(d: Dispatch, packet: DeskPacket): string[] {
+  const problems: string[] = [];
+  // No plans block = TRADE_PLANS off (or the plans read failed): nothing may be dispatched blind.
+  if (packet.plans?.status !== 'present') problems.push(`plans are off or unavailable (packet.plans ${packet.plans ? 'unavailable' : 'absent'}): DISPATCH_PLAN cannot act`);
+  if (!Number.isInteger(d.maxReentries) || d.maxReentries < 0 || d.maxReentries > DISPATCH_MAX_REENTRIES) problems.push(`maxReentries ${d.maxReentries} outside 0–${DISPATCH_MAX_REENTRIES}`);
+  if (!Number.isInteger(d.validMin) || d.validMin < DISPATCH_MIN_VALID_MIN || d.validMin > DISPATCH_MAX_VALID_MIN) problems.push(`validMin ${d.validMin} outside ${DISPATCH_MIN_VALID_MIN}–${DISPATCH_MAX_VALID_MIN}`);
+  if (d.planId !== undefined) {
+    const plan = plansOf(packet).find((x) => x.id === d.planId);
+    if (!plan) problems.push(`plan ${d.planId} not in packet.plans`);
+    else if (normaliseUnderlyingKey(plan.underlying) !== normaliseUnderlyingKey(d.underlying)) problems.push(`plan ${d.planId} is on ${plan.underlying}, not ${d.underlying}`);
+  }
+  if (d.trackerId !== undefined && !positionsOf(packet).some((x) => x.trackerId === d.trackerId)) problems.push(`tracker ${d.trackerId} not in packet.positions (unknown or closed)`);
+  for (const k of ['waitFor', 'standAsideIf'] as const) {
+    if (d[k] === null || d[k] === undefined) continue;
+    const r = parseWaitCondition(d[k]);
+    if (!r.ok) problems.push(`${k}: ${r.error}`);
+  }
+  if (d.entry && !(d.entry.low <= d.entry.high)) problems.push(`entry low ${d.entry.low} > high ${d.entry.high}`);
+
+  const inst = instrumentsOf(packet);
+  const key = normaliseUnderlyingKey(d.underlying);
+  const view = inst[d.underlying] ?? (key ? inst[key] : undefined);
+  if (!view) {
+    problems.push(`underlying ${d.underlying} not in packet.instruments`);
+    return problems;
+  }
+  const ltp = view.ltp;
+  if (ltp === null || !Number.isFinite(ltp)) {
+    problems.push(`no LTP for ${d.underlying} (instruments): the stop side cannot be checked`);
+    return problems;
+  }
+  const dir = d.direction === 'SHORT' ? -1 : 1;
+  const stop = d.stop.underlying;
+  if (!((ltp - stop) * dir > 0)) problems.push(`stop ${stop} on the wrong side of LTP ${ltp} for ${d.direction} (${dir === 1 ? 'must be below' : 'must be above'})`);
+  const ref = d.entry ? (d.entry.low + d.entry.high) / 2 : ltp;
+  const t1 = d.targets.underlying[0];
+  const risk = (ref - stop) * dir;
+  const reward = (t1 - ref) * dir;
+  if (!(risk > 0)) problems.push(`stop ${stop} on the wrong side of entry ${ref} for ${d.direction}`);
+  if (!(reward > 0)) problems.push(`first target ${t1} on the wrong side of entry ${ref} for ${d.direction}`);
+  if (risk > 0 && reward > 0 && reward < MIN_REWARD_RISK * risk) problems.push(`reward ${round(reward)} < ${MIN_REWARD_RISK} × risk ${round(risk)} (entry ${ref}, stop ${stop}, target ${t1})`);
   return problems;
 }
 

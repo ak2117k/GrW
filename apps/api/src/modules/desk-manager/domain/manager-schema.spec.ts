@@ -97,7 +97,7 @@ describe('parseManagerReply', () => {
 
   it('the schema lists every action', () => {
     const actions = (MANAGER_REPLY_SCHEMA.properties.decisions.items.anyOf as unknown as Array<{ properties: { action: { enum: string[] } } }>).flatMap((s) => s.properties.action.enum);
-    expect(actions.sort()).toEqual(['BOOK', 'BRIEF', 'EXIT', 'FLAG_DATA_HOLE', 'NO_ACTION', 'OPEN', 'PAUSE_ENTRIES', 'RESUME', 'TIGHTEN', 'WATCH']);
+    expect(actions.sort()).toEqual(['BOOK', 'BRIEF', 'EXIT', 'FLAG_DATA_HOLE', 'NO_ACTION', 'OPEN', 'PAUSE_ENTRIES', 'RESUME', 'TIGHTEN', 'WATCH', 'DISPATCH_PLAN'].sort());
   });
 
   it('BRIEF { action, trackerId, text } parses without reason / evidence; a missing trackerId or text voids the reply', () => {
@@ -107,5 +107,88 @@ describe('parseManagerReply', () => {
     if (r.ok) expect(r.reply.decisions[0]).toEqual({ action: 'BRIEF', trackerId: 't1', text, reason: 'trade brief', evidence: [] });
     expect(parseManagerReply({ summary: 's', decisions: [{ action: 'BRIEF', text }] }).ok).toBe(false);
     expect(parseManagerReply({ summary: 's', decisions: [{ action: 'BRIEF', trackerId: 't1' }] }).ok).toBe(false);
+  });
+});
+
+describe('DISPATCH_PLAN (Supreme M1, Task 10)', () => {
+  const DISPATCH = {
+    action: 'DISPATCH_PLAN',
+    planId: null,
+    trackerId: null,
+    underlying: 'lupin',
+    direction: 'LONG',
+    setup: 'RANGE',
+    entry: { low: 1940, high: 1942 },
+    stop: { underlying: 1936 },
+    targets: { underlying: [1984] },
+    waitFor: null,
+    standAsideIf: { kind: 'CLOSE_BELOW', level: 1932, closes: 1 },
+    maxReentries: 2,
+    validMin: 240,
+    note: 'range 1940-1985: buy CE at the lower edge',
+    reason: 'LUPIN holds the 1940 range floor',
+    evidence: ['LUPIN ltp 1941 (instruments.LUPIN)'],
+  };
+  const parse = (d: Record<string, unknown>) => parseManagerReply({ summary: 's', decisions: [d] });
+
+  it('parse accepts a valid DISPATCH_PLAN (LUPIN RANGE LONG, entry 1940–1942, stop 1936, targets [1984])', () => {
+    const r = parse(DISPATCH);
+    expect(r.ok).toBe(true);
+    if (r.ok)
+      expect(r.reply.decisions[0]).toEqual({
+        action: 'DISPATCH_PLAN',
+        underlying: 'LUPIN',
+        direction: 'LONG',
+        setup: 'RANGE',
+        entry: { low: 1940, high: 1942 },
+        stop: { underlying: 1936 },
+        targets: { underlying: [1984] },
+        waitFor: null,
+        standAsideIf: { kind: 'CLOSE_BELOW', level: 1932, closes: 1 },
+        maxReentries: 2,
+        validMin: 240,
+        note: 'range 1940-1985: buy CE at the lower edge',
+        reason: 'LUPIN holds the 1940 range floor',
+        evidence: ['LUPIN ltp 1941 (instruments.LUPIN)'],
+      });
+    const withIds = parse({ ...DISPATCH, planId: ' p1 ', trackerId: 't1', entry: null });
+    expect(withIds.ok && withIds.reply.decisions[0]).toMatchObject({ planId: 'p1', trackerId: 't1', entry: null });
+  });
+
+  it('parse rejects DISPATCH_PLAN without stop', () => {
+    const noStop: Record<string, unknown> = { ...DISPATCH };
+    delete noStop.stop;
+    expect(parse(noStop).ok).toBe(false);
+    expect(parse({ ...DISPATCH, stop: { underlying: 'x' } }).ok).toBe(false);
+  });
+
+  it('parse rejects bad direction, setup, targets, entry, reason and numbers', () => {
+    expect(parse({ ...DISPATCH, direction: 'UP' }).ok).toBe(false);
+    expect(parse({ ...DISPATCH, setup: 'DEFAULT' }).ok).toBe(false);
+    expect(parse({ ...DISPATCH, targets: { underlying: [] } }).ok).toBe(false);
+    expect(parse({ ...DISPATCH, entry: { low: 1940 } }).ok).toBe(false);
+    expect(parse({ ...DISPATCH, maxReentries: '2' }).ok).toBe(false);
+    expect(parse({ ...DISPATCH, validMin: null }).ok).toBe(false);
+    expect(parse({ ...DISPATCH, note: 7 }).ok).toBe(false);
+    expect(parse({ ...DISPATCH, reason: '' }).ok).toBe(false);
+    expect(parse({ ...DISPATCH, waitFor: 'when it breaks' }).ok).toBe(false);
+  });
+
+  it('the reply schema lists DISPATCH_PLAN and never uses a type array (Vertex rejects type-array + enum)', () => {
+    const json = JSON.stringify(MANAGER_REPLY_SCHEMA);
+    expect(json).toContain('"DISPATCH_PLAN"');
+    const bad: string[] = [];
+    const walk = (n: unknown, path: string): void => {
+      if (Array.isArray(n)) {
+        n.forEach((x, i) => walk(x, `${path}[${i}]`));
+        return;
+      }
+      if (!n || typeof n !== 'object') return;
+      const o = n as Record<string, unknown>;
+      if (Array.isArray(o.type)) bad.push(path);
+      for (const [k, v] of Object.entries(o)) walk(v, `${path}.${k}`);
+    };
+    walk(MANAGER_REPLY_SCHEMA, '$');
+    expect(bad).toEqual([]);
   });
 });

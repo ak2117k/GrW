@@ -1,4 +1,4 @@
-import { validatePlanDecision, type PlanValidateContext } from './plan-agent-validate';
+import { planDecisionWarnings, validatePlanDecision, type PlanValidateContext } from './plan-agent-validate';
 import { BAR_MS, type PlanBody, type PlanDecision, type PlanReply, type TradePlanRow, type WaitFor } from './plan.types';
 
 const BAR = Date.UTC(2026, 11, 1, 7, 15); // 12:45 IST bar open
@@ -192,25 +192,34 @@ describe('validatePlanDecision', () => {
       const watching = plan({ status: 'WATCHING', lotsOpen: 0 });
       expect(validatePlanDecision(r(waitThen('RE_ENTER')), ctx(watching))).toEqual([]);
       expect(validatePlanDecision(r(waitThen('RE_ENTER')), ctx(plan()))).toEqual(['WRONG_STATUS']);
-      expect(validatePlanDecision(r(waitThen('RE_ENTER')), ctx(watching, { capDistanceUnderlying: 30 }))).toEqual(['CAP_INSIDE_NOISE']);
+      // Ruling 2026-12-01: CAP_INSIDE_NOISE is a recorded warning, never a refusal.
+      expect(validatePlanDecision(r(waitThen('RE_ENTER')), ctx(watching, { capDistanceUnderlying: 30 }))).toEqual([]);
+      expect(planDecisionWarnings(r(waitThen('RE_ENTER')), ctx(watching, { capDistanceUnderlying: 30 }))).toEqual(['CAP_INSIDE_NOISE']);
     });
   });
 
-  describe('CAP_INSIDE_NOISE (expiry-day finding 2026-12-01): the ₹ cap as an underlying distance must exceed one N15', () => {
+  describe('CAP_INSIDE_NOISE (expiry-day finding 2026-12-01; RECORD-ONLY by ruling 2026-12-01): a warning on the decision, never a refusal', () => {
     const watching = plan({ status: 'WATCHING', lotsOpen: 0 });
 
-    it('RE_ENTER with cap distance < N15, null cap, or null N15 → CAP_INSIDE_NOISE', () => {
-      expect(validatePlanDecision(r({ action: 'RE_ENTER' }), ctx(watching, { capDistanceUnderlying: 25 }))).toEqual(['CAP_INSIDE_NOISE']);
-      expect(validatePlanDecision(r({ action: 'RE_ENTER' }), ctx(watching, { capDistanceUnderlying: null }))).toEqual(['CAP_INSIDE_NOISE']);
-      expect(validatePlanDecision(r({ action: 'RE_ENTER' }), ctx(watching, { n15: null }))).toEqual(['CAP_INSIDE_NOISE']);
-      expect(validatePlanDecision(r({ action: 'RE_ENTER' }), ctx(watching))).toEqual([]);
+    it('RE_ENTER with cap distance < N15, null cap, or null N15 → warning CAP_INSIDE_NOISE, no problem', () => {
+      for (const over of [{ capDistanceUnderlying: 25 }, { capDistanceUnderlying: null }, { n15: null }]) {
+        expect(validatePlanDecision(r({ action: 'RE_ENTER' }), ctx(watching, over))).toEqual([]);
+        expect(planDecisionWarnings(r({ action: 'RE_ENTER' }), ctx(watching, over))).toEqual(['CAP_INSIDE_NOISE']);
+      }
+      expect(planDecisionWarnings(r({ action: 'RE_ENTER' }), ctx(watching))).toEqual([]);
     });
 
-    it('ADD with cap distance < N15 → CAP_INSIDE_NOISE; exits and stops are never refused for it', () => {
-      expect(validatePlanDecision(r({ action: 'ADD', lots: 1 }), ctx(addable(), { capDistanceUnderlying: 30 }))).toEqual(['CAP_INSIDE_NOISE']);
-      expect(validatePlanDecision(r({ action: 'EXIT' }), ctx(plan(), { capDistanceUnderlying: null }))).toEqual([]);
-      expect(validatePlanDecision(r({ action: 'MOVE_SL', underlyingSl: 25870 }), ctx(plan(), { capDistanceUnderlying: null }))).toEqual([]);
-      expect(validatePlanDecision(r({ action: 'STAND_ASIDE', until: null, untilMin: 30 }), ctx(watching, { capDistanceUnderlying: null }))).toEqual([]);
+    it('ADD with cap distance < N15 → warning only; exits, stops and stand-asides never get it', () => {
+      expect(validatePlanDecision(r({ action: 'ADD', lots: 1 }), ctx(addable(), { capDistanceUnderlying: 30 }))).toEqual([]);
+      expect(planDecisionWarnings(r({ action: 'ADD', lots: 1 }), ctx(addable(), { capDistanceUnderlying: 30 }))).toEqual(['CAP_INSIDE_NOISE']);
+      expect(planDecisionWarnings(r({ action: 'EXIT' }), ctx(plan(), { capDistanceUnderlying: null }))).toEqual([]);
+      expect(planDecisionWarnings(r({ action: 'MOVE_SL', underlyingSl: 25870 }), ctx(plan(), { capDistanceUnderlying: null }))).toEqual([]);
+      expect(planDecisionWarnings(r({ action: 'STAND_ASIDE', until: null, untilMin: 30 }), ctx(watching, { capDistanceUnderlying: null }))).toEqual([]);
+      expect(planDecisionWarnings(r({ action: 'WAIT_FOR', condition: { kind: 'CLOSE_ABOVE', level: 25950, closes: 1 }, then: 'LOOK', expiresInBars: 4, profitRisk: 2 }), ctx(watching, { capDistanceUnderlying: null }))).toEqual([]);
+    });
+
+    it('a warning never hides a real problem', () => {
+      expect(validatePlanDecision(r({ action: 'RE_ENTER' }), ctx(plan(), { capDistanceUnderlying: 25 }))).toEqual(['WRONG_STATUS']);
     });
   });
 

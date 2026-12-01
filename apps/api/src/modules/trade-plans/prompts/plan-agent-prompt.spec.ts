@@ -10,7 +10,7 @@ describe('planAgentSystemPrompt', () => {
   });
 
   it('prompt contains PLAN_PROMPT_VERSION', () => {
-    expect(PLAN_PROMPT_VERSION).toBe('trade-plan/2');
+    expect(PLAN_PROMPT_VERSION).toBe('trade-plan/3');
     expect(p).toContain(PLAN_PROMPT_VERSION);
   });
 
@@ -39,6 +39,9 @@ describe('planAgentSystemPrompt', () => {
     expect(p).toMatch(/expiry/);
     expect(p).toMatch(/₹2000 per order/);
     expect(p).toMatch(/do not ENTER, RE_ENTER or ADD; STAND_ASIDE and say so/);
+    // Ruling 2026-12-01: record-only in code — the prompt keeps the advice but never claims code refuses it.
+    expect(p).toMatch(/records CAP_INSIDE_NOISE/);
+    expect(p).not.toMatch(/refuses those \(CAP_INSIDE_NOISE\)/);
   });
 
   it("sizing rule names the position's risk at the SL, not one lot's", () => {

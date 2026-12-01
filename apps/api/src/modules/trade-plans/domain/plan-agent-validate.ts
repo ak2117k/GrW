@@ -24,14 +24,18 @@ import { parseWaitCondition } from './wait-for';
  *                           entry = the stricter of the entry fill and the entry-band edge
  *   ADD_OVER_MAX_LOTS       lotsOpen + 1 > min(lotsMax, body.add.maxLots, 2)
  *   ADD_PROFIT_RISK_LOW     profitRisk below body.add.minProfitRisk
- *   CAP_INSIDE_NOISE        RE_ENTER / ADD (direct or as a WAIT_FOR's `then`) when the ₹ cap as an underlying distance
- *                           is unknown, N15 is unknown, or the distance is < one N15 (expiry-day finding 2026-12-01)
  *   BOOK_PARTIAL_NEEDS_LOTS a numeric BOOK when ≤ 1 lot is open, or more lots than are open
  *   GOALPOST_WITHOUT_REASON an active WAIT_FOR replaced by WAIT_FOR / STAND_ASIDE / RE_ENTER with cancelWait empty
  *   NO_PROFIT_RISK          every action but HOLD must state a finite profit:risk ≥ 0
  *   NO_EVIDENCE             no evidence line
  *   OWNER_ORDER             ownerBlocks(action — or a WAIT_FOR's `then` — , ownerRestingOrder): the owner always wins
  *   BAD_WAIT                a WAIT_FOR condition / STAND_ASIDE until that parseWaitCondition rejects
+ *
+ * Warnings (planDecisionWarnings — RECORDED on the decision row and graded, NEVER a refusal):
+ *   CAP_INSIDE_NOISE        RE_ENTER / ADD (direct or as a WAIT_FOR's `then`) when the ₹ cap as an underlying distance
+ *                           is unknown, N15 is unknown, or the distance is < one N15 (expiry-day finding 2026-12-01).
+ *                           Ruling 2026-12-01: record-only — the cap replay showed it does not select worse trades and
+ *                           it would block most 2-lot index trades. The prompt keeps it as advice.
  */
 
 export type PlanProblem =
@@ -46,13 +50,15 @@ export type PlanProblem =
   | 'ADD_SL_NOT_AT_ENTRY'
   | 'ADD_OVER_MAX_LOTS'
   | 'ADD_PROFIT_RISK_LOW'
-  | 'CAP_INSIDE_NOISE'
   | 'BOOK_PARTIAL_NEEDS_LOTS'
   | 'GOALPOST_WITHOUT_REASON'
   | 'NO_PROFIT_RISK'
   | 'NO_EVIDENCE'
   | 'OWNER_ORDER'
   | 'BAD_WAIT';
+
+/** Recorded on the decision (graded), never a refusal. */
+export type PlanWarning = 'CAP_INSIDE_NOISE';
 
 /** Owner decision 2026-11-30: max lots per plan when adding. */
 export const PLAN_ADD_LOTS_CAP = 2;
@@ -89,6 +95,20 @@ function strictEntry(plan: TradePlanRow, fill: number | null): number | null {
   return long ? Math.max(...known) : Math.min(...known);
 }
 
+/** The action that would place an order: the decision itself, or a WAIT_FOR's deferred ADD / RE_ENTER. */
+function effectiveAction(d: PlanReply['decision']): PlanAction | null {
+  return d.action === 'WAIT_FOR' ? (d.then === 'ADD' || d.then === 'RE_ENTER' ? d.then : null) : d.action;
+}
+
+/** Record-only warnings for a decision (stored on the decision row, graded). Never blocks anything. Pure. */
+export function planDecisionWarnings(r: PlanReply, ctx: Pick<PlanValidateContext, 'n15' | 'capDistanceUnderlying'>): PlanWarning[] {
+  const effective = effectiveAction(r.decision);
+  if (effective !== 'ADD' && effective !== 'RE_ENTER') return [];
+  const cap = ctx.capDistanceUnderlying;
+  const n15 = ctx.n15;
+  return cap === null || !fin(cap) || n15 === null || !fin(n15) || !(n15 > 0) || cap < n15 ? ['CAP_INSIDE_NOISE'] : [];
+}
+
 export function validatePlanDecision(r: PlanReply, ctx: PlanValidateContext): PlanProblem[] {
   const d = r.decision;
   const { plan } = ctx;
@@ -97,7 +117,7 @@ export function validatePlanDecision(r: PlanReply, ctx: PlanValidateContext): Pl
   const haveClose = fin(close) && close > 0;
   const out = new Set<PlanProblem>();
   /** The action that would place an order: the decision itself, or a WAIT_FOR's deferred `then`. */
-  const effective: PlanAction | null = d.action === 'WAIT_FOR' ? (d.then === 'ADD' || d.then === 'RE_ENTER' ? d.then : null) : d.action;
+  const effective = effectiveAction(d);
 
   if (d.barTs !== ctx.barTs) out.add('STALE_BAR');
 
@@ -133,12 +153,6 @@ export function validatePlanDecision(r: PlanReply, ctx: PlanValidateContext): Pl
     const maxLots = Math.min(plan.lotsMax, add.maxLots, PLAN_ADD_LOTS_CAP);
     if (!(plan.lotsOpen + 1 <= maxLots)) out.add('ADD_OVER_MAX_LOTS');
     if (fin(d.profitRisk) && fin(add.minProfitRisk) && d.profitRisk < add.minProfitRisk) out.add('ADD_PROFIT_RISK_LOW');
-  }
-
-  if (effective === 'ADD' || effective === 'RE_ENTER') {
-    const cap = ctx.capDistanceUnderlying;
-    const n15 = ctx.n15;
-    if (cap === null || !fin(cap) || n15 === null || !fin(n15) || !(n15 > 0) || cap < n15) out.add('CAP_INSIDE_NOISE');
   }
 
   if (d.action === 'BOOK' && d.lots !== 'ALL' && (plan.lotsOpen <= 1 || d.lots > plan.lotsOpen)) out.add('BOOK_PARTIAL_NEEDS_LOTS');

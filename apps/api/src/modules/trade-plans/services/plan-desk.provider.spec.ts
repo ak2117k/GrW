@@ -81,12 +81,12 @@ const makeRepo = () => new FakeRepo();
 
 const asRepo = (r: FakeRepo) => r as unknown as TradePlanRepository;
 
-function setup(env: Record<string, string> = { TRADE_PLANS: 'shadow' }) {
+function setup(env: Record<string, string> = { TRADE_PLANS: 'shadow' }, actuator?: { act: jest.Mock }) {
   const cfg: TradePlansConfig = parseTradePlansConfig(env);
   const repo = makeRepo();
   const r = asRepo(repo);
   const store = new PlanStore(r, cfg);
-  const provider = new PlanDeskProvider(r, store, cfg);
+  const provider = new PlanDeskProvider(r, store, cfg, actuator as never);
   return { cfg, repo, provider };
 }
 
@@ -358,6 +358,63 @@ describe('PlanDeskProvider', () => {
     });
   });
 
+  describe('dispatch - refine fixes (review r1)', () => {
+    it('refine MOVE_SL on a live IN_TRADE plan -> actuator.act called with ARM_SL; status in the detail', async () => {
+      const act = jest.fn().mockResolvedValue({ status: 'DONE', detail: 'armed' });
+      const { provider, repo } = setup({ TRADE_PLANS: 'on' }, { act });
+      const p = seed(repo, { underlying: 'LUPIN', mode: 'live', currentSl: 2062, currentTargets: [2104], trackerId: 't1' });
+      const r = await provider.dispatch(lupin({ planId: p.id, stop: { underlying: 2066 }, waitFor: null }), CTX);
+      expect(r.status).toBe('DONE');
+      expect(act).toHaveBeenCalledTimes(1);
+      const [plan, effect, actx] = act.mock.calls[0];
+      expect(plan.id).toBe(p.id);
+      expect(plan.currentSl).toBe(2066);
+      expect(effect).toEqual({ kind: 'ARM_SL', underlying: 2066 });
+      expect(actx).toMatchObject({ now: NOW, decisionId: 'd1' });
+      expect(r.detail).toContain('ARM_SL DONE');
+    });
+
+    it('an owner resting order refusal is reported in the detail', async () => {
+      const act = jest.fn().mockResolvedValue({ status: 'REFUSED', detail: 'OWNER_RESTING_ORDER' });
+      const { provider, repo } = setup({ TRADE_PLANS: 'on' }, { act });
+      const p = seed(repo, { underlying: 'LUPIN', mode: 'live', currentSl: 2062, currentTargets: [2104], trackerId: 't1' });
+      const r = await provider.dispatch(lupin({ planId: p.id, stop: { underlying: 2066 }, waitFor: null }), CTX);
+      expect(r.detail).toContain('ARM_SL REFUSED');
+      expect(r.detail).toContain('OWNER_RESTING_ORDER');
+    });
+
+    it('IN_TRADE plan with an EXIT wait + refine with waitFor -> EXIT wait kept, condition only in the INSTRUCTION', async () => {
+      const { provider, repo } = setup();
+      const exitWait = { id: 'wx', condition: { kind: 'CLOSE_BELOW' as const, level: 2065, closes: 1 as const }, then: 'EXIT' as const, setAt: NOW.toISOString(), setBarTs: BAR, expiresAt: '2026-12-01T09:00:00.000Z', reason: 'r' };
+      const p = seed(repo, { underlying: 'LUPIN', currentSl: 2062, currentTargets: [2104], trackerId: 't1', body: body({ waitFor: exitWait }) });
+      const r = await provider.dispatch(lupin({ planId: p.id }), CTX);
+      expect(r.status).toBe('DONE');
+      expect(repo.plans.get(p.id)?.body.waitFor).toEqual(exitWait);
+      const instr = repo.ledger.find((e) => e.planId === p.id && e.kind === 'INSTRUCTION');
+      expect(instr?.payload).toMatchObject({ waitFor: { kind: 'CLOSE_IN_ZONE', low: 2070, high: 2075 } });
+      expect(repo.ledger.some((e) => e.planId === p.id && (e.kind === 'WAIT_FOR' || e.kind === 'WAIT_CANCELLED'))).toBe(false);
+    });
+
+    it('a LOOK wait is replaced by the refine', async () => {
+      const { provider, repo } = setup();
+      const look = { id: 'wl', condition: { kind: 'CLOSE_ABOVE' as const, level: 2100, closes: 1 as const }, then: 'LOOK' as const, setAt: NOW.toISOString(), setBarTs: BAR, expiresAt: '2026-12-01T09:00:00.000Z', reason: 'r' };
+      const p = seed(repo, { underlying: 'LUPIN', currentSl: 2062, currentTargets: [2104], trackerId: 't1', body: body({ waitFor: look }) });
+      await provider.dispatch(lupin({ planId: p.id }), CTX);
+      expect(repo.plans.get(p.id)?.body.waitFor?.condition).toEqual({ kind: 'CLOSE_IN_ZONE', low: 2070, high: 2075 });
+    });
+
+    it('a WATCHING plan: level edits go via INSTRUCTION only (no WRONG_STATUS refusal)', async () => {
+      const { provider, repo } = setup();
+      const p = seed(repo, { underlying: 'LUPIN', status: 'WATCHING', currentSl: 2062, currentTargets: [2104] });
+      const r = await provider.dispatch(lupin({ planId: p.id, stop: { underlying: 2066 }, targets: { underlying: [2110] }, waitFor: null }), CTX);
+      expect(r.status).toBe('DONE');
+      expect(r.detail).toContain('INSTRUCTION');
+      expect(repo.plans.get(p.id)?.currentSl).toBe(2062);
+      expect(repo.plans.get(p.id)?.currentTargets).toEqual([2104]);
+      expect(repo.ledger.filter((e) => e.planId === p.id).map((e) => e.kind)).toEqual(['INSTRUCTION']);
+    });
+  });
+
   describe('block()', () => {
     it('block lists IN_TRADE first and shows the WAIT_FOR text', async () => {
       const { provider, repo } = setup();
@@ -436,15 +493,65 @@ describe('PlanDeskProvider', () => {
       expect(repo.calls).toEqual([]);
     });
 
-    it('ownsReentry true under TRADE_PLAN_REENTRY=on for the underlying (or its parent) and for the tracker', async () => {
-      const { provider, repo } = setup({ TRADE_PLANS: 'on', TRADE_PLAN_REENTRY: 'on' });
-      seed(repo, { underlying: 'NIFTY', status: 'WATCHING' });
-      seed(repo, { underlying: 'CRUDEOIL', status: 'WATCHING' });
-      seed(repo, { underlying: 'GOLD', trackerId: 'tg', userId: 'u2' });
-      expect(await provider.ownsReentry({ userId: 'u1', underlying: 'nifty', trackerId: null })).toBe(true);
-      expect(await provider.ownsReentry({ userId: 'u1', underlying: 'CRUDEOILM', trackerId: null })).toBe(true);
-      expect(await provider.ownsReentry({ userId: 'u1', underlying: 'BANKNIFTY', trackerId: null })).toBe(false);
-      expect(await provider.ownsReentry({ userId: 'u1', underlying: 'SILVER', trackerId: 'tg' })).toBe(true);
+    describe('ownsReentry under TRADE_PLAN_REENTRY=on', () => {
+      const ON = { TRADE_PLANS: 'on', TRADE_PLAN_REENTRY: 'on' };
+      const watching = (over: Partial<TradePlanRow> = {}): Partial<TradePlanRow> => ({ underlying: 'NIFTY', status: 'WATCHING', mode: 'live', direction: 'LONG', ...over });
+      const exit = (over: Record<string, unknown> = {}) =>
+        ({ userId: 'u1', underlying: 'NIFTY', trackerId: null, direction: 'LONG', ...over }) as { userId: string; underlying: string; trackerId: string | null; direction?: 'LONG' | 'SHORT' };
+
+      it('owns: a live WATCHING plan on the underlying in the continuation direction, re-entries left', async () => {
+        const { provider, repo } = setup(ON);
+        seed(repo, watching());
+        expect(await provider.ownsReentry(exit({ underlying: 'nifty' }))).toBe(true);
+      });
+
+      it('owns: an MCX mini exit on a live WATCHING plan of its parent', async () => {
+        const { provider, repo } = setup(ON);
+        seed(repo, watching({ underlying: 'CRUDEOIL' }));
+        expect(await provider.ownsReentry(exit({ underlying: 'CRUDEOILM' }))).toBe(true);
+      });
+
+      it('owns: the tracker own live plan of the same user', async () => {
+        const { provider, repo } = setup(ON);
+        seed(repo, { underlying: 'NIFTY', status: 'IN_TRADE', mode: 'live', trackerId: 't1' });
+        expect(await provider.ownsReentry(exit({ trackerId: 't1' }))).toBe(true);
+      });
+
+      it('excludes a paper plan', async () => {
+        const { provider, repo } = setup(ON);
+        seed(repo, watching({ mode: 'paper' }));
+        seed(repo, { underlying: 'NIFTY', status: 'IN_TRADE', mode: 'paper', trackerId: 't1' });
+        expect(await provider.ownsReentry(exit({ trackerId: 't1' }))).toBe(false);
+      });
+
+      it('excludes the opposite direction (and an unknown exit direction)', async () => {
+        const { provider, repo } = setup(ON);
+        seed(repo, watching({ direction: 'SHORT', currentSl: 26100 }));
+        expect(await provider.ownsReentry(exit())).toBe(false);
+        seed(repo, watching());
+        expect(await provider.ownsReentry(exit({ direction: undefined }))).toBe(false);
+      });
+
+      it('excludes an IN_TRADE plan on another tracker', async () => {
+        const { provider, repo } = setup(ON);
+        seed(repo, { underlying: 'NIFTY', status: 'IN_TRADE', mode: 'live', trackerId: 't9' });
+        expect(await provider.ownsReentry(exit({ trackerId: 't1' }))).toBe(false);
+      });
+
+      it('excludes maxReentries 0 and re-entries used up', async () => {
+        const { provider, repo } = setup(ON);
+        seed(repo, watching({ body: body({ reentry: { max: 0 } }) }));
+        seed(repo, watching({ reEntriesUsed: 4 }));
+        seed(repo, { underlying: 'NIFTY', status: 'IN_TRADE', mode: 'live', trackerId: 't1', reEntriesUsed: 4 });
+        expect(await provider.ownsReentry(exit({ trackerId: 't1' }))).toBe(false);
+      });
+
+      it('excludes another user plan (by underlying and by tracker)', async () => {
+        const { provider, repo } = setup(ON);
+        seed(repo, watching({ userId: 'u2' }));
+        seed(repo, { underlying: 'NIFTY', status: 'IN_TRADE', mode: 'live', trackerId: 't1', userId: 'u2' });
+        expect(await provider.ownsReentry(exit({ trackerId: 't1' }))).toBe(false);
+      });
     });
   });
 });

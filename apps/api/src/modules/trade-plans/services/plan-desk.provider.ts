@@ -10,6 +10,7 @@ import {
   type PlanDecision,
   type PlanDecisionAction,
   type PlanDeskBlock,
+  type PlanDirection,
   type PlanMode,
   type PlanStatus,
   type PlanView,
@@ -21,6 +22,7 @@ import { describeWait, parseWaitCondition } from '../domain/wait-for';
 import { TradePlanRepository, type PlanEventRow } from '../repositories/trade-plan.repository';
 import { parseTradePlansConfig, type TradePlansConfig } from '../trade-plans.config';
 import { TRADE_PLANS_CONFIG, type PlanDeskPort, type PlanOwnershipPort } from '../trade-plans.tokens';
+import { PlanActuator } from './plan-actuator.service';
 import { PlanStore } from './plan-store.service';
 
 /** Plan views in the block: the desk packet's PLAN_VIEWS_CAP (desk-manager/domain/packet-blocks.ts; the spec asserts equal). */
@@ -55,6 +57,7 @@ const LAST_DECISION_EVENTS = 12;
 
 const refused = (detail: string): Result => ({ status: 'REFUSED', detail });
 const price = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0;
+const fin = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 const present = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0;
 const up = (s: string) => String(s ?? '').trim().toUpperCase();
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
@@ -69,9 +72,12 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
  *  - enabled(): TRADE_PLANS shadow / on. Synchronous, no I/O, never throws. Unwired config = every flag off.
  *  - ownsTracker(): only under TRADE_PLANS=on (no I/O otherwise) and a non-terminal plan holds the tracker.
  *  - ownsReentry(): only under TRADE_PLAN_REENTRY=on (no I/O otherwise; under paper the legacy re-entry watch keeps
- *    acting and plans only paper-trade beside it) and a non-terminal plan on the tracker or the underlying.
+ *    acting and plans only paper-trade beside it); see the method for which live plans own.
  *  - dispatch(): refines an existing plan (planId, or the plan holding trackerId) as actor `supreme` — every SL change
- *    passes never-loosen — or creates a WATCHING plan. It never takes a tracker no plan holds (the owner always wins).
+ *    passes never-loosen and a committed ARM_SL goes to the actuator — or creates a WATCHING plan. It never takes a
+ *    tracker no plan holds (the owner always wins). SL / target edits apply only to an IN_TRADE plan; on a WATCHING /
+ *    ENTRY_PENDING / STOOD_ASIDE plan they travel in the INSTRUCTION (MOVE_SL / MOVE_TARGET would be WRONG_STATUS).
+ *    A Supreme wait never replaces an EXIT / ADD / RE_ENTER wait (INSTRUCTION only); it replaces none or a LOOK wait.
  * Errors from the repository propagate: each caller decides fail-open (protective exits) or fail-closed (entries).
  */
 @Injectable()
@@ -83,6 +89,8 @@ export class PlanDeskProvider implements PlanDeskPort, PlanOwnershipPort {
     private readonly repo: TradePlanRepository,
     private readonly store: PlanStore,
     @Optional() @Inject(TRADE_PLANS_CONFIG) cfg?: TradePlansConfig | null,
+    // Arms a Supreme-moved SL (ARM_SL effect). Absent ⇒ the detail says the SL was not acted on.
+    @Optional() private readonly actuator?: Pick<PlanActuator, 'act'> | null,
   ) {
     this.cfg = cfg ?? parseTradePlansConfig({});
   }
@@ -96,14 +104,30 @@ export class PlanDeskProvider implements PlanDeskPort, PlanOwnershipPort {
     return (await this.repo.activeForTracker(trackerId)) !== null;
   }
 
-  async ownsReentry(x: { userId: string; underlying: string; trackerId: string | null }): Promise<boolean> {
-    if (this.cfg.reentry !== 'on') return false;
-    if (present(x.trackerId) && (await this.repo.activeForTracker(x.trackerId)) !== null) return true;
-    if (!present(x.userId) || !present(x.underlying)) return false;
+  /**
+   * Under TRADE_PLAN_REENTRY=on only. A plan owns the re-entry when it is mode `live`, belongs to the exit's user, has
+   * re-entries left (reEntriesUsed < min(body.reentry.max, cfg.reentriesPerPlan)) and EITHER is the exited tracker's
+   * own plan, OR is a WATCHING plan on the underlying (or its MCX parent) whose direction is the exit's continuation
+   * side. `direction` = the exited position's underlying direction (LONG for a bought CE); unknown → no underlying
+   * match (the legacy watch acts). Paper / shadow plans never own: they trade beside the legacy watch.
+   */
+  async ownsReentry(x: { userId: string; underlying: string; trackerId: string | null; direction?: PlanDirection | null }): Promise<boolean> {
+    if (this.cfg.reentry !== 'on' || !present(x.userId)) return false;
+    const canReenter = (p: TradePlanRow) =>
+      !isTerminal(p.status) &&
+      p.mode === 'live' &&
+      p.userId === x.userId &&
+      p.reEntriesUsed < Math.min(fin(p.body?.reentry?.max) ? p.body.reentry.max : 0, this.cfg.reentriesPerPlan);
+    if (present(x.trackerId)) {
+      const own = await this.repo.activeForTracker(x.trackerId);
+      if (own && canReenter(own)) return true;
+    }
+    if (!present(x.underlying) || (x.direction !== 'LONG' && x.direction !== 'SHORT')) return false;
     // An MCX mini is watched on its parent (CRUDEOILM → CRUDEOIL): a plan on either name owns the re-entry.
     const names = [...new Set([up(x.underlying), up(watchUnderlying(up(x.underlying)) ?? '')].filter(Boolean))];
     for (const n of names) {
-      if ((await this.repo.activeOnUnderlying(x.userId, n)).length > 0) return true;
+      const plans = await this.repo.activeOnUnderlying(x.userId, n);
+      if (plans.some((p) => p.status === 'WATCHING' && p.direction === x.direction && canReenter(p))) return true;
     }
     return false;
   }
@@ -200,19 +224,29 @@ export class PlanDeskProvider implements PlanDeskPort, PlanOwnershipPort {
     const base = { reason: d.reason, evidence: [d.note], profitRisk: null, barTs };
     const decisions: PlanDecision[] = [];
     const notes: string[] = [];
-    if (d.stop.underlying !== plan.currentSl) {
-      const sl: PlanDecision = { action: 'MOVE_SL', underlyingSl: d.stop.underlying, ...base };
-      const p = transitionProblems(plan, sl);
-      // An IN_TRADE plan with no numeric SL cannot prove the new one is not a loosen: it goes to the agent instead.
-      if (p.length === 1 && p[0] === 'NO_CURRENT_SL') notes.push(`SL ${d.stop.underlying} left to the plan agent (NO_CURRENT_SL)`);
-      else decisions.push(sl);
-    }
-    if (d.targets.underlying.length > 0 && !sameNumbers(d.targets.underlying, plan.currentTargets)) {
-      decisions.push({ action: 'MOVE_TARGET', underlyingTargets: [...d.targets.underlying], ...base });
+    const slChange = d.stop.underlying !== plan.currentSl;
+    const targetChange = d.targets.underlying.length > 0 && !sameNumbers(d.targets.underlying, plan.currentTargets);
+    if (plan.status !== 'IN_TRADE') {
+      // MOVE_SL / MOVE_TARGET are IN_TRADE actions (transitionProblems → WRONG_STATUS otherwise): on a WATCHING /
+      // ENTRY_PENDING / STOOD_ASIDE plan the Supreme's levels travel in the INSTRUCTION; the plan's agent sets them.
+      if (slChange || targetChange) notes.push(`levels sent via INSTRUCTION (plan ${plan.status}: SL / targets are set by the plan agent)`);
+    } else {
+      if (slChange) {
+        const sl: PlanDecision = { action: 'MOVE_SL', underlyingSl: d.stop.underlying, ...base };
+        const p = transitionProblems(plan, sl);
+        // An IN_TRADE plan with no numeric SL cannot prove the new one is not a loosen: it goes to the agent instead.
+        if (p.length === 1 && p[0] === 'NO_CURRENT_SL') notes.push(`SL ${d.stop.underlying} left to the plan agent (NO_CURRENT_SL)`);
+        else decisions.push(sl);
+      }
+      if (targetChange) decisions.push({ action: 'MOVE_TARGET', underlyingTargets: [...d.targets.underlying], ...base });
     }
     if (d.waitFor) {
-      // Context only (owner re-scope 2026-12-01): a met Supreme condition makes the plan look, never enter.
-      decisions.push({ action: 'WAIT_FOR', condition: d.waitFor, then: 'LOOK', expiresInBars: Math.max(1, Math.ceil(d.validMin / 15)), ...base });
+      // Context only (owner re-scope 2026-12-01): a met Supreme condition makes the plan look, never enter. It never
+      // replaces an actionable wait (EXIT / ADD / RE_ENTER): then it travels in the INSTRUCTION only.
+      const cur = plan.body?.waitFor ?? null;
+      if (!cur || cur.then === 'LOOK') {
+        decisions.push({ action: 'WAIT_FOR', condition: d.waitFor, then: 'LOOK', expiresInBars: Math.max(1, Math.ceil(d.validMin / 15)), ...base });
+      } else notes.push(`waitFor sent via INSTRUCTION (the plan's ${cur.then} wait is kept)`);
     }
     // Check everything on the version read before writing anything: a refused dispatch writes nothing.
     for (const dec of decisions) {
@@ -228,6 +262,17 @@ export class PlanDeskProvider implements PlanDeskPort, PlanOwnershipPort {
         return { status, detail: `${why} (plan ${plan.id}${done.length ? `; already applied: ${done.join(', ')}` : ''})`, planId: plan.id };
       }
       done.push(dec.action);
+      // The committed SL must reach the broker side: the actuator arms it (live) or records why not (shadow / paper /
+      // owner resting order). Never throws; its status goes in the detail.
+      for (const e of r.effects) {
+        if (e.kind !== 'ARM_SL') continue;
+        if (!this.actuator) {
+          notes.push('ARM_SL not acted: actuator not wired');
+          continue;
+        }
+        const a = await this.actuator.act(r.plan, e, { now: ctx.now, reason: d.reason, decisionId: ctx.decisionId });
+        notes.push(`ARM_SL ${a.status}: ${a.detail}`);
+      }
     }
     const instructed = await this.store.instruct(plan.id, this.instruction(d, ctx), ctx.now);
     if (!instructed) notes.push('INSTRUCTION not written: plan went terminal');

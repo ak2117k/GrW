@@ -12,6 +12,7 @@ import { TradeExecutionService } from '../../trade-engine/services/trade-executi
 import { isPaperTracker, tradeIdOf } from '../../trade-sentinel/paper/paper-tracker';
 import type { ManagerTrackerLookup } from '../../trade-sentinel/ports/manager-trackers.port';
 import { authorityLive } from '../domain/authority';
+import { bullishExposure, isTighter } from '../domain/exposure';
 import { NEWS_LEAD_STRATEGY, type ActionContext, type ActionResult, type PositionView } from '../domain/desk.types';
 
 /** The paper trades the desk manager opens (Task 5's EntryEnginePaperService brand). */
@@ -34,22 +35,8 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const keyOf = (r: Pick<WatchRef, 'exchange' | 'token'>) => `${r.exchange.toUpperCase()}:${r.token}`;
 const r2 = (n: number) => Math.round(n * 100) / 100;
 
-/**
- * True when the position gains as the underlying rises: a long CE / FUT (or cash), a short PE. A long PE and a
- * short CE / FUT gain as it falls. Their stop on the underlying sits BELOW resp. ABOVE it.
- */
-export function bullishExposure(symbol: string, qty: number): boolean {
-  const s = String(symbol ?? '').trim().toUpperCase();
-  const put = /\dPE$/.test(s);
-  const long = !(qty < 0);
-  return put ? !long : long;
-}
-
-/** Is `next` a tighter underlying stop than `current` for this exposure (strictly)? */
-export function isTighter(bullish: boolean, next: number, current: number | null): boolean {
-  if (current === null || !Number.isFinite(current)) return true;
-  return bullish ? next > current : next < current;
-}
+/** bullishExposure / isTighter live in the pure domain file; re-exported here so existing callers are unchanged. */
+export { bullishExposure, isTighter };
 
 /**
  * Desk manager EXIT / BOOK / TIGHTEN (plan Task 7, spec §5.4). Acts only through the existing executors:

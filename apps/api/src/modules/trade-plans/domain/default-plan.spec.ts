@@ -116,7 +116,7 @@ const tracker = (over: Partial<{ symbol: string; qty: number }> = {}) => ({
   ...over,
 });
 
-const fromTracker = (over: Partial<Parameters<typeof defaultPlanFromTracker>[0]> = {}) =>
+const fromTrackerOrNull = (over: Partial<Parameters<typeof defaultPlanFromTracker>[0]> = {}) =>
   defaultPlanFromTracker({
     tracker: tracker(),
     underlying: 'NIFTY',
@@ -129,8 +129,24 @@ const fromTracker = (over: Partial<Parameters<typeof defaultPlanFromTracker>[0]>
     cfg: SHADOW,
     ...over,
   });
+const fromTracker = (over: Partial<Parameters<typeof defaultPlanFromTracker>[0]> = {}) => {
+  const p = fromTrackerOrNull(over);
+  if (!p) throw new Error('expected a plan');
+  return p;
+};
 
 describe('defaultPlanFromTracker', () => {
+  it('tracker qty 0 -> null (no plan for a non-existent position)', () => {
+    expect(fromTrackerOrNull({ tracker: tracker({ qty: 0 }) })).toBeNull();
+  });
+
+  it('thesis direction words are normalised before the disagreement check (BEARISH = SHORT, BULLISH = LONG)', () => {
+    const agree = fromTracker({ thesis: { direction: 'bearish', invalidation: null, targetPrice: null, reason: 'x' } });
+    expect(agree.body.sl.rule).not.toMatch(/disagrees/i);
+    const clash = fromTracker({ thesis: { direction: 'BULLISH', invalidation: null, targetPrice: null, reason: 'x' } });
+    expect(clash.body.sl.rule).toMatch(/LONG disagrees/);
+  });
+
   it('no thesis -> sl.underlying null and nextLookAt = now (explicit "look now", no guessed unit)', () => {
     const p = fromTracker();
     expect(p.body.sl.underlying).toBeNull();

@@ -1,4 +1,4 @@
-import { bullishExposure } from '../../desk-manager/services/desk-exit-actions.service';
+import { bullishExposure } from '../../desk-manager/domain/exposure';
 import type { TradePlansConfig } from '../trade-plans.config';
 import type { NewPlan, PlanBody, PlanContract, PlanDirection, PlanMode } from './plan.types';
 
@@ -8,6 +8,7 @@ import type { NewPlan, PlanBody, PlanContract, PlanDirection, PlanMode } from '.
  * Every tracker open gets a plan created by code, so no trade is ever without an owner; the Supreme refines it later.
  *  - defaultPlanFromFill: the app's own fill (signal path) — premium SL / targets as today, no underlying SL yet.
  *  - defaultPlanFromTracker: any tracker (incl. the owner's manual trade) — built from today's thesis / brief TEXT.
+ *    Returns null for a tracker with qty 0 (no position, no plan).
  *    sentinel_theses.invalidation / targetPrice do not say whether they are premium or underlying, so no numeric SL
  *    or target is guessed: the plan carries NO numeric SL and asks for a look now (`nextLookAt = now`), and the
  *    first look sets the SL on the underlying's 15m structure.
@@ -122,6 +123,14 @@ export function defaultPlanFromFill(i: {
   };
 }
 
+/** Thesis direction words → LONG / SHORT (BULLISH/BUY/UP = LONG, BEARISH/SELL/DOWN = SHORT); else null. */
+function normaliseDirection(raw: unknown): PlanDirection | null {
+  const s = String(raw ?? '').trim().toUpperCase();
+  if (['LONG', 'BULLISH', 'BULL', 'BUY', 'UP'].includes(s)) return 'LONG';
+  if (['SHORT', 'BEARISH', 'BEAR', 'SELL', 'DOWN'].includes(s)) return 'SHORT';
+  return null;
+}
+
 const num = (v: number | null): string | null => (v !== null && Number.isFinite(v) ? String(v) : null);
 
 export function defaultPlanFromTracker(i: {
@@ -134,8 +143,10 @@ export function defaultPlanFromTracker(i: {
   now: Date;
   venueClose: Date;
   cfg: TradePlansConfig;
-}): NewPlan {
-  const direction = directionOf(i.tracker.symbol, i.tracker.qty);
+}): NewPlan | null {
+  const q = Number(i.tracker.qty);
+  if (!Number.isFinite(q) || q === 0) return null; // no plan for a non-existent position
+  const direction = directionOf(i.tracker.symbol, q);
   const t = i.thesis;
 
   const slParts = [NO_NUMERIC_SL_LOOK_NOW];
@@ -146,8 +157,8 @@ export function defaultPlanFromTracker(i: {
     if (inv) slParts.push(`Thesis invalidation ${inv} (unit unknown: premium or underlying - not used as a number).`);
     const tgt = num(t.targetPrice);
     if (tgt) targetParts.push(`Thesis target ${tgt} (unit unknown: premium or underlying - not used as a number).`);
-    const td = String(t.direction ?? '').trim().toUpperCase();
-    if ((td === 'LONG' || td === 'SHORT') && td !== direction) {
+    const td = normaliseDirection(t.direction);
+    if (td && td !== direction) {
       slParts.push(`Thesis direction ${td} disagrees with the broker position (${direction}); the position decides.`);
     }
   } else {
@@ -178,7 +189,7 @@ export function defaultPlanFromTracker(i: {
     body,
     currentSl: null,
     currentTargets: [],
-    lotsOpen: lotsOf(i.tracker.qty, i.contract.lotSize),
+    lotsOpen: lotsOf(q, i.contract.lotSize),
     lotsMax: i.cfg.maxLots,
     reEntriesUsed: 0,
     validUntil: new Date(i.venueClose.getTime()),

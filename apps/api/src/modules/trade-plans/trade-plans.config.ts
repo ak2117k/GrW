@@ -111,6 +111,7 @@ function cutoff(env: Env, name: string, def: string, problems: string[]): string
     problems.push(`${name}=${raw} is later than ${def} (closing auction); using ${def}`);
     return def;
   }
+  if (raw < '09:15') problems.push(`${name}=${raw} is before the 09:15 open: no F&O-stock entries all session`);
   return raw;
 }
 

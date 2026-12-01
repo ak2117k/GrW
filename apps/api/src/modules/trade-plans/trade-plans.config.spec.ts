@@ -108,6 +108,13 @@ describe('parseTradePlansConfig', () => {
     expect(bad.problems).toHaveLength(1);
   });
 
+  it('F&O stock cutoff before 09:15 is kept (tighter) but noted as a problem', () => {
+    const c = parseTradePlansConfig({ TRADE_PLAN_FNO_STOCK_CUTOFF_IST: '09:00' });
+    expect(c.fnoStockCutoffIst).toBe('09:00');
+    expect(c.problems).toHaveLength(1);
+    expect(parseTradePlansConfig({ TRADE_PLAN_FNO_STOCK_CUTOFF_IST: '09:15' }).problems).toEqual([]);
+  });
+
   it('model and owner are trimmed, blank -> null', () => {
     const c = parseTradePlansConfig({ TRADE_PLAN_MODEL: ' claude-x ', HUB_OWNER_USER_ID: ' u1 ' });
     expect(c.model).toBe('claude-x');

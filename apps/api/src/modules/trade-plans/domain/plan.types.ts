@@ -53,10 +53,18 @@ export interface WaitFor {
   then: 'RE_ENTER' | 'ADD' | 'EXIT' | 'LOOK';
   /** ISO time the wait was set. */
   setAt: string;
-  /** Open ts (ms) of the 15m bar the setter read; only bars closing after it count. */
+  /**
+   * Open ts (ms) of the 15m bar the setter read. CONTRACT: evaluators count only closed bars with
+   * ts >= setBarTs + BAR_MS (see waitSinceTs) — the bar the setter read never counts again.
+   */
   setBarTs: number;
   expiresAt: string;
   reason: string;
+}
+
+/** Open ts (ms) of the first closed 15m bar a WaitFor may count: the bar after the one the setter read. */
+export function waitSinceTs(w: Pick<WaitFor, 'setBarTs'>): number {
+  return w.setBarTs + BAR_MS;
 }
 
 export interface PlanContract {
@@ -98,7 +106,8 @@ export interface TradePlanRow {
   status: PlanStatus;
   ownerAgent: string;
   trackerId: string | null;
-  createdBy: PlanActor;
+  /** Free text (who/what created it); the column is unconstrained. */
+  createdBy: string;
   mode: PlanMode;
   body: PlanBody;
   currentSl: number | null;
@@ -179,6 +188,8 @@ export type PlanDecision = (
 ) & { reason: string; evidence: string[]; profitRisk: number | null; barTs: number };
 
 export type PlanAction = PlanDecision['action'];
+/** A stored decision row's action: a look's action, or NO_LOOK when the look itself failed (e.g. LLM error). */
+export type PlanDecisionAction = PlanAction | 'NO_LOOK';
 
 export interface PlanReply {
   decision: PlanDecision;
@@ -192,7 +203,7 @@ export interface NewPlanDecision {
   userId: string;
   at: Date;
   barTs: number;
-  action: PlanAction;
+  action: PlanDecisionAction;
   mode: PlanMode;
   underlying: string;
   direction: PlanDirection;
@@ -240,7 +251,7 @@ export interface PlanView {
   waitFor: string | null;
   /** Human-readable STAND_ASIDE, or null. */
   standAside: string | null;
-  lastDecision: { action: PlanAction; reason: string; at: string } | null;
+  lastDecision: { action: PlanDecisionAction; reason: string; at: string } | null;
 }
 
 export interface PlanDeskBlock {

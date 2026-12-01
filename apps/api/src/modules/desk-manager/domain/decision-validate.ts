@@ -128,7 +128,17 @@ function dispatchProblems(d: Dispatch, packet: DeskPacket): string[] {
     if (!plan) problems.push(`plan ${d.planId} not in packet.plans`);
     else if (normaliseUnderlyingKey(plan.underlying) !== normaliseUnderlyingKey(d.underlying)) problems.push(`plan ${d.planId} is on ${plan.underlying}, not ${d.underlying}`);
   }
-  if (d.trackerId !== undefined && !positionsOf(packet).some((x) => x.trackerId === d.trackerId)) problems.push(`tracker ${d.trackerId} not in packet.positions (unknown or closed)`);
+  if (d.trackerId !== undefined) {
+    const p = positionsOf(packet).find((x) => x.trackerId === d.trackerId);
+    if (!p) problems.push(`tracker ${d.trackerId} not in packet.positions (unknown or closed)`);
+    else {
+      if (p.held) problems.push(`tracker ${d.trackerId} is on the owner's HOLD list (held)`);
+      const pu = normaliseUnderlyingKey(p.underlying);
+      if (!pu || pu !== normaliseUnderlyingKey(d.underlying)) problems.push(`tracker ${d.trackerId} is on ${p.underlying ?? 'an unknown underlying'}, not ${d.underlying}`);
+      const pDir = underlyingDir(p) === 1 ? 'LONG' : 'SHORT';
+      if (pDir !== d.direction) problems.push(`tracker ${d.trackerId} is ${pDir}, not ${d.direction}`);
+    }
+  }
   for (const k of ['waitFor', 'standAsideIf'] as const) {
     if (d[k] === null || d[k] === undefined) continue;
     const r = parseWaitCondition(d[k]);
@@ -157,6 +167,13 @@ function dispatchProblems(d: Dispatch, packet: DeskPacket): string[] {
   const reward = (t1 - ref) * dir;
   if (!(risk > 0)) problems.push(`stop ${stop} on the wrong side of entry ${ref} for ${d.direction}`);
   if (!(reward > 0)) problems.push(`first target ${t1} on the wrong side of entry ${ref} for ${d.direction}`);
+  const ts = d.targets.underlying;
+  for (let i = 1; i < ts.length; i++) if (!((ts[i] - ref) * dir > 0)) problems.push(`target ${ts[i]} on the wrong side of entry ${ref} for ${d.direction}`);
+  for (let i = 1; i < ts.length; i++)
+    if (!((ts[i] - ts[i - 1]) * dir > 0)) {
+      problems.push(`targets ${ts.join(', ')} must run away from the entry, nearest first`);
+      break;
+    }
   if (risk > 0 && reward > 0 && reward < MIN_REWARD_RISK * risk) problems.push(`reward ${round(reward)} < ${MIN_REWARD_RISK} × risk ${round(risk)} (entry ${ref}, stop ${stop}, target ${t1})`);
   return problems;
 }

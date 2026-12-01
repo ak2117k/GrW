@@ -129,7 +129,18 @@ describe('DISPATCH_PLAN (Supreme M1, Task 10)', () => {
     reason: 'LUPIN holds the 1940 range floor',
     evidence: ['LUPIN ltp 1941 (instruments.LUPIN)'],
   };
-  const parse = (d: Record<string, unknown>) => parseManagerReply({ summary: 's', decisions: [d] });
+  const parse = (d: Record<string, unknown>) => parseManagerReply({ summary: 's', decisions: [d] }, { plans: true });
+
+  it('flag off (no plans option, or plans false): DISPATCH_PLAN is an unknown action and the whole reply is ok:false, as before', () => {
+    const reply = { summary: 's', decisions: [EXIT, DISPATCH] };
+    const off = parseManagerReply(reply);
+    expect(off.ok).toBe(false);
+    expect(!off.ok && off.error).toMatch(/unknown action DISPATCH_PLAN/);
+    expect(parseManagerReply(reply, { plans: false }).ok).toBe(false);
+    expect(parseManagerReply(reply, { plans: true }).ok).toBe(true);
+    // other actions are unaffected by the option
+    expect(parseManagerReply({ summary: 's', decisions: [EXIT] }).ok).toBe(true);
+  });
 
   it('parse accepts a valid DISPATCH_PLAN (LUPIN RANGE LONG, entry 1940–1942, stop 1936, targets [1984])', () => {
     const r = parse(DISPATCH);
@@ -170,6 +181,7 @@ describe('DISPATCH_PLAN (Supreme M1, Task 10)', () => {
     expect(parse({ ...DISPATCH, maxReentries: '2' }).ok).toBe(false);
     expect(parse({ ...DISPATCH, validMin: null }).ok).toBe(false);
     expect(parse({ ...DISPATCH, note: 7 }).ok).toBe(false);
+    expect(parse({ ...DISPATCH, note: '  ' }).ok).toBe(false);
     expect(parse({ ...DISPATCH, reason: '' }).ok).toBe(false);
     expect(parse({ ...DISPATCH, waitFor: 'when it breaks' }).ok).toBe(false);
   });

@@ -132,10 +132,12 @@ export function toJson(raw: unknown): unknown {
 }
 
 /** One decision → typed, or the problem. Only shape here; trading rules are validateDecision's job. */
-function parseDecision(x: unknown): { d: ManagerDecision } | { error: string } {
+function parseDecision(x: unknown, opts: ParseOptions): { d: ManagerDecision } | { error: string } {
   if (!isRec(x)) return { error: 'not an object' };
   const action = x.action;
   if (!MANAGER_ACTIONS.includes(action as never)) return { error: `unknown action ${String(action)}` };
+  // TRADE_PLANS off: DISPATCH_PLAN is not part of the contract, so it voids the reply exactly as before.
+  if (action === 'DISPATCH_PLAN' && !opts.plans) return { error: `unknown action ${String(action)}` };
   if (action === 'BRIEF') {
     // { action, trackerId, text }: reason / evidence optional (the brief is the content). Length is validateDecision's
     // check, so a too-short brief is INVALID on its own and never voids the rest of the reply.
@@ -224,7 +226,7 @@ function parseDispatch(x: Rec, w: { reason: string; evidence: string[] }): { d: 
   for (const k of ['waitFor', 'standAsideIf'] as const) if (!(x[k] === undefined || x[k] === null || isRec(x[k]))) return { error: `bad ${k}` };
   if (!finite(x.maxReentries)) return { error: 'bad maxReentries' };
   if (!finite(x.validMin)) return { error: 'bad validMin' };
-  if (typeof x.note !== 'string') return { error: 'DISPATCH_PLAN without note' };
+  if (!nonEmpty(x.note)) return { error: 'DISPATCH_PLAN without note' };
   for (const k of ['planId', 'trackerId'] as const) if (!(x[k] === undefined || x[k] === null || typeof x[k] === 'string')) return { error: `bad ${k}` };
   const d: DispatchDecision = {
     action: 'DISPATCH_PLAN',
@@ -246,15 +248,20 @@ function parseDispatch(x: Rec, w: { reason: string; evidence: string[] }): { d: 
   return { d };
 }
 
+/** `plans`: TRADE_PLANS shadow / on — DISPATCH_PLAN is accepted. Absent / false = the contract as before the plans. */
+export interface ParseOptions {
+  plans?: boolean;
+}
+
 /** The model's reply (text or parsed JSON) → the typed reply, or why it is not one. */
-export function parseManagerReply(raw: unknown): { ok: true; reply: ManagerReply } | { ok: false; error: string } {
+export function parseManagerReply(raw: unknown, opts: ParseOptions = {}): { ok: true; reply: ManagerReply } | { ok: false; error: string } {
   const j = toJson(raw);
   if (!isRec(j)) return { ok: false, error: 'reply is not a JSON object' };
   if (typeof j.summary !== 'string') return { ok: false, error: 'missing summary' };
   if (!Array.isArray(j.decisions)) return { ok: false, error: 'missing decisions array' };
   const decisions: ManagerDecision[] = [];
   for (let i = 0; i < j.decisions.length; i++) {
-    const p = parseDecision(j.decisions[i]);
+    const p = parseDecision(j.decisions[i], opts);
     if ('error' in p) return { ok: false, error: `decision ${i}: ${p.error}` };
     decisions.push(p.d);
   }

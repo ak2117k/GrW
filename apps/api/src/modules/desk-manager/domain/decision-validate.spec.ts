@@ -149,7 +149,9 @@ describe('validateDecision DISPATCH_PLAN (Supreme M1, Task 10)', () => {
     expect(validateDecision(d({ planId: 'p1' }), plansPacket(false)).join()).toMatch(/plan p1 not in packet\.plans/);
     expect(validateDecision(d({ planId: 'p1' }), plansPacket())).toEqual([]);
     expect(validateDecision(d({ trackerId: 't9' }), plansPacket()).join()).toMatch(/tracker t9 not in packet\.positions/);
-    expect(validateDecision(d({ trackerId: 't1' }), plansPacket())).toEqual([]);
+    const withLupin = plansPacket();
+    withLupin.positions = blk([pos({ trackerId: 'tl', symbol: 'LUPIN25DEC1940CE', exchange: 'NFO', underlying: 'LUPIN' })]);
+    expect(validateDecision(d({ trackerId: 'tl' }), withLupin)).toEqual([]);
   });
 
   it('waitFor / standAsideIf must parse; underlying must be in the packet; entry low <= high; evidence required', () => {
@@ -166,6 +168,35 @@ describe('validateDecision DISPATCH_PLAN (Supreme M1, Task 10)', () => {
     const p = plansPacket();
     p.plans = { status: 'unavailable', reason: 'db down', source: 'test' };
     expect(validateDecision(D, p).join()).toMatch(/packet\.plans unavailable/);
+  });
+
+  it('trackerId: a held position (owner HOLD list) is refused', () => {
+    const p = plansPacket();
+    p.positions = blk([pos({ trackerId: 'tl', symbol: 'LUPIN25DEC1940CE', exchange: 'NFO', underlying: 'LUPIN', held: true })]);
+    expect(validateDecision(d({ trackerId: 'tl' }), p).join()).toMatch(/tracker tl is on the owner's HOLD list/);
+  });
+
+  it('trackerId: a position on another underlying is refused', () => {
+    // t1 in the default packet is a BSE position
+    expect(validateDecision(d({ trackerId: 't1' }), plansPacket()).join()).toMatch(/tracker t1 is on BSE, not LUPIN/);
+  });
+
+  it('trackerId: a position in the other direction is refused (bought PE = SHORT, bought CE = LONG)', () => {
+    const p = plansPacket();
+    p.positions = blk([
+      pos({ trackerId: 'pe', symbol: 'LUPIN25DEC1940PE', exchange: 'NFO', underlying: 'LUPIN' }),
+      pos({ trackerId: 'ce', symbol: 'LUPIN25DEC1940CE', exchange: 'NFO', underlying: 'LUPIN' }),
+    ]);
+    expect(validateDecision(d({ trackerId: 'pe' }), p).join()).toMatch(/tracker pe is SHORT, not LONG/);
+    expect(validateDecision(d({ trackerId: 'ce' }), p)).toEqual([]);
+  });
+
+  it('every target beyond the entry and in order away from it', () => {
+    expect(validateDecision(d({ targets: { underlying: [1984, 2010] } }), plansPacket())).toEqual([]);
+    expect(validateDecision(d({ targets: { underlying: [1984, 1960] } }), plansPacket()).join()).toMatch(/targets.*nearest first/);
+    expect(validateDecision(d({ targets: { underlying: [1984, 1930] } }), plansPacket()).join()).toMatch(/target 1930 on the wrong side/);
+    expect(validateDecision(d({ direction: 'SHORT', entry: null, stop: { underlying: 1950 }, targets: { underlying: [1920, 1900] } }), plansPacket())).toEqual([]);
+    expect(validateDecision(d({ direction: 'SHORT', entry: null, stop: { underlying: 1950 }, targets: { underlying: [1920, 1925] } }), plansPacket()).join()).toMatch(/nearest first/);
   });
 
   it('the plan named by planId must be on the same underlying', () => {

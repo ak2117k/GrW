@@ -183,9 +183,10 @@ describe('GlobalLimiter', () => {
     });
 
     it('a waiting plan look is drained after trading but before non-trading waiters', async () => {
-      const l = new GlobalLimiter({ total: 4, tradingReserve: 0, exitReserve: 0 });
+      const l = new GlobalLimiter({ total: 4, tradingReserve: 1, exitReserve: 0 });
       const held: Array<() => void> = [];
-      for (let i = 0; i < 4; i++) held.push(await l.acquire('news.ideas', false, 0));
+      for (let i = 0; i < 3; i++) held.push(await l.acquire('news.ideas', false, 0));
+      await l.acquire('sentinel.judge', true, 0);
       const order: string[] = [];
       const news = l.acquire('news.impact', false, 1000).then((r) => (order.push('news'), r));
       const plan = l.acquire('trade.plan', true, 1000).then((r) => (order.push('plan'), r));
@@ -197,11 +198,51 @@ describe('GlobalLimiter', () => {
       expect(order).toEqual(['plan', 'news']);
     });
 
-    it('AGENTS_EXIT_RESERVE unset -> 2; override honoured; clamped below total', () => {
+    it('plan looks to their cap + non-trading to its limit still leave a slot for an exit look', async () => {
+      const l = new GlobalLimiter({ total: 16, tradingReserve: 6, exitReserve: 2 });
+      let plans = 0;
+      while (plans < 20 && (await l.acquire('trade.plan', true, 0).then(() => true, () => false))) plans++;
+      expect(plans).toBe(4); // tradingReserve − exitReserve
+      let nonTrading = 0;
+      while (nonTrading < 20 && (await l.acquire('news.ideas', false, 0).then(() => true, () => false))) nonTrading++;
+      expect(nonTrading).toBe(10);
+      expect(typeof (await l.acquire('sentinel.judge', true, 0))).toBe('function');
+      expect(typeof (await l.acquire('sentinel.judge', true, 0))).toBe('function');
+      expect(l.stats().inFlight).toBe(16);
+    });
+
+    it('non-trading first, then plan looks: plan looks still stop short of the exit lane', async () => {
+      const l = new GlobalLimiter({ total: 16, tradingReserve: 6, exitReserve: 2 });
+      for (let i = 0; i < 10; i++) await l.acquire('news.ideas', false, 0);
+      for (let i = 0; i < 4; i++) await l.acquire('trade.plan', true, 0);
+      await expect(l.acquire('trade.plan', true, 0)).rejects.toBeInstanceOf(AgentBusyError);
+      expect(typeof (await l.acquire('sentinel.judge', true, 0))).toBe('function');
+      expect(typeof (await l.acquire('sentinel.judge', true, 0))).toBe('function');
+    });
+
+    it('exitReserve clamped to tradingReserve − 1 (one plan look can always run), with a warning', () => {
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+      try {
+        const l = new GlobalLimiter({ total: 16, tradingReserve: 3, exitReserve: 5 });
+        expect(l.exitReserve).toBe(2);
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(String(warn.mock.calls[0][0])).toMatch(/AGENTS_EXIT_RESERVE/);
+        warn.mockClear();
+        new GlobalLimiter({ total: 16, tradingReserve: 6 });
+        new GlobalLimiter({ total: 1, tradingReserve: 0 }); // default not asked for: clamped silently
+        expect(warn).not.toHaveBeenCalled();
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('AGENTS_EXIT_RESERVE unset -> 2; override honoured; clamped below the trading reserve', () => {
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
       expect(DEFAULT_EXIT_RESERVE).toBe(2);
       expect(globalLimiterFrom({}).exitReserve).toBe(2);
       expect(globalLimiterFrom({ AGENTS_EXIT_RESERVE: '4' }).exitReserve).toBe(4);
-      expect(globalLimiterFrom({ AGENTS_GLOBAL_CONCURRENCY: '3', AGENTS_EXIT_RESERVE: '9' }).exitReserve).toBe(2);
+      expect(globalLimiterFrom({ AGENTS_GLOBAL_CONCURRENCY: '3', AGENTS_EXIT_RESERVE: '9' }).exitReserve).toBe(1);
+      warn.mockRestore();
       expect(new GlobalLimiter({ total: 16, tradingReserve: 6 }).exitReserve).toBe(2);
       expect(PLAN_LOOK_JOBS.has('trade.plan')).toBe(true);
       expect(PLAN_LOOK_JOBS.has('sentinel.judge')).toBe(false);
@@ -229,6 +270,37 @@ describe('GlobalLimiter', () => {
       expect(await run(new GlobalLimiter({ total: 16, tradingReserve: 6 }))).toEqual(base);
       expect(await run(globalLimiterFrom({}))).toEqual(base);
       expect(Object.keys(globalLimiterFrom({}).stats()).sort()).toEqual(['inFlight', 'inFlightNonTrading', 'nonTradingLimit', 'waiting']);
+    });
+
+    it('without trade.plan calls, queued waiters drain in the same order with the same stats (drain / queuedAhead unchanged)', async () => {
+      const run = async (l: GlobalLimiter) => {
+        const log: unknown[] = [];
+        const held: Array<() => void> = [];
+        for (let i = 0; i < 10; i++) held.push(await l.acquire(i % 2 ? 'signal.parse' : 'news.ideas', false, 0));
+        for (let i = 0; i < 6; i++) held.push(await l.acquire('sentinel.judge', true, 0));
+        const queued: Array<[string, boolean]> = [
+          ['signal.read', false], ['news.impact', false], ['entry.judge', true], ['signal.read', false],
+          ['signal.vision', false], ['desk.manager', true], ['news.claim', false], ['sentinel.judge', true],
+        ];
+        const pending = queued.map(([job, trading], i) =>
+          l.acquire(job, trading, 1000).then((rel) => (log.push(['admit', i, job, l.stats()]), held.push(rel))),
+        );
+        log.push(['queued', l.stats()]);
+        // Release one slot at a time (non-trading first, then trading) and record each admission.
+        for (let k = 0; k < 16; k++) {
+          held.shift()!();
+          await Promise.resolve();
+          log.push(['after', k, l.stats()]);
+        }
+        await Promise.all(pending);
+        log.push(['end', l.stats()]);
+        return log;
+      };
+      const base = await run(new GlobalLimiter({ total: 16, tradingReserve: 6, exitReserve: 0 }));
+      expect(await run(new GlobalLimiter({ total: 16, tradingReserve: 6 }))).toEqual(base);
+      expect(await run(globalLimiterFrom({}))).toEqual(base);
+      // Sanity: the run really queued and drained everything.
+      expect(base.filter((e) => (e as unknown[])[0] === 'admit')).toHaveLength(8);
     });
   });
 

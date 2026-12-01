@@ -18,8 +18,13 @@ import { emitAgentEvent } from './agent-events';
  *   low-tier waiters never hold up other non-trading waiters — a burst of reads cannot starve live
  *   parse / vision calls (reader spec §5.3).
  * - Plan looks (`PLAN_LOOK_JOBS`: the trade agent's `trade.plan`) are trading-class but never take the
- *   exit lane: admitted only while `inFlight < total − exitReserve` (`AGENTS_EXIT_RESERVE`, default 2),
- *   and drained after every other trading waiter — a burst of plan looks cannot starve an exit look.
+ *   exit lane (`AGENTS_EXIT_RESERVE`, default 2). They are counted on their own and admitted only while
+ *   `inFlightPlan < tradingReserve − exitReserve` AND `inFlight < total − exitReserve`, and drained after
+ *   every other trading waiter. Non-trading calls are capped at `total − tradingReserve`, so plan looks +
+ *   non-trading together hold at most `total − exitReserve`: at least `exitReserve` slots always stay
+ *   for exit / other trading looks, even while queued plan looks hold slots waiting on the container's
+ *   per-job semaphore. `exitReserve` is clamped to `tradingReserve − 1` (warned when a requested value
+ *   is cut) so at least one plan look can ever run (none when `tradingReserve` is 0).
  *   With no `trade.plan` call (TRADE_PLANS unset) the limiter behaves exactly as before.
  */
 export const DEFAULT_GLOBAL_CONCURRENCY = 16;
@@ -73,13 +78,20 @@ export class GlobalLimiter {
   private readonly now: () => number;
   private inFlight = 0;
   private inFlightNonTrading = 0;
+  private inFlightPlan = 0;
   private backoffUntil = 0;
   private readonly waiters: Waiter[] = [];
 
   constructor(opts: GlobalLimiterOptions) {
     this.total = Math.max(1, Math.floor(opts.total));
     this.tradingReserve = Math.min(Math.max(0, Math.floor(opts.tradingReserve)), this.total - 1);
-    this.exitReserve = Math.min(Math.max(0, Math.floor(opts.exitReserve ?? DEFAULT_EXIT_RESERVE)), this.total - 1);
+    const asked = Math.max(0, Math.floor(opts.exitReserve ?? DEFAULT_EXIT_RESERVE));
+    this.exitReserve = Math.min(asked, Math.max(0, this.tradingReserve - 1));
+    if (opts.exitReserve !== undefined && this.exitReserve !== asked) {
+      console.warn(
+        `ai-agents: AGENTS_EXIT_RESERVE ${asked} clamped to ${this.exitReserve} (must be below the trading reserve ${this.tradingReserve} so a plan look can run)`,
+      );
+    }
     this.backoffMs = opts.backoffMs ?? QUOTA_BACKOFF_MS;
     this.now = opts.now ?? Date.now;
   }
@@ -102,21 +114,26 @@ export class GlobalLimiter {
   private fits(tier: Tier): boolean {
     if (this.inFlight >= this.total) return false;
     if (tier === 'trading') return true;
-    if (tier === 'plan') return this.inFlight < this.total - this.exitReserve;
+    if (tier === 'plan') {
+      return this.inFlightPlan < this.tradingReserve - this.exitReserve && this.inFlight < this.total - this.exitReserve;
+    }
     const limit = tier === 'low' ? this.nonTradingLimit() - LOW_TIER_HEADROOM : this.nonTradingLimit();
     return this.inFlightNonTrading < limit;
   }
 
   private take(tier: Tier): () => void {
     const nonTrading = isNonTradingTier(tier);
+    const plan = tier === 'plan';
     this.inFlight++;
     if (nonTrading) this.inFlightNonTrading++;
+    if (plan) this.inFlightPlan++;
     let released = false;
     return () => {
       if (released) return;
       released = true;
       this.inFlight--;
       if (nonTrading) this.inFlightNonTrading--;
+      if (plan) this.inFlightPlan--;
       this.drain();
     };
   }

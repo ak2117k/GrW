@@ -6,6 +6,7 @@ import { bootJobsEnabled } from '../../../common/utils/boot-jobs';
 import { SETUP_WATCH_MARKET, type SetupWatchMarket, type WatchRef } from '../../ai-setups/services/setup-watch.service';
 import { AUTHORITY_STATE, TRADE_ALARMS, type AuthorityStatePort, type TradeAlarmsPort } from '../../exit-authority/exit-authority.tokens';
 import { paperTrackerId, isPaperTracker, tradeIdOf } from '../../trade-sentinel/paper/paper-tracker';
+import { PLAN_OWNERSHIP, type PlanOwnershipPort } from '../../trade-plans/trade-plans.tokens';
 import { DESK_MANAGER_CONFIG, type DeskManagerConfig } from '../desk-manager.config';
 import { authorityLive } from '../domain/authority';
 import type { ActionResult, DeskPacket, PositionView, WakeReason } from '../domain/desk.types';
@@ -87,6 +88,9 @@ export class TargetWatchService {
     // Trade agent exit authority (Task 7 wires): live ⇒ a live position's lock is a TARGET_LOCK alarm. Absent ⇒ off.
     @Optional() @Inject(TRADE_ALARMS) private readonly alarms?: Pick<TradeAlarmsPort, 'raise'> | null,
     @Optional() @Inject(AUTHORITY_STATE) private readonly authority?: AuthorityStatePort | null,
+    // M1 Task 16 (2026-12-01): one decider per trade. ownsTracker is true only when TRADE_PLANS=on and a non-terminal
+    // plan holds the tracker; then this watch is read-only on it. Absent ⇒ as before.
+    @Optional() @Inject(PLAN_OWNERSHIP) private readonly ownership?: Pick<PlanOwnershipPort, 'ownsTracker'> | null,
   ) {}
 
   @Cron('*/5 * * * * *', { timeZone: 'Asia/Kolkata' })
@@ -106,8 +110,9 @@ export class TargetWatchService {
   async pass(now: Date): Promise<void> {
     const owner = this.cfg.ownerUserId;
     if (this.cfg.mode === 'off' || !owner) return;
-    const positions = await this.load(owner, now);
-    for (const id of [...this.crossed.keys()]) if (!positions.some((p) => p.trackerId === id)) this.crossed.delete(id);
+    const loaded = await this.load(owner, now);
+    for (const id of [...this.crossed.keys()]) if (!loaded.some((p) => p.trackerId === id)) this.crossed.delete(id);
+    const positions = await this.notPlanOwned(loaded);
     if (positions.length === 0) return;
     if (!this.market) {
       if (!this.warnedNoMarket) this.logger.error('[desk-target] SETUP_WATCH_MARKET not wired — manager targets and paper stops are NOT watched');
@@ -136,6 +141,32 @@ export class TargetWatchService {
         this.logger.warn(`[desk-target] ${p.symbol} (tracker ${p.trackerId}): ${errText(err)}`);
       }
     }
+  }
+
+  /**
+   * M1 §6.6 one decider per trade: drop the positions a trade plan owns (no wake, no lock / TARGET_LOCK alarm, no
+   * paper stop here — the plan acts on them; the hard-loss backstop and kill switch live elsewhere and are untouched).
+   * An owned position's cross state is cleared. Ownership unreadable ⇒ that position is skipped this pass (never two
+   * deciders) but its cross state is kept, so the next pass carries on where it stood. No port ⇒ all, as before.
+   */
+  private async notPlanOwned(positions: ManagedPosition[]): Promise<ManagedPosition[]> {
+    if (!this.ownership || positions.length === 0) return positions;
+    const out: ManagedPosition[] = [];
+    for (const p of positions) {
+      let owned: boolean;
+      try {
+        owned = (await (this.ownership as Pick<PlanOwnershipPort, 'ownsTracker'>).ownsTracker(p.trackerId)) === true;
+      } catch (err) {
+        this.logger.warn(`[desk-target] ${p.symbol} (tracker ${p.trackerId}): plan ownership unreadable (${errText(err)}) — skipped this pass`);
+        continue;
+      }
+      if (owned) {
+        this.crossed.delete(p.trackerId);
+        continue;
+      }
+      out.push(p);
+    }
+    return out;
   }
 
   private async step(p: ManagedPosition, ltp: number, now: Date): Promise<void> {

@@ -33,6 +33,12 @@ import { SignalExecutorService, type PlaceResult } from '../signal-trader/servic
 import { isLiveTradingEnabled } from '../trade-engine/live-trading';
 import { gateDirectionOf } from '../gate-grades/domain/grade';
 import { GateBlockRepository, type GateBlockInput } from '../gate-grades/gate-block.repository';
+import { PLAN_OWNERSHIP, type PlanOwnershipPort } from '../trade-plans/trade-plans.tokens';
+
+/** M1 §6.6 / §9a.6: a plan owns this re-entry — the watch records the SIGNAL and stands down (no judge, no open). */
+export const PLAN_OWNS_REENTRY = 'PLAN_OWNS_REENTRY';
+/** The plan-ownership read failed: no entry of any kind this time (never two deciders). */
+export const PLAN_OWNERSHIP_UNKNOWN = 'PLAN_OWNERSHIP_UNKNOWN';
 
 /** gate_block_grades.source of a re-entry judge refusal (M0 F7). */
 export const REENTRY_JUDGE_GATE_SOURCE = 'reentry-judge';
@@ -174,6 +180,9 @@ export class ReentryWatchService {
     @Optional() @Inject(REENTRY_ENV) private readonly env: Record<string, string | undefined> = process.env,
     // M0 F7 (2026-11-30): every judge refusal is a gate_block_grades row, graded nightly by what the underlying did.
     @Optional() private readonly gateBlocks?: GateBlockRepository,
+    // M1 Task 16 (2026-12-01): one decider per trade. ownsReentry is true only when TRADE_PLAN_REENTRY ≠ off and a
+    // non-terminal plan covers the exit's tracker / underlying; then the plan owns the re-entry. Absent ⇒ as before.
+    @Optional() @Inject(PLAN_OWNERSHIP) private readonly ownership?: PlanOwnershipPort | null,
   ) {
     for (const p of cfg.problems) this.logger.warn(`[reentry-watch] ${p}`);
   }
@@ -333,6 +342,20 @@ export class ReentryWatchService {
     if (verdict.action !== 'SIGNAL' || !ctx || !x.underlying) return result;
     if (this.cfg.mode !== 'paper' && this.cfg.mode !== 'live') return { ...result, note: 'not paper: nothing opened' };
 
+    // ONE DECIDER PER TRADE (M1 §6.6 / §9a.6): a plan that owns this re-entry decides it — no judge, no paper, no live.
+    const owned = await this.planOwnership(x, key, at);
+    if (owned) {
+      const note = owned === PLAN_OWNS_REENTRY
+        ? `${PLAN_OWNS_REENTRY}: a trade plan owns re-entry on ${x.underlying} — the watch stands down (no judge, nothing opened)`
+        : `${PLAN_OWNERSHIP_UNKNOWN}: the plan-ownership read failed — nothing opened (never two deciders)`;
+      await this.repo.settleDecision(id, null, note, null);
+      await this.repo
+        .settleLiveDecision(id, { mode: 'paper', limit: owned, detail: note.slice(0, 500) })
+        .catch((e) => this.logger.warn(`[reentry-watch] ${key} ${owned} settle failed: ${errText(e)}`));
+      this.logger.log(`[reentry-watch] ${key} ${x.symbol} SKIP ${note}`);
+      return { ...result, action: 'SKIP', note };
+    }
+
     // AI ENTRY JUDGE: a rule trigger alone ("1 N past the exit point") never opens — the full analysis decides.
     const judged = this.judge
       ? await this.judge.judge(
@@ -374,6 +397,29 @@ export class ReentryWatchService {
     const text = alertText({ underlying: x.underlying, original, verdict, exitAt: x.exitAt, ref, price, opened: opened.tradeId ? { tradingsymbol: opened.symbol ?? '?', price: opened.price } : null, note: opened.note });
     await (this.alert ?? sendOpsAlert)(`reentry-watch:${id}`, text).catch(() => false);
     return { ...result, opened: opened.tradeId, note: opened.note };
+  }
+
+  /**
+   * M1 §6.6: does a trade plan own this re-entry? null = no (or no port wired: exactly as before). A failed read is
+   * PLAN_OWNERSHIP_UNKNOWN — nothing opens, and the watch asks again after REENTRY_JUDGE_RETRY_MS (as after a judge
+   * refusal) if the trigger still stands.
+   */
+  private async planOwnership(x: ExitedPosition, key: string, at: Date): Promise<typeof PLAN_OWNS_REENTRY | typeof PLAN_OWNERSHIP_UNKNOWN | null> {
+    if (!this.ownership || !x.underlying) return null;
+    try {
+      const owns = await this.ownership.ownsReentry({
+        userId: x.userId ?? this.signalCfg.ownerUserId ?? '',
+        underlying: x.underlying,
+        // Only a real tracker id; a paper trade (trades row) is matched by its underlying.
+        trackerId: x.refTable === 'trade_trackers' ? x.refId : null,
+      });
+      return owns === true ? PLAN_OWNS_REENTRY : null;
+    } catch (e) {
+      this.logger.warn(`[reentry-watch] ${key} plan ownership unreadable: ${errText(e)} — nothing opened`);
+      this.judgeRetryAt.set(key, at.getTime() + REENTRY_JUDGE_RETRY_MS);
+      this.last.delete(key);
+      return PLAN_OWNERSHIP_UNKNOWN;
+    }
   }
 
   private async oiRead(ctx: UnderlyingContext, want: Direction, price: number | null, at: Date): Promise<OiReading | null> {

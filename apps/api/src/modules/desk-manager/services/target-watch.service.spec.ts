@@ -191,6 +191,78 @@ describe('TargetWatchService', () => {
     });
   });
 
+  describe('one decider per trade (M1 Task 16): a plan-owned tracker is read-only here', () => {
+    const owning = (v: (id: string) => boolean | 'throw') => ({
+      ownsReentry: jest.fn(async () => false),
+      ownsTracker: jest.fn(async (id: string) => {
+        const r = v(id);
+        if (r === 'throw') throw new Error('plans db down');
+        return r;
+      }),
+    });
+    const withOwnership = (ownership: ReturnType<typeof owning>, o: Parameters<typeof harness>[0] = {}, raise: jest.Mock = jest.fn(async () => ({ id: 'alarm-1' }))) => {
+      const h = harness(o);
+      const cfg = parseDeskManagerConfig({ DESK_MANAGER: 'live', HUB_OWNER_USER_ID: OWNER });
+      const svc = new TargetWatchService(h.prisma as never, h.exits as never, cfg, h.market as never, h.wake, { raise }, { isLive: () => true }, ownership as never);
+      return { ...h, svc, raise, ownership };
+    };
+
+    it('owned position (TRADE_PLANS=on) ⇒ no wake, no TARGET_LOCK alarm, no code lock', async () => {
+      const h = withOwnership(owning(() => true), { ltp: () => 3952 });
+      await h.svc.pass(T0);
+      await h.svc.pass(at(TARGET_LOCK_AFTER_MS));
+      expect(h.ownership.ownsTracker).toHaveBeenCalledWith('t1');
+      expect(h.wake.wake).not.toHaveBeenCalled();
+      expect(h.raise).not.toHaveBeenCalled();
+      expect(h.exits.tighten).not.toHaveBeenCalled();
+      expect(h.prisma.deskManagerDecision.create).not.toHaveBeenCalled();
+    });
+
+    it('owned paper position ⇒ its manager stop is not enforced here either (the plan owns it)', async () => {
+      const paperOpen = openRow({ trackerId: null, orderRowId: null, tradeId: 'tr1' });
+      const trade = { id: 'tr1', status: 'OPEN', side: 'BUY', quantity: 375, entryPrice: 80, instrument: { symbol: 'BSE30DEC253900CE', exchange: 'NFO' } };
+      const h = withOwnership(owning(() => true), { rows: [paperOpen], trade, ltp: () => 3860 });
+      await h.svc.pass(T0);
+      expect(h.exits.closePaper).not.toHaveBeenCalled();
+    });
+
+    it('not owned (TRADE_PLANS off / shadow) ⇒ unchanged: wake, then the TARGET_LOCK alarm', async () => {
+      const h = withOwnership(owning(() => false), { ltp: () => 3952 });
+      await h.svc.pass(T0);
+      expect(h.wake.wake).toHaveBeenCalledWith('target_crossed', T0);
+      await h.svc.pass(at(TARGET_LOCK_AFTER_MS));
+      expect(h.raise).toHaveBeenCalledTimes(1);
+      expect((h.raise.mock.calls[0] as [Record<string, unknown>])[0]).toEqual(expect.objectContaining({ rule: 'TARGET_LOCK', trackerId: 't1' }));
+    });
+
+    it('not owned, authority off ⇒ unchanged code lock', async () => {
+      const h = harness({ ltp: () => 3952 });
+      const cfg = parseDeskManagerConfig({ DESK_MANAGER: 'live', HUB_OWNER_USER_ID: OWNER });
+      const ownership = owning(() => false);
+      const svc = new TargetWatchService(h.prisma as never, h.exits as never, cfg, h.market as never, h.wake, undefined, undefined, ownership as never);
+      await svc.pass(T0);
+      await svc.pass(at(TARGET_LOCK_AFTER_MS));
+      expect((h.exits.tighten.mock.calls[0] as unknown[])[1]).toBe(3890);
+    });
+
+    it('ownership unknown (port throws) ⇒ that position is skipped this pass, its cross state kept; acts once known', async () => {
+      let fail = true;
+      const h = withOwnership(owning(() => (fail ? 'throw' : false)), { ltp: () => 3952 });
+      await h.svc.pass(T0); // unknown: nothing
+      expect(h.wake.wake).not.toHaveBeenCalled();
+      fail = false;
+      await h.svc.pass(at(5_000)); // known, not owned: the cross is seen now
+      expect(h.wake.wake).toHaveBeenCalledTimes(1);
+      fail = true;
+      await h.svc.pass(at(5_000 + TARGET_LOCK_AFTER_MS)); // unknown again: no lock this pass
+      expect(h.raise).not.toHaveBeenCalled();
+      fail = false;
+      await h.svc.pass(at(10_000 + TARGET_LOCK_AFTER_MS)); // the cross state survived: lock now, no second wake
+      expect(h.wake.wake).toHaveBeenCalledTimes(1);
+      expect(h.raise).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it('mode off does nothing', async () => {
     const h = harness();
     const svc = new TargetWatchService(h.prisma as never, h.exits as never, parseDeskManagerConfig({ HUB_OWNER_USER_ID: OWNER }), h.market as never, h.wake);

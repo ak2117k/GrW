@@ -149,6 +149,121 @@ describe('ReentryWatchService', () => {
     expect(paper.open).not.toHaveBeenCalled();
   });
 
+  describe('one decider per trade (M1 Task 16): a plan owns re-entry, the entry judge stays out of it', () => {
+    const realExit: ExitedPosition = { ...niftyExit, refTable: 'trade_trackers', refId: 'tr-nifty', origin: 'REAL', userId: 'owner' };
+    type Own = { ownsTracker: jest.Mock; ownsReentry: jest.Mock };
+    const owning = (v: boolean | 'throw'): Own => ({
+      ownsTracker: jest.fn(async () => false),
+      ownsReentry: jest.fn(async (_x: unknown) => {
+        if (v === 'throw') throw new Error('plans db down');
+        return v;
+      }),
+    });
+
+    /** The watch with an AI judge (ENTER), a fake live executor and (optionally) the plan-ownership port. */
+    function makeOwned(o: { mode?: ReentryWatchMode; exits?: ExitedPosition[]; ownership?: Own } = {}) {
+      const base = make({ mode: o.mode ?? 'paper', exits: o.exits });
+      const repo = Object.assign(base.repo, {
+        liveCountsFor: jest.fn(async () => ({ reentriesOfWatch: 0, liveToday: 0, liveLossesToday: 0, lastLiveExitAt: null })),
+        underlyingOpenOrInFlight: jest.fn(async () => false),
+        settleLiveDecision: jest.fn(async (_id: string, _p: Record<string, unknown>) => undefined),
+      });
+      const judge = { judge: jest.fn(async (_i: unknown, _at: Date) => ({ ok: true, mode: 'on', verdict: { decision: 'ENTER' }, latencyMs: 1, open: true, note: 'judge on ENTER' })) };
+      const executor = { resume: jest.fn(async () => undefined), place: jest.fn(async () => ({ kind: 'PLACED', orderRowId: 'so1', brokerOrderId: 'B1' })) };
+      const funds = { available: jest.fn(async () => 500_000) };
+      const s = base.svc as unknown as Record<string, unknown>;
+      Object.assign(s.signalRepo as object, { signalLossToday: jest.fn(async () => 0) });
+      const svc = new ReentryWatchService(
+        parseReentryWatchConfig({ REENTRY_WATCH: o.mode ?? 'paper' }),
+        { ...parseSignalTraderConfig({}), ownerUserId: 'owner' },
+        s.clock as never, s.master as never, s.quotes as never, repo as never, s.engineRepo as never, s.signalRepo as never, s.oi as never, s.paper as never, base.alert,
+        judge as never, executor as never, funds as never, {}, undefined, o.ownership as never,
+      );
+      const signalLive = jest.spyOn(svc as unknown as { signalLive: (...a: unknown[]) => Promise<unknown> }, 'signalLive');
+      return { svc, repo, judge, executor, paper: base.paper, alert: base.alert, signalLive };
+    }
+
+    async function sessionResults(svc: ReentryWatchService, from: string, to: string) {
+      const out: Awaited<ReturnType<ReentryWatchService['run']>> = [];
+      for (let t = istTs(DAY, from); t <= istTs(DAY, to); t += 2 * MIN) out.push(...(await svc.run(new Date(t))));
+      return out;
+    }
+
+    const limitsOf = (repo: { settleLiveDecision: jest.Mock }) => repo.settleLiveDecision.mock.calls.map((c) => (c[1] as { limit?: string }).limit);
+
+    it('ownsReentry true (live mode, REAL exit) ⇒ SKIP PLAN_OWNS_REENTRY: recorded, judge NOT called, no paper / no live', async () => {
+      const ownership = owning(true);
+      const h = makeOwned({ mode: 'live', exits: [realExit], ownership });
+      const results = await sessionResults(h.svc, '10:03', '13:00');
+      const owned = results.filter((r) => r.note?.includes('PLAN_OWNS_REENTRY'));
+      expect(owned.length).toBeGreaterThanOrEqual(1);
+      for (const r of owned) expect(r).toMatchObject({ action: 'SKIP', opened: null });
+      expect(owned.every((r) => !r.live)).toBe(true);
+      expect(ownership.ownsReentry).toHaveBeenCalledWith({ userId: 'owner', underlying: 'NIFTY', trackerId: 'tr-nifty' });
+      expect(h.judge.judge).not.toHaveBeenCalled();
+      expect(h.signalLive).not.toHaveBeenCalled();
+      expect(h.executor.place).not.toHaveBeenCalled();
+      expect(h.paper.open).not.toHaveBeenCalled();
+      expect(h.alert).not.toHaveBeenCalled();
+      // Recorded as today: the SIGNAL row is written, then settled with the reason (limit PLAN_OWNS_REENTRY).
+      const sig = h.repo.insertDecision.mock.calls.map((c) => (c as unknown as [{ action: string; id: string }])[0]).filter((r) => r.action === 'SIGNAL');
+      expect(sig.length).toBe(owned.length);
+      expect(limitsOf(h.repo)).toEqual(owned.map(() => 'PLAN_OWNS_REENTRY'));
+      expect(h.repo.settleDecision).toHaveBeenCalledWith(sig[0].id, null, expect.stringContaining('PLAN_OWNS_REENTRY'), null);
+    });
+
+    it('ownsReentry true (paper mode, paper exit) ⇒ nothing opened, judge not asked; trackerId null for a paper trade', async () => {
+      const ownership = owning(true);
+      const h = makeOwned({ ownership });
+      const results = await sessionResults(h.svc, '10:03', '13:00');
+      expect(results.some((r) => r.action === 'SKIP' && r.note?.includes('PLAN_OWNS_REENTRY'))).toBe(true);
+      expect(ownership.ownsReentry).toHaveBeenCalledWith({ userId: 'owner', underlying: 'NIFTY', trackerId: null });
+      expect(h.judge.judge).not.toHaveBeenCalled();
+      expect(h.paper.open).not.toHaveBeenCalled();
+      expect(h.signalLive).not.toHaveBeenCalled();
+    });
+
+    it('the port throws ⇒ SKIP PLAN_OWNERSHIP_UNKNOWN: no entry of any kind, never two deciders', async () => {
+      const ownership = owning('throw');
+      const h = makeOwned({ mode: 'live', exits: [realExit], ownership });
+      const results = await sessionResults(h.svc, '10:03', '13:00');
+      const unknown = results.filter((r) => r.note?.includes('PLAN_OWNERSHIP_UNKNOWN'));
+      expect(unknown.length).toBeGreaterThanOrEqual(1);
+      for (const r of unknown) expect(r).toMatchObject({ action: 'SKIP', opened: null });
+      expect(h.judge.judge).not.toHaveBeenCalled();
+      expect(h.signalLive).not.toHaveBeenCalled();
+      expect(h.executor.place).not.toHaveBeenCalled();
+      expect(h.paper.open).not.toHaveBeenCalled();
+      expect(limitsOf(h.repo).every((l) => l === 'PLAN_OWNERSHIP_UNKNOWN')).toBe(true);
+    });
+
+    it('the port says not owned (TRADE_PLAN_REENTRY=off) ⇒ exactly today: the judge decides, the live path runs', async () => {
+      const ownership = owning(false);
+      const h = makeOwned({ mode: 'live', exits: [realExit], ownership });
+      await sessionResults(h.svc, '10:03', '13:00');
+      expect(ownership.ownsReentry).toHaveBeenCalled();
+      expect(h.judge.judge).toHaveBeenCalledTimes(1);
+      expect((h.judge.judge.mock.calls[0] as unknown as [{ source: string }])[0].source).toBe('REENTRY_WATCH');
+      expect(h.signalLive).toHaveBeenCalledTimes(1);
+      expect(limitsOf(h.repo)).not.toContain('PLAN_OWNS_REENTRY');
+    });
+
+    it('the port says not owned in paper mode ⇒ the paper re-entry opens as today (judge asked first)', async () => {
+      const h = makeOwned({ ownership: owning(false) });
+      await sessionResults(h.svc, '10:03', '13:00');
+      expect(h.judge.judge).toHaveBeenCalledTimes(1);
+      expect(h.paper.open).toHaveBeenCalledTimes(1);
+    });
+
+    it('port absent (not wired) ⇒ the existing SIGNAL path calls the judge as before and opens the paper re-entry', async () => {
+      const h = makeOwned();
+      await sessionResults(h.svc, '10:03', '13:00');
+      expect(h.judge.judge).toHaveBeenCalledTimes(1);
+      expect(h.paper.open).toHaveBeenCalledTimes(1);
+      expect(h.repo.settleLiveDecision).not.toHaveBeenCalled();
+    });
+  });
+
   it('never a real order: paper path only, isPaper: true, the module never touches broker / order code', () => {
     expect(PAPER_WATCH_STRATEGIES).toContain(REENTRY_STRATEGY);
     expect(ISOLATED_PAPER_STRATEGIES.has(REENTRY_STRATEGY)).toBe(true);

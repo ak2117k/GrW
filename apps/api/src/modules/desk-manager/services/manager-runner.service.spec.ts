@@ -384,6 +384,22 @@ describe('ManagerRunnerService: trade plans (M1 Task 15)', () => {
     expect((m.repo.createRun.mock.calls[1] as unknown as [{ wakeReasons: string[] }])[0].wakeReasons).toEqual(['plan_report']);
   });
 
+  it('an unthrottled plan_report arms the timer; an urgent wake inside it joins: exactly one run 20 s after the plan_report', async () => {
+    const m = make();
+    await m.svc.tick(T0);
+    m.svc.wake('plan_report', min(5));
+    m.svc.wake('sentinel_exit', new Date(min(5).getTime() + 5_000));
+    await m.svc.tick(new Date(min(5).getTime() + 19_000));
+    expect(m.llm.decide).toHaveBeenCalledTimes(1);
+    await jest.advanceTimersByTimeAsync(20_000);
+    await jest.advanceTimersByTimeAsync(0);
+    expect(m.llm.decide).toHaveBeenCalledTimes(2);
+    expect((m.repo.createRun.mock.calls[1] as unknown as [{ wakeReasons: string[]; startedAt: Date }])[0].wakeReasons.sort()).toEqual(['plan_report', 'sentinel_exit']);
+    expect((m.repo.createRun.mock.calls[1] as unknown as [{ startedAt: Date }])[0].startedAt).toEqual(new Date(min(5).getTime() + 20_000));
+    await jest.advanceTimersByTimeAsync(20_000);
+    expect(m.llm.decide).toHaveBeenCalledTimes(2);
+  });
+
   it('a throttled plan_report never delays an urgent wake', async () => {
     const m = make();
     await m.svc.tick(T0);

@@ -687,6 +687,14 @@ describe('DISPATCH_PLAN and plan-owned trades (M1 Task 15)', () => {
     expect(t.exits.exit).toHaveBeenCalledTimes(1);
   });
 
+  it('enabled() throws: protective EXIT fails open and still calls exits.exit', async () => {
+    const p = { ...port({ owns: true }), enabled: jest.fn((): boolean => { throw new Error('flag read failed'); }) };
+    const t = setup({ planDesk: p });
+    expect(await t.svc.execute({ action: 'EXIT', trackerId: 'trk-1', ...why } as ManagerDecision, t.ctx())).toMatchObject({ status: 'DONE' });
+    expect(t.exits.exit).toHaveBeenCalledTimes(1);
+    expect(p.ownsTracker).not.toHaveBeenCalled();
+  });
+
   it('port disabled: ownership is never read (no I/O) and EXIT is unchanged', async () => {
     const p = port({ enabled: false, owns: true });
     const t = setup({ planDesk: p });

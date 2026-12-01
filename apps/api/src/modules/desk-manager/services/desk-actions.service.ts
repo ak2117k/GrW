@@ -284,9 +284,11 @@ export class DeskActionsService implements DeskActionsPort {
    * legacy protective path (fail open on exits, as target-watch does).
    */
   private async planOwns(trackerId: string, ctx: ActionContext): Promise<ActionResult | null> {
-    if (!this.planDesk || !this.planDesk.enabled()) return null;
+    if (!this.planDesk) return null;
     let owned: boolean;
     try {
+      // enabled() inside the try too: a throwing flag read is "not owned" — the protective exit goes ahead.
+      if (!this.planDesk.enabled()) return null;
       owned = (await this.planDesk.ownsTracker(trackerId)) === true;
     } catch (err) {
       this.logger.warn(`[desk-manager] plan ownership read for ${trackerId} failed (${errText(err)}): desk action goes ahead`);

@@ -163,8 +163,10 @@ export class ManagerRunnerService implements DeskWakePort, OnModuleInit, OnModul
     let due = wakeDue;
     if (!due) {
       const since = this.lastRunAt ? now.getTime() - this.lastRunAt.getTime() : Infinity;
+      // A throttled plan_report (no debounce timer armed) runs once the busy gap has passed; an armed timer keeps its 20 s.
       if (since >= this.cfg.idleEveryMin * 60_000) due = true;
-      else if (since >= this.cfg.busyEveryMin * 60_000) due = this.pending.has('plan_report') || (await this.builder.busy(owner, now).catch(() => true));
+      else if (since >= this.cfg.busyEveryMin * 60_000)
+        due =(this.firstWakeAt === null && this.pending.has('plan_report')) || (await this.builder.busy(owner, now).catch(() => true));
     }
     if (!due) return;
     const reasons: WakeReason[] = this.pending.size ? [...this.pending] : ['cadence'];

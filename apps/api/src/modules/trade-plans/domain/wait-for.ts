@@ -3,15 +3,18 @@
  * The AI states a condition once ("15m close above 25909, then a retest holds 25900"); this file decides when it is
  * met, so the condition cannot be forgotten or moved. Pure: no DB, no Nest DI, no clock (callers pass `nowMs`).
  *
- * A bar counts only when it is a real 15m decision:
+ * A bar is COUNTED only when it:
  *   - opened at/after `sinceTs` (callers pass waitSinceTs(w): the bar the setter read never counts again);
- *   - CLOSED (ts + BAR_MS <= nowMs) — the forming bar never counts;
- *   - inside the venue's ANALYSIS session on the session grid (exit-discipline/session-bars.ts, which carries the dated
- *     NSE closing-auction regime: NSE/BSE/NFO/BFO 15:15–15:29 bars dropped from 2026-08-03 until 2026-12-07);
- *   - not flat (O = H = L = C: a stale feed copy, nothing traded) and not broken (non-finite, low <= 0, high < low).
- * A bar that does not count is skipped: it neither satisfies a condition nor breaks a run / resets a search.
+ *   - is CLOSED (ts + BAR_MS <= nowMs) — the forming bar never counts;
+ *   - is inside the venue's ANALYSIS session on the session grid (exit-discipline/session-bars.ts, which carries the
+ *     dated NSE closing-auction regime: NSE/BSE/NFO/BFO 15:15–15:29 bars dropped from 2026-08-03 until 2026-12-07);
+ *   - is well-formed (finite, low > 0, low <= open, close <= high). A broken bar is skipped entirely.
+ * A FLAT counted bar (O = H = L = C: a stale feed copy, nothing traded) never SATISFIES anything — no run increment,
+ * never a break, never a hold — but its close on the wrong side still resets a run / a retest search, and it counts
+ * toward the elapsed bars of a retest window.
+ * An unknown / null venue fails closed: { met: false, detail: 'UNKNOWN_VENUE' }.
  */
-import { analysisSessionOnlyBars } from '../../exit-discipline/session-bars';
+import { analysisSessionOnlyBars, venueSession } from '../../exit-discipline/session-bars';
 import { BAR_MS, Bar15, WaitCondition } from './plan.types';
 
 export interface WaitEval {
@@ -23,10 +26,16 @@ export interface WaitEval {
 
 /** Facts the evaluator needs to drop non-decision bars. Required on purpose: a forgotten filter must not compile. */
 export interface WaitEvalContext {
-  /** Exchange of the UNDERLYING's line (NSE/BSE/MCX…); drives the session / auction filter. Unknown venue = no filter. */
+  /** Exchange of the UNDERLYING's line (NSE/BSE/NFO/BFO/MCX…); drives the session / auction filter. Unknown → fail closed. */
   exchange: string | null | undefined;
   /** Current time (epoch ms). Bars with ts + BAR_MS > nowMs are still forming and never count. */
   nowMs: number;
+  /**
+   * RETEST_HOLD only: open ts of the setter's bar when that bar ALREADY closed beyond the level (the setter saw the
+   * break). The first counted bar may then be the hold. Honoured only when that bar is in `bars`, well-formed, not flat
+   * and its close is beyond the level; it is before sinceTs, so it is never itself the met bar.
+   */
+  breakAtSetTs?: number | null;
 }
 
 /** Retest search window cap: one NSE session is 24–25 15m bars. */
@@ -35,31 +44,34 @@ const MAX_WITHIN_BARS = 25;
 const fmt = (n: number): string => String(n);
 const istHm = (ts: number): string => new Date(ts + 330 * 60_000).toISOString().slice(11, 16);
 
-function isRealBar(b: Bar15): boolean {
+function isWellFormed(b: Bar15): boolean {
   if (![b.ts, b.open, b.high, b.low, b.close].every(Number.isFinite)) return false;
   if (!(b.low > 0) || b.high < b.low) return false;
-  if (b.open === b.high && b.high === b.low && b.low === b.close) return false; // flat feed
-  return true;
+  return b.low <= b.open && b.open <= b.high && b.low <= b.close && b.close <= b.high;
 }
+const isFlat = (b: Bar15): boolean => b.open === b.high && b.high === b.low && b.low === b.close;
 
 /**
  * Is `c` met on the closed 15m `bars`, counting only bars with ts >= sinceTs (pass waitSinceTs(w))?
  * Throws 'NOT_15M' when any two bars are less than BAR_MS apart (1m/5m bars, duplicates).
  *
- * CLOSE_ABOVE / CLOSE_BELOW: `closes` consecutive counted closes strictly beyond `level`; met at the last of them.
- * RETEST_HOLD (ABOVE): a close > level (the break: the first close above after a close <= level, or the first counted
- *   bar), then within `withinBars` later bars one with low <= level and close > level → met at that bar. A close <=
- *   level before the hold resets the search; the next close above is a new break. A run that stays above past the
- *   window does not re-anchor — it needs a close <= level and a fresh break. BELOW mirrors (high >= level, close < level).
- * CLOSE_IN_ZONE: a counted close within [low, high] (inclusive).
+ * CLOSE_ABOVE / CLOSE_BELOW: `closes` consecutive non-flat counted closes strictly beyond `level`; met at the last.
+ * RETEST_HOLD (ABOVE): a break (a non-flat close > level: the first after a close <= level, or the first counted bar,
+ *   or the setter's bar via ctx.breakAtSetTs), then within `withinBars` later COUNTED bars (flat ones included in the
+ *   count) a non-flat bar with low <= level and close > level → met at that bar. A close <= level before the hold
+ *   resets the search; the next close above is a new break. A run that stays above past the window does not
+ *   re-anchor — it needs a close <= level and a fresh break. BELOW mirrors (high >= level, close < level).
+ *   withinBars is in counted bars; the wait as a whole is still bounded by its own expiresAt (caller's job).
+ * CLOSE_IN_ZONE: a non-flat counted close within [low, high] (inclusive).
  */
 export function evaluateWait(c: WaitCondition, bars: Bar15[], sinceTs: number, ctx: WaitEvalContext): WaitEval {
   const sorted = [...bars].sort((a, b) => a.ts - b.ts);
   for (let i = 1; i < sorted.length; i++) {
     if (sorted[i].ts - sorted[i - 1].ts < BAR_MS) throw new Error('NOT_15M');
   }
+  if (!venueSession(ctx.exchange)) return { met: false, metBarTs: null, detail: 'UNKNOWN_VENUE' };
   const counted = analysisSessionOnlyBars(
-    sorted.filter((b) => b.ts >= sinceTs && b.ts + BAR_MS <= ctx.nowMs && isRealBar(b)),
+    sorted.filter((b) => b.ts >= sinceTs && b.ts + BAR_MS <= ctx.nowMs && isWellFormed(b)),
     ctx.exchange,
     15,
   );
@@ -79,7 +91,9 @@ export function evaluateWait(c: WaitCondition, bars: Bar15[], sinceTs: number, c
       const beyond = (x: number): boolean => (c.kind === 'CLOSE_ABOVE' ? x > c.level : x < c.level);
       let run = 0;
       for (const b of counted) {
-        run = beyond(b.close) ? run + 1 : 0;
+        if (!beyond(b.close)) run = 0;
+        else if (!isFlat(b)) run += 1;
+        else continue; // flat beyond: no increment, no reset
         if (run >= c.closes) return met(b, `${run} close(s) ${c.kind === 'CLOSE_ABOVE' ? 'above' : 'below'} ${fmt(c.level)}, last ${fmt(b.close)}`);
       }
       return notYet(`, run ${run}/${c.closes}`);
@@ -88,7 +102,14 @@ export function evaluateWait(c: WaitCondition, bars: Bar15[], sinceTs: number, c
       const up = c.side === 'ABOVE';
       const beyond = (x: number): boolean => (up ? x > c.level : x < c.level);
       const touched = (b: Bar15): boolean => (up ? b.low <= c.level : b.high >= c.level);
+      // breakIdx = index in `counted` of the break; -1 = the setter's bar (before the first counted bar).
       let breakIdx: number | null = null;
+      let breakLabel = '';
+      const anchor = ctx.breakAtSetTs == null ? undefined : sorted.find((b) => b.ts === ctx.breakAtSetTs);
+      if (anchor && anchor.ts < sinceTs && isWellFormed(anchor) && !isFlat(anchor) && beyond(anchor.close)) {
+        breakIdx = -1;
+        breakLabel = `${istHm(anchor.ts)} close ${fmt(anchor.close)} (setter's bar)`;
+      }
       let expired = false; // the current run's window has passed; wait for a close back through the level
       for (let i = 0; i < counted.length; i++) {
         const b = counted[i];
@@ -97,24 +118,28 @@ export function evaluateWait(c: WaitCondition, bars: Bar15[], sinceTs: number, c
           expired = false;
           continue;
         }
-        if (breakIdx === null) {
-          if (!expired) breakIdx = i;
-          continue;
-        }
-        if (i - breakIdx > c.withinBars) {
+        if (breakIdx !== null && i - breakIdx > c.withinBars) {
           breakIdx = null;
           expired = true;
           continue;
         }
+        if (isFlat(b)) continue; // never a break, never a hold; still counted as elapsed
+        if (breakIdx === null) {
+          if (!expired) {
+            breakIdx = i;
+            breakLabel = `${istHm(b.ts)} close ${fmt(b.close)}`;
+          }
+          continue;
+        }
         if (touched(b)) {
-          return met(b, `break ${istHm(counted[breakIdx].ts)} close ${fmt(counted[breakIdx].close)}, retest ${up ? 'low' : 'high'} ${fmt(up ? b.low : b.high)} held ${fmt(c.level)} with close ${fmt(b.close)}`);
+          return met(b, `break ${breakLabel}, retest ${up ? 'low' : 'high'} ${fmt(up ? b.low : b.high)} held ${fmt(c.level)} with close ${fmt(b.close)}`);
         }
       }
-      return notYet(breakIdx === null ? (expired ? ', retest window passed' : ', no break yet') : `, break at ${istHm(counted[breakIdx].ts)}`);
+      return notYet(breakIdx === null ? (expired ? ', retest window passed' : ', no break yet') : `, break at ${breakLabel}`);
     }
     case 'CLOSE_IN_ZONE': {
       for (const b of counted) {
-        if (b.close >= c.low && b.close <= c.high) return met(b, `close ${fmt(b.close)} inside ${fmt(c.low)}-${fmt(c.high)}`);
+        if (!isFlat(b) && b.close >= c.low && b.close <= c.high) return met(b, `close ${fmt(b.close)} inside ${fmt(c.low)}-${fmt(c.high)}`);
       }
       return notYet('');
     }
@@ -154,9 +179,9 @@ const isPrice = (v: unknown): v is number => typeof v === 'number' && Number.isF
 export function parseWaitCondition(x: unknown): { ok: true; c: WaitCondition } | { ok: false; error: string } {
   if (x === null || typeof x !== 'object' || Array.isArray(x)) return { ok: false, error: 'NOT_AN_OBJECT' };
   const o = x as Record<string, unknown>;
-  if ('timeframe' in o) return { ok: false, error: 'NO_TIMEFRAME_FIELD' };
+  if (Object.prototype.hasOwnProperty.call(o, 'timeframe')) return { ok: false, error: 'NO_TIMEFRAME_FIELD' };
   const kind = o.kind;
-  if (typeof kind !== 'string' || !(kind in ALLOWED_KEYS)) return { ok: false, error: 'BAD_KIND' };
+  if (typeof kind !== 'string' || !Object.prototype.hasOwnProperty.call(ALLOWED_KEYS, kind)) return { ok: false, error: 'BAD_KIND' };
   const k = kind as WaitCondition['kind'];
   const extra = Object.keys(o).find((key) => !ALLOWED_KEYS[k].includes(key));
   if (extra) return { ok: false, error: `UNKNOWN_FIELD:${extra}` };

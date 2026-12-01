@@ -120,18 +120,82 @@ describe('evaluateWait', () => {
       expect(evaluateWait(c, auction, 0, { exchange: 'MCX', nowMs: AFTER_ALL }).met).toBe(true);
     });
 
-    it('a flat bar (O=H=L=C) does not count and does not break a run', () => {
-      const flat: Bar15 = { ts: ist(D, '13:00'), open: 25930, high: 25930, low: 25930, close: 25930 };
-      expect(evaluateWait(c, [bar('12:45', 25900), flat], 0, NSE).met).toBe(false);
+    const flatAt = (hm: string, px: number): Bar15 => ({ ts: ist(D, hm), open: px, high: px, low: px, close: px });
+
+    it('a flat bar (O=H=L=C) never satisfies, but a flat close on the wrong side resets the run', () => {
+      expect(evaluateWait(c, [bar('12:45', 25900), flatAt('13:00', 25930)], 0, NSE).met).toBe(false);
       const two: WaitCondition = { kind: 'CLOSE_ABOVE', level: 25909, closes: 2 };
-      const run = [bar('12:45', 25930), { ...flat, open: 25800, high: 25800, low: 25800, close: 25800 }, bar('13:15', 25940)];
-      expect(evaluateWait(two, run, 0, NSE)).toMatchObject({ met: true, metBarTs: ist(D, '13:15') });
+      // flat beyond the level: no increment
+      expect(evaluateWait(two, [bar('12:45', 25930), flatAt('13:00', 25930)], 0, NSE).met).toBe(false);
+      // flat on the wrong side breaks the run
+      const run = [bar('12:45', 25930), flatAt('13:00', 25800), bar('13:15', 25940)];
+      expect(evaluateWait(two, run, 0, NSE).met).toBe(false);
     });
 
-    it('a broken bar (non-finite / high < low) does not count', () => {
+    it('RETEST: a flat bar closing <= level resets the search; a flat bar is never the break nor the hold', () => {
+      const rt: WaitCondition = { kind: 'RETEST_HOLD', side: 'ABOVE', level: 25909, withinBars: 4 };
+      // break 12:45, flat 13:00 at 25900 resets, so 13:15 is a new break, not a hold
+      expect(evaluateWait(rt, [bar('12:45', 25930, 25915), flatAt('13:00', 25900), bar('13:15', 25925, 25905)], 0, NSE).met).toBe(false);
+      // flat above the level is not a break: 13:00 becomes the break, not a hold
+      expect(evaluateWait(rt, [flatAt('12:45', 25930), bar('13:00', 25925, 25905)], 0, NSE).met).toBe(false);
+      // a flat bar exactly at the level closes <= level: reset, never a hold
+      expect(evaluateWait(rt, [bar('12:45', 25930, 25915), flatAt('13:00', 25909)], 0, NSE).met).toBe(false);
+    });
+
+    it('RETEST: a flat bar counts toward withinBars elapsed bars', () => {
+      const rt1: WaitCondition = { kind: 'RETEST_HOLD', side: 'ABOVE', level: 25909, withinBars: 1 };
+      const bars = [bar('12:45', 25930, 25915), flatAt('13:00', 25930), bar('13:15', 25925, 25905)];
+      expect(evaluateWait(rt1, bars, 0, NSE).met).toBe(false);
+      const rt2: WaitCondition = { ...rt1, withinBars: 2 };
+      expect(evaluateWait(rt2, bars, 0, NSE)).toMatchObject({ met: true, metBarTs: ist(D, '13:15') });
+    });
+
+    it('a broken bar (non-finite / high < low / open or close outside low-high) does not count', () => {
       const bad: Bar15 = { ts: ist(D, '13:00'), open: 25930, high: 25900, low: 25950, close: 25930 };
       expect(evaluateWait(c, [bad], 0, NSE).met).toBe(false);
       expect(evaluateWait(c, [{ ...bad, high: NaN, low: 25900 }], 0, NSE).met).toBe(false);
+      expect(evaluateWait(c, [{ ts: ist(D, '13:00'), open: 25920, high: 25925, low: 25915, close: 25930 }], 0, NSE).met).toBe(false);
+      expect(evaluateWait(c, [{ ts: ist(D, '13:00'), open: 25940, high: 25935, low: 25915, close: 25930 }], 0, NSE).met).toBe(false);
+    });
+  });
+
+  it('unknown / null venue fails closed: UNKNOWN_VENUE', () => {
+    const c: WaitCondition = { kind: 'CLOSE_ABOVE', level: 25909, closes: 1 };
+    for (const exchange of [null, undefined, 'NYSE']) {
+      expect(evaluateWait(c, [bar('12:45', 25930)], 0, { exchange, nowMs: AFTER_ALL })).toEqual({
+        met: false,
+        metBarTs: null,
+        detail: 'UNKNOWN_VENUE',
+      });
+    }
+  });
+
+  describe('RETEST_HOLD with breakAtSetTs (the setter read a bar that already closed beyond the level)', () => {
+    const rt: WaitCondition = { kind: 'RETEST_HOLD', side: 'ABOVE', level: 25909, withinBars: 4 };
+    const since = waitSinceTs({ setBarTs: ist(D, '12:45') });
+    const setBar = bar('12:45', 25914.55, 25900, 25920);
+    const ctx = { exchange: 'NSE', nowMs: AFTER_ALL, breakAtSetTs: ist(D, '12:45') };
+
+    it('owner NIFTY 2026-11-30: 12:45 close 25914.55, 13:00 low 25905 close 25930.8 → MET at 13:00', () => {
+      const bars = [setBar, bar('13:00', 25930.8, 25905, 25940)];
+      expect(evaluateWait(rt, bars, since, ctx)).toMatchObject({ met: true, metBarTs: ist(D, '13:00') });
+      // without the anchor 13:00 is forced to be the break → not met
+      expect(evaluateWait(rt, bars, since, NSE).met).toBe(false);
+    });
+
+    it('variant: 13:00 low 25912, 13:15 low 25930 → not met', () => {
+      const bars = [setBar, bar('13:00', 25930.8, 25912, 25940), bar('13:15', 25940, 25930, 25950)];
+      expect(evaluateWait(rt, bars, since, ctx).met).toBe(false);
+    });
+
+    it('the setter bar never counts as the met bar; the anchor is ignored unless its bar closed beyond', () => {
+      // the setter bar touches & holds itself, but it is before sinceTs
+      expect(evaluateWait(rt, [bar('12:45', 25914.55, 25905, 25920)], since, ctx).met).toBe(false);
+      // setter bar closed BELOW the level → no anchor → 13:00 is the break, not a hold
+      const below = [bar('12:45', 25900, 25890, 25910), bar('13:00', 25930.8, 25905, 25940)];
+      expect(evaluateWait(rt, below, since, ctx).met).toBe(false);
+      // anchor bar missing from bars → no anchor (fail closed)
+      expect(evaluateWait(rt, [bar('13:00', 25930.8, 25905, 25940)], since, ctx).met).toBe(false);
     });
   });
 
@@ -196,6 +260,8 @@ describe('parseWaitCondition', () => {
       { kind: 'RETEST_HOLD', side: 'ABOVE', level: 25909, withinBars: 1.5 },
       { kind: 'CLOSE_IN_ZONE', low: 1948, high: 1940 },
       { kind: 'CLOSE_ABOVE', level: 25909, closes: 1, extra: 1 },
+      { kind: 'toString', level: 25909 },
+      { kind: 'constructor' },
     ]) {
       expect(parseWaitCondition(x).ok).toBe(false);
     }

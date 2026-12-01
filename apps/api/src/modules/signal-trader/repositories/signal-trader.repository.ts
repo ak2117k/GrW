@@ -186,10 +186,16 @@ export interface OrderClaim {
    * Who places the order (re-entry watch LIVE mode, 2026-11-23). Absent / 'signal' = the signal trader, stored exactly
    * as before. 'reentry' = a live re-entry: needs `reentryWatchKey` (the per-watch cap and the no-chain rule read it).
    * 'manager' = a desk-manager entry (2026-11-26): stored via the same raw-SQL claim, no watch key needed.
+   * 'plan' = an M1 trade-plan order: needs `planId` and `planIntent` (ENTRY | ADD | REENTRY), stored in plan_id /
+   * plan_intent by its own raw-SQL claim (the legacy claims are byte-identical).
    */
-  source?: 'signal' | 'reentry' | 'manager';
+  source?: 'signal' | 'reentry' | 'manager' | 'plan';
   reentryWatchKey?: string | null;
+  planId?: string | null;
+  planIntent?: string | null;
 }
+
+const PLAN_ORDER_INTENTS: ReadonlySet<string> = new Set(['ENTRY', 'ADD', 'REENTRY']);
 
 /** Order statuses that mean "this contract may be (about to be) held". */
 export const ACTIVE_ORDER_STATUSES = ['CLAIMED', 'PLACED', 'UNCERTAIN', 'FILLED', 'PARTIAL'];
@@ -476,7 +482,10 @@ export class SignalTraderRepository {
 
   /** Claim-before-send: one CLAIMED order per decision. null = already claimed (never a second order). */
   async claimOrder(o: OrderClaim): Promise<string | null> {
-    const { source, reentryWatchKey, ...base } = o;
+    const { source, reentryWatchKey, planId, planIntent, ...base } = o;
+    if (source === 'plan' || (planId !== undefined && planId !== null) || (planIntent !== undefined && planIntent !== null)) {
+      return this.claimPlanOrder(base, planId ?? null, planIntent ?? null, reentryWatchKey ?? null);
+    }
     if (source === 'reentry' || source === 'manager' || (reentryWatchKey !== undefined && reentryWatchKey !== null)) {
       return this.claimReentryOrder(base, source ?? 'reentry', reentryWatchKey ?? null);
     }
@@ -497,7 +506,31 @@ export class SignalTraderRepository {
    * INSERT (raw SQL: the columns are newer than some generated clients). A row with this decision id already there
    * ⇒ null (never a second order). A 'reentry' claim without a watch key throws BEFORE anything is sent.
    */
-  private async claimReentryOrder(o: Omit<OrderClaim, 'source' | 'reentryWatchKey'>, source: 'signal' | 'reentry' | 'manager', watchKey: string | null): Promise<string | null> {
+  /**
+   * The claim of a plan order (M1 Task 11): the same CLAIMED LIMIT row with source 'plan', plan_id and plan_intent in ONE
+   * atomic INSERT. A row with this decision id already there ⇒ null. No planId / an intent other than ENTRY | ADD |
+   * REENTRY throws BEFORE anything is sent (the re-entry day count and the ADD hand-off read these columns).
+   */
+  private async claimPlanOrder(o: Omit<OrderClaim, 'source' | 'reentryWatchKey' | 'planId' | 'planIntent'>, planId: string | null, planIntent: string | null, watchKey: string | null): Promise<string | null> {
+    if (!(typeof planId === 'string' && planId.trim() !== '')) {
+      throw new Error('claimOrder: a plan order needs its planId — nothing claimed, nothing sent');
+    }
+    if (!(typeof planIntent === 'string' && PLAN_ORDER_INTENTS.has(planIntent))) {
+      throw new Error(`claimOrder: plan intent '${String(planIntent)}' is not ENTRY | ADD | REENTRY — nothing claimed, nothing sent`);
+    }
+    const id = randomUUID();
+    const targets = JSON.stringify(o.targets ?? []);
+    const rows = await this.prisma.$queryRaw<Array<{ id: string }>>`
+      INSERT INTO "signal_orders" ("id", "decision_id", "user_id", "exchange", "token", "tradingsymbol", "qty", "lots", "side", "order_type",
+        "product_type", "limit_price", "sl", "targets", "order_tag", "status", "source", "reentry_watch_key", "plan_id", "plan_intent", "created_at", "updated_at")
+      VALUES (${id}, ${o.decisionId}, ${o.userId}, ${o.exchange}, ${o.token}, ${o.tradingsymbol}, ${o.qty}::int, ${o.lots}::int, ${o.side}, 'LIMIT',
+        ${o.productType}, ${o.limitPrice}::float8, ${o.sl}::float8, ${targets}::jsonb, ${o.orderTag}, 'CLAIMED', 'plan', ${watchKey}, ${planId}, ${planIntent}, now(), now())
+      ON CONFLICT ("decision_id") DO NOTHING
+      RETURNING "id"`;
+    return rows[0]?.id ? String(rows[0].id) : null;
+  }
+
+  private async claimReentryOrder(o: Omit<OrderClaim, 'source' | 'reentryWatchKey' | 'planId' | 'planIntent'>, source: 'signal' | 'reentry' | 'manager', watchKey: string | null): Promise<string | null> {
     if (source === 'reentry' && !(typeof watchKey === 'string' && watchKey.trim() !== '')) {
       throw new Error('claimOrder: a re-entry order needs its reentryWatchKey — nothing claimed, nothing sent');
     }

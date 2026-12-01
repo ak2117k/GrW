@@ -8,7 +8,8 @@ import { DeskDayRepository } from '../repositories/desk-day.repository';
 
 /** The guard as the signal executor sees it (injected optionally; absent = today's behaviour). */
 export const DESK_GUARD = Symbol('DESK_GUARD');
-export type GuardSource = 'signal' | 'reentry' | 'manager';
+/** 'plan' = an M1 trade-plan order (entry / add / re-entry); the same day limits apply. */
+export type GuardSource = 'signal' | 'reentry' | 'manager' | 'plan';
 export interface DeskGuardPort {
   check(userId: string, source: GuardSource, underlying: string | null, now: Date): Promise<GuardState>;
 }

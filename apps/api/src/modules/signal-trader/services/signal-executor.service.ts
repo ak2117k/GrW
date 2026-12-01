@@ -15,6 +15,10 @@ import { fillAlert, rejectAlert } from '../domain/alerts';
 import type { EntryPlan } from '../domain/gate';
 import type { SignalProduct } from '../domain/signal-trader.config';
 import { DESK_GUARD, type DeskGuardPort } from '../../desk-manager/services/desk-guard.service';
+import type { GuardState } from '../../desk-manager/domain/desk.types';
+import { PLAN_HANDOFF, type PlanHandOffPort } from '../../trade-plans/trade-plans.tokens';
+import type { OrderIntent } from '../../trade-plans/domain/plan.types';
+import { OrderGateService, orderSourceOf, type OrderSource } from './order-gate.service';
 
 export const SIGNAL_SLEEP = Symbol('SIGNAL_SLEEP');
 export type SignalSleep = (ms: number) => Promise<void>;
@@ -52,11 +56,23 @@ export interface PlaceInput {
    * ordertag keeps the signal executor's 20-char form) so the re-entry caps count it while it is in flight.
    * 'manager' = a desk-manager entry (stored as source 'manager', no watch key).
    */
-  source?: 'signal' | 'reentry' | 'manager';
+  source?: 'signal' | 'reentry' | 'manager' | 'plan';
   reentryWatchKey?: string | null;
   /** The contract's underlying ('NIFTY', 'BSE'), for an underlying-scoped desk guard pause; null/absent = unknown. */
   underlying?: string | null;
+  /**
+   * M1 trade plans (Task 11). A planId or an intent makes this a PLAN order whatever `source` says (orderSourceOf):
+   * claimed as source 'plan' with plan_id / plan_intent, and always held to the order gate. Absent = today's behaviour.
+   */
+  planId?: string | null;
+  intent?: OrderIntent;
+  /** The underlying's price when the order was decided (the gate-block grade's reference); null/absent = unknown. */
+  underlyingPrice?: number | null;
 }
+
+/** What the fill path needs to know about who placed the order (absent on every legacy call = a plain entry). */
+type PlanIdentity = Partial<Pick<PlaceInput, 'source' | 'planId' | 'intent' | 'underlying' | 'underlyingPrice'>>;
+type FillInput = Pick<PlaceInput, 'ownerUserId' | 'plan' | 'channel' | 'signalSummary'> & PlanIdentity;
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -84,6 +100,9 @@ export class SignalExecutorService {
     private readonly trackers: TradeTrackerService,
     @Optional() @Inject(SIGNAL_SLEEP) sleep?: SignalSleep,
     @Optional() @Inject(DESK_GUARD) private readonly guard?: DeskGuardPort,
+    // M1 (Task 11): both optional — wired by Task 27. Absent gate: legacy unchanged, plan orders blocked.
+    @Optional() private readonly orderGate?: OrderGateService,
+    @Optional() @Inject(PLAN_HANDOFF) private readonly planHandoff?: PlanHandOffPort,
   ) {
     this.sleep = sleep ?? defaultSleep;
   }
@@ -92,6 +111,8 @@ export class SignalExecutorService {
     const order = buildEntryOrder(i.plan, i.product, i.qtyUnit); // throws on anything but a LIMIT
     if (order.orderType !== 'LIMIT') throw new Error('signal entries are LIMIT only');
     const orderTag = signalOrderTag(i.decisionId);
+    // Who places it — from the call path (the caller's code-constant source) or plan identity, never an AI field.
+    const source: OrderSource = orderSourceOf(i);
     const rowId = await this.repo.claimOrder({
       decisionId: i.decisionId,
       userId: i.ownerUserId,
@@ -106,7 +127,11 @@ export class SignalExecutorService {
       sl: i.plan.sl,
       targets: i.plan.targets,
       orderTag,
-      ...(i.source !== undefined ? { source: i.source } : {}),
+      ...(source === 'plan'
+        ? { source: 'plan' as const, planId: i.planId ?? null, planIntent: i.intent ?? 'ENTRY' }
+        : i.source !== undefined
+          ? { source: i.source }
+          : {}),
       ...(i.reentryWatchKey !== undefined ? { reentryWatchKey: i.reentryWatchKey } : {}),
     });
     if (!rowId) {
@@ -115,20 +140,45 @@ export class SignalExecutorService {
     }
 
     // Desk guard (desk-manager plan Task 1): every automatic live entry, after the claim, before the broker.
-    // Fails closed — a guard that throws blocks the entry. Absent provider = unchanged behaviour.
+    // Fails closed — a guard that throws blocks the entry. Absent provider = unchanged behaviour for legacy sources;
+    // a plan order with no guard reaches the order gate with guard null (DESK_GUARD_UNAVAILABLE → blocked).
+    let guardState: GuardState | null | 'NOT_REQUIRED' = source === 'plan' ? null : 'NOT_REQUIRED';
     if (this.guard) {
       let block: string | null;
       try {
-        const g = await this.guard.check(i.ownerUserId, i.source ?? 'signal', i.underlying ?? null, new Date());
+        const g = await this.guard.check(i.ownerUserId, source, i.underlying ?? null, new Date());
         block = g.blocked ? `DESK_GUARD: ${g.reasons.join('; ') || 'blocked'}` : null;
+        guardState = g;
       } catch (err) {
         block = `DESK_GUARD: DESK_GUARD_UNAVAILABLE: ${errText(err)}`;
+        guardState = null;
       }
       if (block) {
         await this.repo.updateOrder(rowId, { status: 'FAILED', statusReason: `BLOCKED: ${block}` });
         this.logger.warn(`[signal-exec] decision ${i.decisionId} ${i.plan.tradingsymbol} not sent — ${block}`);
         return { kind: 'BLOCKED', orderRowId: rowId, reason: block };
       }
+    }
+
+    // THE order gate (M1 Task 11, spec §6.4): binding for plan orders; for legacy sources a verdict is only recorded
+    // (ORDER_GATE=observe, the default) unless the owner set ORDER_GATE=enforce. A plan order fails closed when the gate
+    // is missing or throws; a legacy order is never stopped by a gate fault.
+    let gateBlock: string | null = null;
+    if (this.orderGate) {
+      try {
+        const v = await this.orderGate.check(i, guardState, new Date(), rowId);
+        if (!v.ok && v.enforced) gateBlock = `ORDER_GATE ${v.limit}: ${v.detail}`;
+      } catch (err) {
+        if (source === 'plan') gateBlock = `ORDER_GATE UNKNOWN_INPUT: gate failed: ${errText(err)}`;
+        else this.logger.error(`[signal-exec] order gate (observe) failed for ${i.plan.tradingsymbol}: ${errText(err)}`);
+      }
+    } else if (source === 'plan') {
+      gateBlock = 'ORDER_GATE UNKNOWN_INPUT: order gate not wired';
+    }
+    if (gateBlock) {
+      await this.repo.updateOrder(rowId, { status: 'FAILED', statusReason: `BLOCKED: ${gateBlock}` });
+      this.logger.warn(`[signal-exec] decision ${i.decisionId} ${i.plan.tradingsymbol} not sent — ${gateBlock}`);
+      return { kind: 'BLOCKED', orderRowId: rowId, reason: gateBlock };
     }
 
     let sent = false;
@@ -209,7 +259,7 @@ export class SignalExecutorService {
   }
 
   /** Read our order from the book until it fills, dies, or the wait ends (then cancel it). */
-  async followUp(rowId: string, brokerOrderId: string, tag: string, i: Pick<PlaceInput, 'ownerUserId' | 'plan' | 'channel' | 'signalSummary' | 'fillWaitSec' | 'onRejected'>): Promise<void> {
+  async followUp(rowId: string, brokerOrderId: string, tag: string, i: FillInput & Pick<PlaceInput, 'fillWaitSec' | 'onRejected'>): Promise<void> {
     const deadline = Date.now() + i.fillWaitSec * 1000;
     let cancelSent = false;
     for (let n = 0; n < 400; n++) {
@@ -270,17 +320,17 @@ export class SignalExecutorService {
     qty: number,
     at: Date,
     status: 'FILLED' | 'PARTIAL',
-    i: Pick<PlaceInput, 'ownerUserId' | 'plan' | 'channel' | 'signalSummary'>,
+    i: FillInput,
   ): Promise<void> {
     await this.repo.updateOrder(rowId, { status, fillPrice: price, fillQty: Math.round(qty), filledAt: at });
-    const handOff = await this.handOff(rowId, price, at, i);
+    const handOff = await this.handOff(rowId, price, at, i, qty);
     void sendOpsAlert(
       `signal-fill:${rowId}`,
       fillAlert({ symbol: i.plan.tradingsymbol, side: i.plan.side, qty, price, sl: i.plan.sl, slArmed: handOff }),
     );
   }
 
-  async handOff(rowId: string, price: number, at: Date, i: Pick<PlaceInput, 'ownerUserId' | 'plan' | 'channel' | 'signalSummary'>): Promise<string> {
+  async handOff(rowId: string, price: number, at: Date, i: FillInput, fillQty?: number): Promise<string> {
     let tracker = await this.repo.findOpenTracker(i.ownerUserId, i.plan.token);
     for (let n = 0; !tracker && n < TRACKER_TRIES; n++) {
       try {
@@ -297,6 +347,13 @@ export class SignalExecutorService {
     }
     const p = i.plan;
     const t = p.targets;
+    const intent: OrderIntent = i.intent ?? 'ENTRY';
+    if (intent === 'ADD') {
+      // Spec §6.5: an ADD fill joins the broker's net position; the plan keeps its own SL / thesis (never overwritten).
+      await this.repo.updateOrder(rowId, { trackerId: tracker.id });
+      await this.notifyPlan(rowId, price, at, i, tracker.id, fillQty, intent);
+      return `ADD leg on plan ${i.planId ?? '?'} (tracker ${tracker.id}) — the plan's SL and thesis are kept`;
+    }
     await this.repo.writeThesis({
       trackerId: tracker.id,
       userId: i.ownerUserId,
@@ -317,11 +374,45 @@ export class SignalExecutorService {
       packet: { source: 'signal-trader', orderId: rowId, entry: price, sl: p.sl, targets: t, tags: eventTags(at) },
     });
     await this.repo.updateOrder(rowId, { trackerId: tracker.id, slVerdictId: verdictId });
+    await this.notifyPlan(rowId, price, at, i, tracker.id, fillQty, intent);
     return `thesis set; SL trigger proposed (verdict ${verdictId}) — armed by the price-trigger watch`;
   }
 
+  /** M1 plan hand-off: every entry-side fill is reported to the plan store. A throw is logged, never fails the fill. */
+  private async notifyPlan(rowId: string, price: number, at: Date, i: FillInput, trackerId: string, fillQty: number | undefined, intent: OrderIntent): Promise<void> {
+    if (!this.planHandoff) return;
+    const p = i.plan;
+    const qty = typeof fillQty === 'number' && Number.isFinite(fillQty) && fillQty > 0 ? fillQty : p.qty;
+    // Lots in proportion to the planned qty (unit-agnostic: the book's filled qty is in the order's own unit).
+    const lots = p.qty > 0 && qty !== p.qty ? Math.max(0, Math.round((p.lots * qty) / p.qty)) : p.lots;
+    const sym = String(p.tradingsymbol ?? '').toUpperCase();
+    const kind: 'CE' | 'PE' | 'FUT' = sym.endsWith('CE') ? 'CE' : sym.endsWith('PE') ? 'PE' : 'FUT';
+    try {
+      await this.planHandoff.onEntryFill({
+        userId: i.ownerUserId,
+        trackerId,
+        orderRowId: rowId,
+        planId: i.planId ?? null,
+        intent,
+        source: orderSourceOf(i),
+        price,
+        qty,
+        lots,
+        at,
+        contract: { exchange: p.exchange, token: p.token, tradingsymbol: p.tradingsymbol, lotSize: p.lotSize, tick: p.tickSize, kind, expiry: null },
+        side: p.side,
+        sl: p.sl,
+        targets: [...p.targets],
+        underlying: i.underlying ?? null,
+        underlyingPrice: i.underlyingPrice ?? null,
+      });
+    } catch (err) {
+      this.logger.error(`[signal-exec] plan hand-off for ${rowId} (${intent}) failed: ${errText(err)}`);
+    }
+  }
+
   /** Graceful recovery: resume follow-ups of orders sent before a restart. */
-  async resume(rows: Array<{ id: string; brokerOrderId: string | null; orderTag: string; userId: string; exchange: string; token: string; tradingsymbol: string; side: string; qty: number; lots: number | null; limitPrice: number; sl: number; targets: unknown }>, fillWaitSec: number): Promise<void> {
+  async resume(rows: Array<{ id: string; brokerOrderId: string | null; orderTag: string; userId: string; exchange: string; token: string; tradingsymbol: string; side: string; qty: number; lots: number | null; limitPrice: number; sl: number; targets: unknown; planId?: string | null; planIntent?: string | null; source?: string | null }>, fillWaitSec: number): Promise<void> {
     for (const r of rows) {
       if (!r.brokerOrderId) continue;
       const plan = {
@@ -329,7 +420,12 @@ export class SignalExecutorService {
         qty: r.qty, lots: r.lots ?? r.qty, limitPrice: r.limitPrice, sl: r.sl,
         targets: Array.isArray(r.targets) ? (r.targets as number[]) : [],
       } as EntryPlan;
-      void this.followUp(r.id, r.brokerOrderId, r.orderTag, { ownerUserId: r.userId, plan, channel: 'resumed', signalSummary: r.tradingsymbol, fillWaitSec }).catch((err) =>
+      // A plan order keeps its plan identity across a restart (an ADD fill must never overwrite the plan's SL).
+      const intent: OrderIntent | undefined = r.planIntent === 'ENTRY' || r.planIntent === 'ADD' || r.planIntent === 'REENTRY' ? r.planIntent : undefined;
+      const planned = r.source === 'plan' || (typeof r.planId === 'string' && r.planId !== '') || intent !== undefined
+        ? { source: 'plan' as const, planId: r.planId ?? null, intent: intent ?? ('ENTRY' as const) }
+        : {};
+      void this.followUp(r.id, r.brokerOrderId, r.orderTag, { ownerUserId: r.userId, plan, channel: 'resumed', signalSummary: r.tradingsymbol, fillWaitSec, ...planned }).catch((err) =>
         this.logger.error(`[signal-exec] resumed follow-up ${r.id} failed: ${errText(err)}`),
       );
     }

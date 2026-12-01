@@ -17,32 +17,47 @@ import { emitAgentEvent } from './agent-events';
  *   least `LOW_TIER_HEADROOM` non-trading slots stay free for other jobs (also during a squeeze), and
  *   low-tier waiters never hold up other non-trading waiters — a burst of reads cannot starve live
  *   parse / vision calls (reader spec §5.3).
+ * - Plan looks (`PLAN_LOOK_JOBS`: the trade agent's `trade.plan`) are trading-class but never take the
+ *   exit lane: admitted only while `inFlight < total − exitReserve` (`AGENTS_EXIT_RESERVE`, default 2),
+ *   and drained after every other trading waiter — a burst of plan looks cannot starve an exit look.
+ *   With no `trade.plan` call (TRADE_PLANS unset) the limiter behaves exactly as before.
  */
 export const DEFAULT_GLOBAL_CONCURRENCY = 16;
 export const DEFAULT_TRADING_RESERVE = 6;
+/** Slots a plan look must leave free for exit (and other trading) looks. */
+export const DEFAULT_EXIT_RESERVE = 2;
 export const QUOTA_BACKOFF_MS = 60_000;
 /** Jobs that only ever use spare non-trading capacity. */
 export const LOW_TIER_JOBS: ReadonlySet<string> = new Set(['signal.read']);
 /** Non-trading slots a low-tier job must leave free for other jobs. */
 export const LOW_TIER_HEADROOM = 4;
+/** Trading-class jobs that must never take the last `exitReserve` slots. */
+export const PLAN_LOOK_JOBS: ReadonlySet<string> = new Set(['trade.plan']);
 
-type Tier = 'trading' | 'normal' | 'low';
+type Tier = 'trading' | 'plan' | 'normal' | 'low';
 
 function tierOf(job: string, trading: boolean): Tier {
+  if (PLAN_LOOK_JOBS.has(job)) return 'plan';
   if (trading) return 'trading';
   return LOW_TIER_JOBS.has(job) ? 'low' : 'normal';
+}
+
+/** Trading and plan looks hold trading slots; normal and low-tier hold non-trading slots. */
+function isNonTradingTier(tier: Tier): boolean {
+  return tier === 'normal' || tier === 'low';
 }
 
 export interface GlobalLimiterOptions {
   total: number;
   tradingReserve: number;
+  /** Slots plan looks leave for exit looks (`AGENTS_EXIT_RESERVE`, default `DEFAULT_EXIT_RESERVE`). */
+  exitReserve?: number;
   backoffMs?: number;
   now?: () => number;
 }
 
 interface Waiter {
   job: string;
-  trading: boolean;
   tier: Tier;
   startedAt: number;
   resolve: (release: () => void) => void;
@@ -53,6 +68,7 @@ interface Waiter {
 export class GlobalLimiter {
   readonly total: number;
   readonly tradingReserve: number;
+  readonly exitReserve: number;
   private readonly backoffMs: number;
   private readonly now: () => number;
   private inFlight = 0;
@@ -63,6 +79,7 @@ export class GlobalLimiter {
   constructor(opts: GlobalLimiterOptions) {
     this.total = Math.max(1, Math.floor(opts.total));
     this.tradingReserve = Math.min(Math.max(0, Math.floor(opts.tradingReserve)), this.total - 1);
+    this.exitReserve = Math.min(Math.max(0, Math.floor(opts.exitReserve ?? DEFAULT_EXIT_RESERVE)), this.total - 1);
     this.backoffMs = opts.backoffMs ?? QUOTA_BACKOFF_MS;
     this.now = opts.now ?? Date.now;
   }
@@ -85,32 +102,37 @@ export class GlobalLimiter {
   private fits(tier: Tier): boolean {
     if (this.inFlight >= this.total) return false;
     if (tier === 'trading') return true;
+    if (tier === 'plan') return this.inFlight < this.total - this.exitReserve;
     const limit = tier === 'low' ? this.nonTradingLimit() - LOW_TIER_HEADROOM : this.nonTradingLimit();
     return this.inFlightNonTrading < limit;
   }
 
-  private take(trading: boolean): () => void {
+  private take(tier: Tier): () => void {
+    const nonTrading = isNonTradingTier(tier);
     this.inFlight++;
-    if (!trading) this.inFlightNonTrading++;
+    if (nonTrading) this.inFlightNonTrading++;
     let released = false;
     return () => {
       if (released) return;
       released = true;
       this.inFlight--;
-      if (!trading) this.inFlightNonTrading--;
+      if (nonTrading) this.inFlightNonTrading--;
       this.drain();
     };
   }
 
-  /** Admit waiters that now fit: trading first, then other non-trading FIFO, then low-tier FIFO. */
+  /**
+   * Admit waiters that now fit: trading first, then plan looks FIFO, then other non-trading FIFO,
+   * then low-tier FIFO.
+   */
   private drain(): void {
-    for (const tier of ['trading', 'normal', 'low'] as const) {
+    for (const tier of ['trading', 'plan', 'normal', 'low'] as const) {
       for (let i = 0; i < this.waiters.length; ) {
         const w = this.waiters[i];
         if (w.tier === tier && this.fits(w.tier)) {
           this.waiters.splice(i, 1);
           if (w.timer) clearTimeout(w.timer);
-          w.resolve(this.take(w.trading));
+          w.resolve(this.take(w.tier));
         } else {
           i++;
         }
@@ -123,18 +145,18 @@ export class GlobalLimiter {
    * caller MUST call when the provider call settles.
    */
   acquire(job: string, trading: boolean, waitMs: number): Promise<() => void> {
-    // Trading jumps the queue; non-trading keeps FIFO behind earlier waiters of its own tier, and
-    // other non-trading jobs never queue behind low-tier waiters.
+    // Trading jumps the queue; plan looks and non-trading keep FIFO behind earlier waiters of their
+    // own tier, and other non-trading jobs never queue behind low-tier waiters.
     const tier = tierOf(job, trading);
     const queuedAhead =
       tier !== 'trading' && this.waiters.some((w) => w.tier === tier || (tier === 'low' && w.tier === 'normal'));
     if (this.fits(tier) && !queuedAhead) {
-      return Promise.resolve(this.take(trading));
+      return Promise.resolve(this.take(tier));
     }
     const startedAt = this.now();
     if (!(waitMs > 0)) return Promise.reject(new AgentBusyError(job, 0));
     return new Promise((resolve, reject) => {
-      const w: Waiter = { job, trading, tier, startedAt, resolve, reject, timer: null };
+      const w: Waiter = { job, tier, startedAt, resolve, reject, timer: null };
       w.timer = setTimeout(() => {
         const i = this.waiters.indexOf(w);
         if (i >= 0) this.waiters.splice(i, 1);
@@ -163,6 +185,7 @@ export function globalLimiterFrom(env: NodeJS.ProcessEnv): GlobalLimiter {
   return new GlobalLimiter({
     total: intEnv(env.AGENTS_GLOBAL_CONCURRENCY, DEFAULT_GLOBAL_CONCURRENCY),
     tradingReserve: intEnv(env.AGENTS_TRADING_RESERVE, DEFAULT_TRADING_RESERVE),
+    exitReserve: intEnv(env.AGENTS_EXIT_RESERVE, DEFAULT_EXIT_RESERVE),
   });
 }
 

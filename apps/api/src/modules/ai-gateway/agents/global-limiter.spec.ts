@@ -1,6 +1,6 @@
 import { agentEvents } from './agent-events';
 import { AgentBusyError } from './agent-protocol';
-import { GlobalLimiter, globalLimiterFrom, isQuotaError } from './global-limiter';
+import { DEFAULT_EXIT_RESERVE, GlobalLimiter, globalLimiterFrom, isQuotaError, PLAN_LOOK_JOBS } from './global-limiter';
 
 describe('GlobalLimiter', () => {
   afterEach(() => agentEvents.removeAllListeners());
@@ -136,6 +136,99 @@ describe('GlobalLimiter', () => {
       expect(l.stats().inFlightNonTrading).toBe(9);
       const errs = await Promise.all(waitingReads);
       expect(errs.every((e) => e instanceof AgentBusyError)).toBe(true);
+    });
+  });
+
+  describe('plan looks (trade.plan) never take the exit lane', () => {
+    it('total 16, exitReserve 2, 14 in flight -> trade.plan waits; sentinel.judge admitted', async () => {
+      const l = new GlobalLimiter({ total: 16, tradingReserve: 6, exitReserve: 2 });
+      for (let i = 0; i < 14; i++) await l.acquire('sentinel.judge', true, 0);
+      expect(l.stats().inFlight).toBe(14);
+      const plan = l.acquire('trade.plan', true, 50).catch((e) => e);
+      expect(l.stats().waiting).toBe(1);
+      const judge = await l.acquire('sentinel.judge', true, 0);
+      expect(typeof judge).toBe('function');
+      expect(l.stats().inFlight).toBe(15);
+      expect(await plan).toBeInstanceOf(AgentBusyError);
+    });
+
+    it('a plan look is admitted while inFlight < total - exitReserve, and holds a trading (not non-trading) slot', async () => {
+      const l = new GlobalLimiter({ total: 16, tradingReserve: 6, exitReserve: 2 });
+      for (let i = 0; i < 13; i++) await l.acquire('sentinel.judge', true, 0);
+      await l.acquire('trade.plan', true, 0);
+      expect(l.stats()).toMatchObject({ inFlight: 14, inFlightNonTrading: 0 });
+      await expect(l.acquire('trade.plan', true, 0)).rejects.toBeInstanceOf(AgentBusyError);
+    });
+
+    it('waiters trade.plan then sentinel.judge, one slot frees -> sentinel.judge admitted first', async () => {
+      const l = new GlobalLimiter({ total: 16, tradingReserve: 6, exitReserve: 2 });
+      const held: Array<() => void> = [];
+      for (let i = 0; i < 16; i++) held.push(await l.acquire('sentinel.judge', true, 0));
+      const order: string[] = [];
+      const plan = l.acquire('trade.plan', true, 1000).then((r) => (order.push('plan'), r));
+      const judge = l.acquire('sentinel.judge', true, 1000).then((r) => (order.push('judge'), r));
+      expect(l.stats().waiting).toBe(2);
+      held[0]();
+      await judge;
+      expect(order).toEqual(['judge']);
+      expect(l.stats().waiting).toBe(1);
+      // 16 in flight again; the plan look needs inFlight < 14.
+      held[1]();
+      held[2]();
+      expect(order).toEqual(['judge']);
+      held[3]();
+      await plan;
+      expect(order).toEqual(['judge', 'plan']);
+      expect(l.stats()).toMatchObject({ inFlight: 14, waiting: 0 });
+    });
+
+    it('a waiting plan look is drained after trading but before non-trading waiters', async () => {
+      const l = new GlobalLimiter({ total: 4, tradingReserve: 0, exitReserve: 0 });
+      const held: Array<() => void> = [];
+      for (let i = 0; i < 4; i++) held.push(await l.acquire('news.ideas', false, 0));
+      const order: string[] = [];
+      const news = l.acquire('news.impact', false, 1000).then((r) => (order.push('news'), r));
+      const plan = l.acquire('trade.plan', true, 1000).then((r) => (order.push('plan'), r));
+      held[0]();
+      await plan;
+      expect(order).toEqual(['plan']);
+      held[1]();
+      await news;
+      expect(order).toEqual(['plan', 'news']);
+    });
+
+    it('AGENTS_EXIT_RESERVE unset -> 2; override honoured; clamped below total', () => {
+      expect(DEFAULT_EXIT_RESERVE).toBe(2);
+      expect(globalLimiterFrom({}).exitReserve).toBe(2);
+      expect(globalLimiterFrom({ AGENTS_EXIT_RESERVE: '4' }).exitReserve).toBe(4);
+      expect(globalLimiterFrom({ AGENTS_GLOBAL_CONCURRENCY: '3', AGENTS_EXIT_RESERVE: '9' }).exitReserve).toBe(2);
+      expect(new GlobalLimiter({ total: 16, tradingReserve: 6 }).exitReserve).toBe(2);
+      expect(PLAN_LOOK_JOBS.has('trade.plan')).toBe(true);
+      expect(PLAN_LOOK_JOBS.has('sentinel.judge')).toBe(false);
+    });
+
+    it('without trade.plan calls (TRADE_PLANS unset) the exit reserve changes nothing: same admissions, same stats', async () => {
+      const run = async (l: GlobalLimiter) => {
+        const log: unknown[] = [];
+        const held: Array<() => void> = [];
+        const jobs: Array<[string, boolean]> = [
+          ['sentinel.judge', true], ['news.ideas', false], ['signal.read', false], ['signal.parse', false],
+          ['entry.judge', true], ['desk.manager', true], ['signal.read', false], ['news.claim', false],
+        ];
+        for (let round = 0; round < 3; round++) {
+          for (const [job, trading] of jobs) {
+            const r = await l.acquire(job, trading, 0).then((rel) => (held.push(rel), 'ok'), (e) => e.name);
+            log.push([job, r, l.stats()]);
+          }
+        }
+        held.splice(0, 5).forEach((r) => r());
+        log.push(l.stats());
+        return log;
+      };
+      const base = await run(new GlobalLimiter({ total: 16, tradingReserve: 6, exitReserve: 0 }));
+      expect(await run(new GlobalLimiter({ total: 16, tradingReserve: 6 }))).toEqual(base);
+      expect(await run(globalLimiterFrom({}))).toEqual(base);
+      expect(Object.keys(globalLimiterFrom({}).stats()).sort()).toEqual(['inFlight', 'inFlightNonTrading', 'nonTradingLimit', 'waiting']);
     });
   });
 

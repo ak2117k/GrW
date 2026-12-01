@@ -85,7 +85,9 @@ describe('agent registry', () => {
   it('the shipped config/ai-agents.json matches design 4.2 / 4.4', () => {
     const r = loadAgentRegistry({});
     // desk.confirm (trade agent exit authority): the supreme confirm, its own 30 s semaphore beside desk.manager.
-    expect(r.jobsOf('trading').sort()).toEqual(['desk.confirm', 'desk.manager', 'entry.judge', 'sentinel.judge', 'sentinel.thesis', 'signal.judge']);
+    expect(r.jobsOf('trading').sort()).toEqual(['desk.confirm', 'desk.manager', 'entry.judge', 'sentinel.judge', 'sentinel.thesis', 'signal.judge', 'trade.plan']);
+    // Trade plans M1 (2026-11-30): plan looks, 2 at once, 120 s, on the trading agent (limiter keeps them off the exit lane).
+    expect(r.profile('trade.plan')).toEqual({ agent: 'trading', concurrency: 2, timeoutMs: 120000, model: null, effort: null, maxTokens: null });
     expect(r.profile('desk.confirm')).toMatchObject({ agent: 'trading', concurrency: 2, timeoutMs: 30_000 });
     expect(r.jobsOf('reading').sort()).toEqual(['news.impact', 'news.sentiment', 'setup.build', 'signal.image-setup', 'signal.info', 'signal.parse', 'signal.read', 'signal.vision']);
     expect(r.jobsOf('background').sort()).toEqual([
@@ -186,5 +188,14 @@ describe('agent registry', () => {
     expect(isTradingJob('signal.judge', { ...DEFAULT_PROFILE, agent: 'in-process' })).toBe(true);
     expect(isTradingJob('news.ideas', DEFAULT_PROFILE)).toBe(false);
     expect(isTradingJob('news.ideas', { ...DEFAULT_PROFILE, agent: 'trading' })).toBe(true);
+  });
+
+  it('trade.plan is a trading job, even when routed in-process', () => {
+    expect(TRADING_JOBS).toContain('trade.plan');
+    const r = parseAgentRegistry(require('../../../../../../config/ai-agents.json'), {});
+    const p = r.profile('trade.plan');
+    expect(p).toMatchObject({ agent: 'trading', concurrency: 2 });
+    expect(isTradingJob('trade.plan', p)).toBe(true);
+    expect(isTradingJob('trade.plan', { ...DEFAULT_PROFILE, agent: 'in-process' })).toBe(true);
   });
 });

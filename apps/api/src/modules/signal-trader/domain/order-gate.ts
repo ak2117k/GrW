@@ -6,7 +6,13 @@
  * clamped to the owner-decided hard value (TRADE_PLAN_DEFAULTS), so a loose config can never widen exposure.
  *
  * Check order: UNKNOWN_INPUT → VENUE_CLOSED → LAST_30_MIN → FNO_STOCK_CUTOFF → DAY_GUARD → RISK_PER_ORDER →
- * (source plan) PLAN_MISSING → REENTRY_* (intent REENTRY) → ADD rules (intent ADD).
+ * (source plan) PLAN_MISSING → plan facts / whole lots ≤ lot cap (every intent) → REENTRY_* (intent REENTRY) →
+ * ADD rules (intent ADD). Negative counts / ₹ facts count as unknown and block. Unknown source → UNKNOWN_INPUT.
+ *
+ * CONTRACT with the caller (Task 11, ORDER_GATE=observe ruling): the gate is a pure evaluator for EVERY source and
+ * returns the same verdict regardless of who acts on it. The caller ENFORCES the verdict only for source 'plan';
+ * for legacy sources ('signal' | 'reentry' | 'manager') it runs the gate in observe mode (record-only) and the
+ * legacy path's behaviour is unchanged.
  */
 import { INDEX_UNDERLYINGS } from '../../market-hub/underlying';
 import { hhmmToMin, istMinuteOf } from '../../reentry-watch/domain/reentry-live-gate';
@@ -60,7 +66,11 @@ export type OrderGateResult = { ok: true } | { ok: false; limit: OrderGateLimit;
 const FNO_EXCHANGES: ReadonlySet<string> = new Set(['NFO', 'BFO']);
 const TERMINAL: ReadonlySet<string> = new Set(TERMINAL_PLAN_STATUSES);
 
+const SOURCES: ReadonlySet<string> = new Set(['signal', 'reentry', 'manager', 'plan']);
+
 const finite = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n);
+/** A count or ₹ fact: negative = unknown (not proven), same as null. */
+const nonNeg = (n: unknown): n is number => finite(n) && n >= 0;
 const block = (limit: OrderGateLimit, detail: string): OrderGateResult => ({ ok: false, limit, detail });
 
 /** Limits clamped to the hard values: a caller can tighten, never loosen. null when a value is malformed. */
@@ -85,6 +95,7 @@ function effectiveLimits(l: OrderGateLimits): (Omit<OrderGateLimits, 'fnoStockCu
 export function evaluateOrderGate(i: OrderGateInput, l: OrderGateLimits): OrderGateResult {
   const lim = effectiveLimits(l);
   if (!lim) return block('UNKNOWN_INPUT', 'limits malformed');
+  if (!SOURCES.has(i.source)) return block('UNKNOWN_INPUT', `unknown source ${String(i.source)}`);
 
   // 1. Venue time.
   if (!finite(i.minutesToClose)) return block('UNKNOWN_INPUT', 'venue close unknown');
@@ -112,12 +123,13 @@ export function evaluateOrderGate(i: OrderGateInput, l: OrderGateLimits): OrderG
   } else if (i.guard === null || i.guard === 'NOT_REQUIRED' || typeof i.guard !== 'object') {
     return block('DAY_GUARD', 'DESK_GUARD_UNAVAILABLE');
   } else if (i.guard.blocked !== false) {
-    return block('DAY_GUARD', (i.guard.reasons ?? []).join(',') || 'DESK_GUARD_BLOCKED');
+    const reasons = Array.isArray(i.guard.reasons) ? i.guard.reasons.map(String) : [];
+    return block('DAY_GUARD', reasons.join(',') || 'DESK_GUARD_BLOCKED');
   }
 
   // 4. Risk per order. A plan order's cap is never above the hard ₹ value.
   const cap = i.source === 'plan' ? Math.min(i.riskCap, TRADE_PLAN_DEFAULTS.riskRupees) : i.riskCap;
-  if (!finite(i.riskRupees) || !finite(cap) || i.riskRupees > cap) {
+  if (!finite(i.riskRupees) || i.riskRupees <= 0 || !finite(cap) || i.riskRupees > cap) {
     return block('RISK_PER_ORDER', `risk ${i.riskRupees ?? 'unknown'} vs cap ${cap}`);
   }
 
@@ -127,10 +139,17 @@ export function evaluateOrderGate(i: OrderGateInput, l: OrderGateLimits): OrderG
   const p = i.plan;
   if (!p) return block('PLAN_MISSING', 'no plan facts');
   if (TERMINAL.has(p.status)) return block('PLAN_MISSING', `plan ${p.planId} is ${p.status}`);
+  if (!nonNeg(p.lotsOpen) || !nonNeg(p.lotsMax) || !nonNeg(p.reEntriesUsed)) {
+    return block('UNKNOWN_INPUT', 'plan lots / re-entry count unknown or negative');
+  }
+  // Every plan order (ENTRY, REENTRY, ADD): whole lots, never above the lot cap.
+  if (!Number.isInteger(i.lots)) return block('UNKNOWN_INPUT', `lots ${i.lots} not a whole number`);
+  const maxLots = Math.min(p.lotsMax, lim.maxLots);
+  if (i.lots > maxLots) return block('ADD_LOTS_MAX', `${i.intent} ${i.lots} lots > ${maxLots}`);
 
   if (i.intent === 'REENTRY') {
-    if (!finite(p.reEntriesUsed) || !finite(p.reentriesToday) || !finite(p.reentryLossesToday)) {
-      return block('UNKNOWN_INPUT', 're-entry counts unknown');
+    if (!nonNeg(p.reentriesToday) || !nonNeg(p.reentryLossesToday)) {
+      return block('UNKNOWN_INPUT', 're-entry counts unknown or negative');
     }
     if (p.reEntriesUsed >= lim.reentriesPerPlan) {
       return block('REENTRY_PER_PLAN', `${p.reEntriesUsed} used ≥ ${lim.reentriesPerPlan} per plan`);
@@ -141,14 +160,15 @@ export function evaluateOrderGate(i: OrderGateInput, l: OrderGateLimits): OrderG
     if (p.reentryLossesToday >= lim.reentryLossStop) {
       return block('REENTRY_LOSS_STOP', `${p.reentryLossesToday} losing re-entries ≥ ${lim.reentryLossStop}`);
     }
+    if (p.lotsOpen + i.lots > maxLots) {
+      return block('ADD_LOTS_MAX', `REENTRY ${p.lotsOpen} open + ${i.lots} > ${maxLots}`);
+    }
   }
 
   if (i.intent === 'ADD') {
     if (p.ownerRestingOrder !== false) {
       return block('OWNER_RESTING_ORDER', p.ownerRestingOrder === null ? 'resting order unknown' : 'owner has a resting order');
     }
-    if (!finite(p.lotsOpen) || !finite(p.lotsMax)) return block('ADD_LOTS_MAX', 'lots unknown');
-    const maxLots = Math.min(p.lotsMax, lim.maxLots);
     if (p.lotsOpen + i.lots > maxLots) {
       return block('ADD_LOTS_MAX', `${p.lotsOpen} open + ${i.lots} > ${maxLots}`);
     }
@@ -159,6 +179,9 @@ export function evaluateOrderGate(i: OrderGateInput, l: OrderGateLimits): OrderG
     if (!slAtOrBeyond) return block('ADD_SL_NOT_AT_ENTRY', `${p.direction} sl ${sl} vs avg entry ${entry}`);
     if (!finite(p.worstCaseRupeesAfter) || !finite(p.firstLotRiskRupees)) {
       return block('ADD_WORST_CASE', 'worst case or first-lot risk unknown');
+    }
+    if (p.worstCaseRupeesAfter < 0 || p.firstLotRiskRupees <= 0) {
+      return block('UNKNOWN_INPUT', `worst case ${p.worstCaseRupeesAfter} / first-lot risk ${p.firstLotRiskRupees} not a valid ₹ fact`);
     }
     if (p.worstCaseRupeesAfter > p.firstLotRiskRupees) {
       return block('ADD_WORST_CASE', `worst case ${p.worstCaseRupeesAfter} > first-lot risk ${p.firstLotRiskRupees}`);

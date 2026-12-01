@@ -222,6 +222,59 @@ describe('evaluateOrderGate', () => {
     });
   });
 
+  describe('review round 1', () => {
+    it('plan REENTRY lots 3 → ADD_LOTS_MAX; lots 1.5 → UNKNOWN_INPUT', () => {
+      expect(limitOf(evaluateOrderGate(input({ lots: 3 }), LIMITS))).toBe('ADD_LOTS_MAX');
+      expect(limitOf(evaluateOrderGate(input({ lots: 1.5 }), LIMITS))).toBe('UNKNOWN_INPUT');
+    });
+    it('plan ENTRY lots 3 → ADD_LOTS_MAX; lots 2 passes', () => {
+      expect(limitOf(evaluateOrderGate(input({ intent: 'ENTRY', lots: 3 }), LIMITS))).toBe('ADD_LOTS_MAX');
+      expect(limitOf(evaluateOrderGate(input({ intent: 'ENTRY', lots: 2, plan: facts({ lotsOpen: 0 }) }), LIMITS))).toBe('OK');
+    });
+    it('plan REENTRY lotsOpen 1 + lots 2 > 2 → ADD_LOTS_MAX', () => {
+      expect(limitOf(evaluateOrderGate(input({ lots: 2, plan: facts({ lotsOpen: 1 }) }), LIMITS))).toBe('ADD_LOTS_MAX');
+    });
+    it('riskRupees 0 or negative → RISK_PER_ORDER', () => {
+      expect(limitOf(evaluateOrderGate(input({ riskRupees: 0 }), LIMITS))).toBe('RISK_PER_ORDER');
+      expect(limitOf(evaluateOrderGate(input({ riskRupees: -100 }), LIMITS))).toBe('RISK_PER_ORDER');
+    });
+    it.each([
+      ['lotsOpen', -1],
+      ['lotsMax', -1],
+      ['reEntriesUsed', -1],
+      ['reentriesToday', -1],
+      ['reentryLossesToday', -1],
+      ['lotsOpen', null],
+      ['lotsOpen', Number.NaN],
+      ['lotsMax', null],
+      ['lotsMax', Number.NaN],
+      ['reEntriesUsed', null],
+      ['reEntriesUsed', Number.NaN],
+    ])('plan REENTRY with %s = %p → UNKNOWN_INPUT', (k, v) => {
+      const r = evaluateOrderGate(input({ plan: facts({ [k]: v } as Partial<PlanGateFacts>) }), LIMITS);
+      expect(limitOf(r)).toBe('UNKNOWN_INPUT');
+    });
+    it.each([
+      ['worstCaseRupeesAfter', -1],
+      ['firstLotRiskRupees', -1],
+      ['firstLotRiskRupees', 0],
+    ])('plan ADD with %s = %p → UNKNOWN_INPUT', (k, v) => {
+      const r = evaluateOrderGate(addInput({ [k]: v } as Partial<PlanGateFacts>), LIMITS);
+      expect(limitOf(r)).toBe('UNKNOWN_INPUT');
+    });
+    it('plan ADD with lotsOpen null → UNKNOWN_INPUT', () => {
+      expect(limitOf(evaluateOrderGate(addInput({ lotsOpen: null as unknown as number }), LIMITS))).toBe('UNKNOWN_INPUT');
+    });
+    it('an unknown source string → UNKNOWN_INPUT', () => {
+      const r = evaluateOrderGate(input({ source: 'ai' as OrderGateInput['source'], guard: 'NOT_REQUIRED' }), LIMITS);
+      expect(limitOf(r)).toBe('UNKNOWN_INPUT');
+    });
+    it('guard.reasons not an array does not throw', () => {
+      const guard = { blocked: true, reasons: 'DAY_LOSS' as unknown as string[] };
+      expect(evaluateOrderGate(input({ guard }), LIMITS)).toEqual({ ok: false, limit: 'DAY_GUARD', detail: 'DESK_GUARD_BLOCKED' });
+    });
+  });
+
   it('order: venue time is checked before the guard and risk', () => {
     const r = evaluateOrderGate(input({ minutesToClose: 10, guard: null, riskRupees: null, plan: null }), LIMITS);
     expect(limitOf(r)).toBe('LAST_30_MIN');

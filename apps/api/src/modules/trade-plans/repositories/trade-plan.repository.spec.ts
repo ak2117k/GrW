@@ -79,6 +79,13 @@ function prismaMock() {
   };
 }
 
+/** prismaMock + an interactive $transaction that runs the callback on the same mock (rollback is the DB's job). */
+function txMock() {
+  const p = prismaMock() as ReturnType<typeof prismaMock> & { $transaction: jest.Mock };
+  p.$transaction = jest.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn(p));
+  return p;
+}
+
 const IST = (s: string) => new Date(`${s}+05:30`);
 
 describe('TradePlanRepository', () => {
@@ -410,5 +417,49 @@ describe('TradePlanRepository', () => {
       name: 'NIFTY', exchange: { in: ['NFO', 'BFO', 'MCX'] }, optionType: null, symbol: { endsWith: 'FUT' }, isActive: true, expiry: { gte: from },
     });
     expect(arg.orderBy).toEqual({ expiry: 'asc' });
+  });
+
+  describe('atomic writes (plan + its events in one transaction)', () => {
+    const ev = { at: new Date('2026-12-01T07:30:20Z'), actor: 'trade-agent' as const, kind: 'SL_MOVED' as const, payload: { to: 24550 }, barTs: 1764574200000 };
+
+    it('updateWithEvents: version lock, events and the re-read all inside one $transaction', async () => {
+      const p = txMock();
+      p.tradePlan.updateMany.mockResolvedValueOnce({ count: 1 });
+      p.tradePlan.findUnique.mockResolvedValueOnce(dbPlan({ version: 4, currentSl: 24550 }));
+      const r = await new TradePlanRepository(p as never).updateWithEvents('p1', 3, { currentSl: 24550 }, [{ planId: 'p1', version: 3, ...ev }]);
+      expect(p.$transaction).toHaveBeenCalledTimes(1);
+      expect(r?.version).toBe(4);
+      const arg = (p.tradePlan.updateMany.mock.calls[0] as unknown as [{ where: unknown; data: Record<string, unknown> }])[0];
+      expect(arg.where).toEqual({ id: 'p1', version: 3 });
+      const created = (p.tradePlanEvent.create.mock.calls as unknown as Array<[{ data: Record<string, unknown> }]>).map((c) => c[0].data);
+      expect(created).toHaveLength(1);
+      expect(created[0]).toMatchObject({ planId: 'p1', kind: 'SL_MOVED', version: 3, actor: 'trade-agent' });
+      expect((created[0].barTs as Date).getTime()).toBe(ev.barTs);
+    });
+
+    it('updateWithEvents: stale version → null and no event written', async () => {
+      const p = txMock();
+      p.tradePlan.updateMany.mockResolvedValueOnce({ count: 0 });
+      const r = await new TradePlanRepository(p as never).updateWithEvents('p1', 3, { currentSl: 24550 }, [{ planId: 'p1', version: 3, ...ev }]);
+      expect(r).toBeNull();
+      expect(p.tradePlanEvent.create).not.toHaveBeenCalled();
+    });
+
+    it('updateWithEvents: an event insert failure rejects the transaction (the DB rolls the plan update back)', async () => {
+      const p = txMock();
+      p.tradePlan.updateMany.mockResolvedValueOnce({ count: 1 });
+      p.tradePlanEvent.create.mockRejectedValueOnce(new Error('insert failed'));
+      await expect(new TradePlanRepository(p as never).updateWithEvents('p1', 3, { currentSl: 24550 }, [{ planId: 'p1', version: 3, ...ev }])).rejects.toThrow('insert failed');
+      expect(p.$transaction).toHaveBeenCalledTimes(1);
+    });
+
+    it('createWithEvent: the plan and its PLAN_SET event in one $transaction, stamped with the new id and version', async () => {
+      const p = txMock();
+      p.tradePlan.create.mockImplementationOnce(async (a: { data: Record<string, unknown> }) => ({ ...a.data, version: 1, createdAt: new Date(), updatedAt: new Date() }));
+      const row = await new TradePlanRepository(p as never).createWithEvent(NEW_PLAN, { at: ev.at, actor: 'supreme', kind: 'PLAN_SET', payload: {}, barTs: null });
+      expect(p.$transaction).toHaveBeenCalledTimes(1);
+      const data = (p.tradePlanEvent.create.mock.calls[0] as unknown as [{ data: Record<string, unknown> }])[0].data;
+      expect(data).toMatchObject({ planId: row.id, version: 1, kind: 'PLAN_SET', barTs: null });
+    });
   });
 });

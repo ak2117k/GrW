@@ -27,7 +27,9 @@ import {
  *   IN_TRADE + BOOK n (< open)   → lotsOpen − n (+BOOK n)
  *   MOVE_SL                      → currentSl + SL_MOVED (+ARM_SL). Ratchet only: transitionProblems blocks a loosen.
  *   MOVE_TARGET                  → currentTargets + TARGET_MOVED
- *   ADD                          → (+ADD); lots are counted on the fill
+ *   ADD                          → body.pendingAdd = { barTs, version } (+ADD); lots are counted on the fill. A second
+ *                                  ADD (or WAIT_FOR then ADD) is refused ADD_PENDING until resolvePendingAdd runs on the
+ *                                  ADD leg's fill or reject (callers MUST resolve every refusal too, e.g. ADD_PATH_OFF).
  *   WAIT_FOR                     → body.waitFor + WAIT_FOR (WAIT_CANCELLED with the reason first when one is replaced)
  *   STAND_ASIDE                  → STOOD_ASIDE, body.standAside + STAND_ASIDE (an active wait is cancelled)
  *   HOLD                         → no patch but lastLookAt
@@ -62,7 +64,17 @@ export type OwnerEvent =
   | { kind: 'OWNER_EXIT' | 'APP_EXIT'; price: number };
 
 /** Problems the store checks on EVERY version it writes against (on top of the caller's revalidate). */
-export type TransitionProblem = 'TERMINAL' | 'WRONG_STATUS' | 'NO_CURRENT_SL' | 'NEVER_LOOSEN' | 'BOOK_PARTIAL_NEEDS_LOTS';
+export type TransitionProblem = 'TERMINAL' | 'WRONG_STATUS' | 'NO_CURRENT_SL' | 'NEVER_LOOSEN' | 'BOOK_PARTIAL_NEEDS_LOTS' | 'ADD_PENDING';
+
+/** An ADD the plan asked for whose leg has not filled or been rejected yet (stored in the plan body JSON). */
+export interface PendingAdd {
+  barTs: number;
+  version: number;
+}
+type BodyWithPending = PlanBody & { pendingAdd?: PendingAdd | null };
+export function pendingAddOf(plan: TradePlanRow): PendingAdd | null {
+  return (plan.body as BodyWithPending | null)?.pendingAdd ?? null;
+}
 
 const NOTHING = (): TransitionResult => ({ patch: {}, events: [], effects: [{ kind: 'NONE' }] });
 const fin = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
@@ -95,6 +107,7 @@ export function transitionProblems(plan: TradePlanRow, d: PlanDecision): Transit
       if (s === 'IN_TRADE') out.add('NO_CURRENT_SL');
     } else if (plan.direction === 'LONG' ? d.underlyingSl < cur : d.underlyingSl > cur) out.add('NEVER_LOOSEN');
   }
+  if (pendingAddOf(plan) && (d.action === 'ADD' || (d.action === 'WAIT_FOR' && d.then === 'ADD'))) out.add('ADD_PENDING');
   if (d.action === 'BOOK' && d.lots !== 'ALL' && (!fin(d.lots) || d.lots < 1 || plan.lotsOpen <= 1 || d.lots > plan.lotsOpen)) {
     out.add('BOOK_PARTIAL_NEEDS_LOTS');
   }
@@ -153,6 +166,13 @@ class Builder {
     });
   }
 
+  clearPendingAdd(): void {
+    if (!pendingAddOf(this.plan)) return;
+    this.editBody((b) => {
+      (b as BodyWithPending).pendingAdd = null;
+    });
+  }
+
   done(): TransitionResult {
     return { patch: this.patch, events: this.events, effects: this.effects.length ? this.effects : [{ kind: 'NONE' }] };
   }
@@ -171,6 +191,7 @@ export function applyDecision(plan: TradePlanRow, d: PlanDecision, ctx: Decision
   const exit = () => {
     const to = afterExit(plan, ctx.now, reentriesPerPlan);
     b.patch.lotsOpen = 0;
+    b.clearPendingAdd();
     if (to === 'WATCHING') b.cancelWait('position closed', (w) => w.then === 'ADD' || w.then === 'EXIT');
     b.status(to, { action: d.action, reason: d.reason });
     b.effects.push({ kind: 'EXIT' });
@@ -204,9 +225,14 @@ export function applyDecision(plan: TradePlanRow, d: PlanDecision, ctx: Decision
       b.patch.currentTargets = [...d.underlyingTargets];
       b.event('TARGET_MOVED', { from: plan.currentTargets, to: d.underlyingTargets, reason: d.reason });
       break;
-    case 'ADD':
+    case 'ADD': {
+      const pending: PendingAdd = { barTs: d.barTs, version: plan.version };
+      b.editBody((body) => {
+        (body as BodyWithPending).pendingAdd = pending;
+      });
       b.effects.push({ kind: 'ADD' });
       break;
+    }
     case 'WAIT_FOR': {
       b.cancelWait(cancelReason);
       const bars = fin(d.expiresInBars) && d.expiresInBars > 0 ? Math.floor(d.expiresInBars) : 1;
@@ -257,12 +283,23 @@ export function applyOwnerEvent(
   const b = new Builder(plan, e.kind === 'APP_EXIT' ? 'code' : 'owner', now, null);
 
   if (e.kind === 'OWNER_ADD' || e.kind === 'OWNER_REDUCE') {
+    const want = expectedSign(plan);
+    if (want !== null && fin(e.brokerQty) && e.brokerQty !== 0 && Math.sign(e.brokerQty) !== want) {
+      // The broker position is on the other side of the plan: the planned trade is gone; this is not its position.
+      b.patch.lotsOpen = 0;
+      b.clearPendingAdd();
+      b.status('DONE', { cause: e.kind, qtyDelta: e.qtyDelta, brokerQty: e.brokerQty, note: 'DIRECTION_FLIPPED' });
+      return b.done();
+    }
     const lotSize = plan.body?.contract?.lotSize;
     const lots = fin(lotSize) && lotSize > 0 && fin(e.brokerQty) ? Math.ceil(Math.abs(e.brokerQty) / lotSize) : null;
     if (lots !== null) b.patch.lotsOpen = lots;
+    // The owner opened by hand on a plan without a position: the plan now has one.
+    const to: PlanStatus = e.kind === 'OWNER_ADD' && (plan.status === 'WATCHING' || plan.status === 'STOOD_ASIDE') ? 'IN_TRADE' : plan.status;
+    if (to !== plan.status) b.patch.status = to;
     b.event('STATUS', {
       from: plan.status,
-      to: plan.status,
+      to,
       cause: e.kind,
       qtyDelta: e.qtyDelta,
       brokerQty: e.brokerQty,
@@ -276,10 +313,35 @@ export function applyOwnerEvent(
   const positioned = plan.status === 'IN_TRADE' || plan.status === 'ENTRY_PENDING';
   const to = positioned ? afterExit(plan, now, reentriesPerPlan) : plan.status;
   b.patch.lotsOpen = 0;
+  b.clearPendingAdd();
   if (to === 'WATCHING') b.cancelWait('position closed', (w) => w.then === 'ADD' || w.then === 'EXIT');
   const price = (e as Extract<OwnerEvent, { price: number }>).price;
   const payload = { from: plan.status, to, cause: e.kind, price };
   if (to !== plan.status) b.status(to, { cause: e.kind, price });
   else b.event('STATUS', payload);
+  return b.done();
+}
+
+/**
+ * Expected sign of the broker's net quantity for this plan: bought options (CE / PE — the app only buys options) are
+ * always +; a future is + for LONG, − for SHORT. null = contract unknown (no flip check).
+ */
+function expectedSign(plan: TradePlanRow): 1 | -1 | null {
+  const kind = plan.body?.contract?.kind;
+  if (kind === 'CE' || kind === 'PE') return 1;
+  if (kind === 'FUT') return plan.direction === 'LONG' ? 1 : -1;
+  return null;
+}
+
+/**
+ * The ADD leg's outcome (fill hook / actuator / ADD service on a refusal): clears body.pendingAdd so a later ADD may be
+ * asked. lotsOpen is NOT changed here (the fill hook adds the lots). No pending ADD → nothing.
+ */
+export function resolvePendingAdd(plan: TradePlanRow, outcome: 'FILLED' | 'REJECTED', now: Date, actor: PlanActor, detail: string | null = null): TransitionResult {
+  if (isTerminal(plan.status) || !pendingAddOf(plan)) return NOTHING();
+  const b = new Builder(plan, actor, now, null);
+  const pending = pendingAddOf(plan);
+  b.clearPendingAdd();
+  b.event('STATUS', { from: plan.status, to: plan.status, cause: `ADD_${outcome}`, pendingAdd: pending, detail });
   return b.done();
 }

@@ -1,5 +1,5 @@
 import { parseTradePlansConfig } from '../trade-plans.config';
-import { applyDecision, applyOwnerEvent, transitionProblems } from './plan-transitions';
+import { applyDecision, applyOwnerEvent, resolvePendingAdd, transitionProblems } from './plan-transitions';
 import { BAR_MS, type PlanBody, type PlanDecision, type TradePlanRow, type WaitFor } from './plan.types';
 
 const BAR = Date.UTC(2026, 11, 1, 7, 15); // 12:45 IST bar open
@@ -156,10 +156,32 @@ describe('applyDecision — transitions table', () => {
     expect(r.effects).toEqual([{ kind: 'NONE' }]);
   });
 
-  it('ADD → (+ADD), lots counted on the fill', () => {
+  it('ADD → (+ADD), body.pendingAdd set, lots counted on the fill', () => {
     const r = applyDecision(plan(), dec({ action: 'ADD', lots: 1 }), ctx());
     expect(r.effects).toEqual([{ kind: 'ADD' }]);
     expect(r.patch.lotsOpen).toBeUndefined();
+    expect((r.patch.body as unknown as { pendingAdd: unknown }).pendingAdd).toEqual({ barTs: BAR, version: 3 });
+  });
+
+  it('a second ADD while one is pending → ADD_PENDING', () => {
+    const p = plan({}, { pendingAdd: { barTs: BAR, version: 3 } } as Partial<PlanBody>);
+    expect(transitionProblems(p, dec({ action: 'ADD', lots: 1 }))).toContain('ADD_PENDING');
+    expect(transitionProblems(p, dec({ action: 'WAIT_FOR', condition: { kind: 'CLOSE_ABOVE', level: 1, closes: 1 }, then: 'ADD', expiresInBars: 2 }))).toContain('ADD_PENDING');
+  });
+
+  it('resolvePendingAdd clears the pending ADD on its fill or reject (STATUS event), no-op when none pending', () => {
+    const p = plan({}, { pendingAdd: { barTs: BAR, version: 3 } } as Partial<PlanBody>);
+    for (const outcome of ['FILLED', 'REJECTED'] as const) {
+      const r = resolvePendingAdd(p, outcome, NOW, 'code', 'ADD_OFF');
+      expect((r.patch.body as unknown as { pendingAdd: unknown }).pendingAdd).toBeNull();
+      expect(r.events[0]).toMatchObject({ kind: 'STATUS', actor: 'code', payload: { cause: 'ADD_' + outcome, detail: 'ADD_OFF' } });
+    }
+    expect(resolvePendingAdd(plan(), 'FILLED', NOW, 'code')).toEqual({ patch: {}, events: [], effects: [{ kind: 'NONE' }] });
+  });
+
+  it('EXIT clears a pending ADD (the position is gone)', () => {
+    const r = applyDecision(plan({}, { pendingAdd: { barTs: BAR, version: 3 } } as Partial<PlanBody>), dec({ action: 'EXIT' }), ctx());
+    expect((r.patch.body as unknown as { pendingAdd: unknown }).pendingAdd).toBeNull();
   });
 
   it('WAIT_FOR → body.waitFor (+WAIT_FOR)', () => {
@@ -284,15 +306,36 @@ describe('applyOwnerEvent — the owner always wins', () => {
     expect(r.events[0]).toMatchObject({ kind: 'STATUS', actor: 'owner', payload: { cause: 'OWNER_ADD', qtyDelta: 75, brokerQty: 225, lotsOpen: 3 } });
   });
 
-  it('OWNER_REDUCE on a SHORT position (signed broker qty) → lots from |brokerQty|', () => {
-    const r = applyOwnerEvent(plan({ lotsOpen: 2, direction: 'SHORT' }), { kind: 'OWNER_REDUCE', qtyDelta: 75, brokerQty: -75 }, NOW);
+  it('OWNER_REDUCE on a SHORT future (signed broker qty) → lots from |brokerQty|', () => {
+    const fut = { exchange: 'NFO', token: '1', tradingsymbol: 'NIFTYFUT', lotSize: 75, tick: 0.1, kind: 'FUT' as const, expiry: null };
+    const r = applyOwnerEvent(plan({ lotsOpen: 2, direction: 'SHORT' }, { contract: fut }), { kind: 'OWNER_REDUCE', qtyDelta: 75, brokerQty: -75 }, NOW);
     expect(r.patch.lotsOpen).toBe(1);
+    expect(r.patch.status).toBeUndefined();
   });
 
   it('OWNER_ADD with an unknown lot size keeps lotsOpen and says so', () => {
     const r = applyOwnerEvent(plan({ lotsOpen: 1 }, { contract: null }), { kind: 'OWNER_ADD', qtyDelta: 75, brokerQty: 150 }, NOW);
     expect(r.patch.lotsOpen).toBeUndefined();
     expect(r.events[0].payload).toMatchObject({ lotsOpen: null, note: 'LOT_SIZE_UNKNOWN' });
+  });
+
+  it('OWNER_ADD on a WATCHING plan → IN_TRADE (owner opened by hand)', () => {
+    const r = applyOwnerEvent(plan({ status: 'WATCHING', lotsOpen: 0 }), { kind: 'OWNER_ADD', qtyDelta: 75, brokerQty: 75 }, NOW);
+    expect(r.patch).toMatchObject({ status: 'IN_TRADE', lotsOpen: 1 });
+    expect(r.events[0]).toMatchObject({ kind: 'STATUS', actor: 'owner', payload: { from: 'WATCHING', to: 'IN_TRADE', cause: 'OWNER_ADD' } });
+  });
+
+  it('owner flip: broker sign opposite to the plan direction (FUT LONG, broker short) → DONE, DIRECTION_FLIPPED', () => {
+    const fut = { exchange: 'NFO', token: '1', tradingsymbol: 'NIFTYFUT', lotSize: 75, tick: 0.1, kind: 'FUT' as const, expiry: null };
+    const r = applyOwnerEvent(plan({}, { contract: fut }), { kind: 'OWNER_ADD', qtyDelta: -150, brokerQty: -75 }, NOW);
+    expect(r.patch).toMatchObject({ status: 'DONE', lotsOpen: 0 });
+    expect(r.events[0].payload).toMatchObject({ to: 'DONE', note: 'DIRECTION_FLIPPED', brokerQty: -75 });
+  });
+
+  it('bought options are always + qty: a SHORT (PE) plan with broker +75 is not a flip; −75 is', () => {
+    const pe = { exchange: 'NFO', token: '2', tradingsymbol: 'NIFTYPE', lotSize: 75, tick: 0.05, kind: 'PE' as const, expiry: null };
+    expect(applyOwnerEvent(plan({ direction: 'SHORT' }, { contract: pe }), { kind: 'OWNER_ADD', qtyDelta: 75, brokerQty: 150 }, NOW).patch.status).toBeUndefined();
+    expect(applyOwnerEvent(plan({ direction: 'SHORT' }, { contract: pe }), { kind: 'OWNER_REDUCE', qtyDelta: -150, brokerQty: -75 }, NOW).patch.status).toBe('DONE');
   });
 
   it('a terminal plan ignores owner events', () => {

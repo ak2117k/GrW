@@ -81,6 +81,27 @@ class FakeRepo {
     this.updates++;
     return clone(next);
   }
+  failEvents = false;
+  /** Atomic like the real one: a failing event leaves the row untouched. */
+  async updateWithEvents(id: string, expected: number, patch: PlanPatch, evs: NewPlanEvent[]) {
+    await tick();
+    const r = this.rows.get(id);
+    if (!r || r.version !== expected) {
+      this.conflicts++;
+      return null;
+    }
+    if (this.failEvents) throw new Error('event insert failed');
+    const next = { ...clone(r), ...patch, version: r.version + 1 } as TradePlanRow;
+    this.rows.set(id, next);
+    this.updates++;
+    this.events.push(...evs);
+    return clone(next);
+  }
+  async createWithEvent(p: NewPlan, ev: Omit<NewPlanEvent, 'planId' | 'version'>) {
+    const row = await this.create(p);
+    this.events.push({ ...ev, planId: row.id, version: row.version });
+    return row;
+  }
   async create(p: NewPlan) {
     const row = { ...p, id: 'p-new', version: 1, createdAt: NOW, updatedAt: NOW } as TradePlanRow;
     this.rows.set(row.id, row);
@@ -116,7 +137,7 @@ describe('PlanStore.apply', () => {
     expect(repo.events).toEqual([expect.objectContaining({ kind: 'SL_MOVED', actor: 'trade-agent', version: 3, barTs: BAR })]);
   });
 
-  it('concurrent INSTRUCTION refine and agent MOVE_SL on version 3 → both land, final version 5, no event lost', async () => {
+  it('concurrent Supreme refine (MOVE_TARGET via apply) and agent MOVE_SL on version 3 → both land, final version 5, no event lost', async () => {
     const { repo, store } = make();
     const supremeReply = reply({ action: 'MOVE_TARGET', underlyingTargets: [26080] });
     const agentReply = reply({ action: 'MOVE_SL', underlyingSl: 25870 });
@@ -154,15 +175,15 @@ describe('PlanStore.apply', () => {
   it('revalidate on the new version returns problems → INVALID, plan unchanged', async () => {
     const { repo, store } = make();
     // another writer moves the plan to WATCHING between the read and the write
-    const origUpdate = repo.update.bind(repo);
+    const origUpdate = repo.updateWithEvents.bind(repo);
     let first = true;
-    repo.update = async (id, v, patch) => {
+    repo.updateWithEvents = async (id, v, patch, evs) => {
       if (first) {
         first = false;
         const r = repo.rows.get(id) as TradePlanRow;
         repo.rows.set(id, { ...r, status: 'WATCHING', lotsOpen: 0, version: r.version + 1 });
       }
-      return origUpdate(id, v, patch);
+      return origUpdate(id, v, patch, evs);
     };
     const r = reply({ action: 'MOVE_TARGET', underlyingTargets: [26080] });
     const res = await store.apply('p1', r, { actor: 'trade-agent', now: NOW, barTs: BAR, revalidate: lookRevalidate(r) });
@@ -180,9 +201,33 @@ describe('PlanStore.apply', () => {
     expect(repo.updates).toBe(0);
   });
 
+  it('two writers ADD on the same version → exactly one ADD effect; the loser is refused ADD_PENDING', async () => {
+    const { repo, store } = make();
+    const r = reply({ action: 'ADD', lots: 1 });
+    const res = await Promise.all([
+      store.apply('p1', r, { actor: 'trade-agent', now: NOW, barTs: BAR }),
+      store.apply('p1', r, { actor: 'supreme', now: NOW, barTs: BAR }),
+    ]);
+    const effects = res.flatMap((x) => (x.ok ? x.effects : []));
+    expect(effects.filter((e) => e.kind === 'ADD')).toHaveLength(1);
+    expect(res.filter((x) => !x.ok)).toEqual([{ ok: false, reason: 'INVALID', problems: ['ADD_PENDING'] }]);
+    // the fill (or reject) clears it, and a later ADD may go again
+    expect((await store.resolvePendingAdd('p1', 'FILLED', NOW)).ok).toBe(true);
+    expect((repo.rows.get('p1')?.body as unknown as { pendingAdd: unknown }).pendingAdd).toBeNull();
+  });
+
+  it('a failed write (event insert) → WRITE_FAILED, plan unchanged, no effects returned', async () => {
+    const { repo, store } = make();
+    repo.failEvents = true;
+    const res = await store.apply('p1', reply({ action: 'MOVE_SL', underlyingSl: 25870 }), { actor: 'trade-agent', now: NOW, barTs: BAR });
+    expect(res).toEqual({ ok: false, reason: 'WRITE_FAILED', problems: ['event insert failed'] });
+    expect(repo.rows.get('p1')).toMatchObject({ version: 3, currentSl: 25850 });
+    expect(repo.events).toEqual([]);
+  });
+
   it('a second conflict → VERSION_CONFLICT, nothing of ours written', async () => {
     const { repo, store } = make();
-    repo.update = async (id) => {
+    repo.updateWithEvents = async (id) => {
       const r = repo.rows.get(id) as TradePlanRow;
       repo.rows.set(id, { ...r, version: r.version + 1 }); // someone always wins first
       return null;
@@ -202,7 +247,7 @@ describe('PlanStore.apply', () => {
     const { store } = make([]);
     expect(await store.apply('p1', reply({ action: 'HOLD' }), { actor: 'trade-agent', now: NOW, barTs: BAR })).toEqual({ ok: false, reason: 'NOT_FOUND' });
     const two = make();
-    two.repo.update = async (id) => {
+    two.repo.updateWithEvents = async (id) => {
       two.repo.rows.delete(id);
       return null;
     };
@@ -211,7 +256,7 @@ describe('PlanStore.apply', () => {
 
   it('plan went terminal between read and write → TERMINAL', async () => {
     const { repo, store } = make();
-    repo.update = async (id) => {
+    repo.updateWithEvents = async (id) => {
       const r = repo.rows.get(id) as TradePlanRow;
       repo.rows.set(id, { ...r, status: 'CANCELLED', version: r.version + 1 });
       return null;
@@ -223,15 +268,15 @@ describe('PlanStore.apply', () => {
 describe('PlanStore.applyOwner', () => {
   it('owner exit always lands: re-reads on a conflict and re-applies to the new version', async () => {
     const { repo, store } = make();
-    const origUpdate = repo.update.bind(repo);
+    const origUpdate = repo.updateWithEvents.bind(repo);
     let first = true;
-    repo.update = async (id, v, patch) => {
+    repo.updateWithEvents = async (id, v, patch, evs) => {
       if (first) {
         first = false;
         const r = repo.rows.get(id) as TradePlanRow;
         repo.rows.set(id, { ...r, currentSl: 25870, version: r.version + 1 });
       }
-      return origUpdate(id, v, patch);
+      return origUpdate(id, v, patch, evs);
     };
     const res = await store.applyOwner('p1', { kind: 'OWNER_EXIT', price: 120 }, NOW);
     expect(res.ok).toBe(true);
@@ -278,14 +323,18 @@ describe('PlanStore.create / instruct / report', () => {
     ]);
   });
 
-  it("the plan's own agent reporting wakes the desk but does not nudge its own plan (no look loop)", async () => {
+  it("the plan's own agent (actor = plan.ownerAgent) reporting wakes the desk but does not nudge its own plan (no look loop)", async () => {
     const em = new EventEmitter2();
     const seen: string[] = [];
     em.on(PLAN_DESK_WAKE_EVENT, () => seen.push('wake'));
     em.on(PLAN_NUDGE_EVENT, () => seen.push('nudge'));
-    const { store } = make([seed()], em);
+    const { store } = make([seed(), seed({ id: 'p2', ownerAgent: 'trade-agent:t9' }), seed({ id: 'p3', ownerAgent: 'supreme' })], em);
     await store.report('p1', 'held the 25,900 retest', 'trade-agent', NOW);
-    expect(seen).toEqual(['wake']);
+    await store.report('p2', 'held', 'trade-agent', NOW);
+    expect(seen).toEqual(['wake', 'wake']);
+    seen.length = 0;
+    await store.report('p3', 'agent note on a supreme-owned plan', 'trade-agent', NOW);
+    expect(seen).toEqual(['nudge', 'wake']);
   });
 
   it('instruct / report on a missing or terminal plan write nothing and emit nothing', async () => {

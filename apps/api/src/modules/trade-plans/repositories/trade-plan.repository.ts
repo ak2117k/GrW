@@ -208,6 +208,11 @@ function toDecision(r: Row): PlanDecisionRow {
   };
 }
 
+/** NewPlanEvent → Prisma create data (fresh id; barTs epoch ms → TIMESTAMPTZ). */
+function eventData(e: NewPlanEvent) {
+  return { id: randomUUID(), planId: e.planId, at: e.at, actor: e.actor, kind: e.kind, payload: json(e.payload), barTs: barTsToDb(e.barTs), version: e.version };
+}
+
 /** PlanPatch → Prisma update data (JSON columns cast; undefined keys left out). */
 function patchData(patch: PlanPatch): Prisma.TradePlanUpdateManyMutationInput {
   const { body, currentTargets, ...rest } = patch;
@@ -287,14 +292,36 @@ export class TradePlanRepository implements PlanGateReader {
     return this.byId(id);
   }
 
+  /**
+   * Atomic plan write: the version-locked update, its events and the re-read in ONE transaction. Stale version → null
+   * and nothing written. Any failure (e.g. an event insert) rejects and the database rolls the plan update back, so a
+   * committed plan change always has its events.
+   */
+  async updateWithEvents(id: string, expectedVersion: number, patch: PlanPatch, events: NewPlanEvent[]): Promise<TradePlanRow | null> {
+    return this.prisma.$transaction(async (tx) => {
+      const res = await tx.tradePlan.updateMany({ where: { id, version: expectedVersion }, data: { ...patchData(patch), version: { increment: 1 } } });
+      if (res.count === 0) return null;
+      for (const e of events) await tx.tradePlanEvent.create({ data: eventData(e) });
+      const r = await tx.tradePlan.findUnique({ where: { id } });
+      return r ? toPlan(r as unknown as Row) : null;
+    });
+  }
+
+  /** Atomic create: the plan and its first event (planId / version filled from the new row) in one transaction. */
+  async createWithEvent(p: NewPlan, ev: Omit<NewPlanEvent, 'planId' | 'version'>): Promise<TradePlanRow> {
+    return this.prisma.$transaction(async (tx) => {
+      const row = toPlan((await tx.tradePlan.create({ data: this.planCreateData(p) })) as unknown as Row);
+      await tx.tradePlanEvent.create({ data: eventData({ ...ev, planId: row.id, version: row.version }) });
+      return row;
+    });
+  }
+
   // ---- events ----
 
   async appendEvent(e: NewPlanEvent): Promise<string> {
-    const id = randomUUID();
-    await this.prisma.tradePlanEvent.create({
-      data: { id, planId: e.planId, at: e.at, actor: e.actor, kind: e.kind, payload: json(e.payload), barTs: barTsToDb(e.barTs), version: e.version },
-    });
-    return id;
+    const data = eventData(e);
+    await this.prisma.tradePlanEvent.create({ data });
+    return data.id;
   }
 
   /** The plan's newest `limit` events, newest first. */

@@ -10,7 +10,7 @@ describe('planAgentSystemPrompt', () => {
   });
 
   it('prompt contains PLAN_PROMPT_VERSION', () => {
-    expect(PLAN_PROMPT_VERSION).toBe('trade-plan/1');
+    expect(PLAN_PROMPT_VERSION).toBe('trade-plan/2');
     expect(p).toContain(PLAN_PROMPT_VERSION);
   });
 
@@ -34,13 +34,26 @@ describe('planAgentSystemPrompt', () => {
     expect(p).toMatch(/Asking is not getting/);
   });
 
+  it('expiry-day finding 2026-12-01: a ₹ cap whose distance is within one N15 means the stop is inside the noise', () => {
+    expect(p).toMatch(/inside .*noise/);
+    expect(p).toMatch(/expiry/);
+    expect(p).toMatch(/₹2000 per order/);
+    expect(p).toMatch(/do not ENTER, RE_ENTER or ADD; STAND_ASIDE and say so/);
+  });
+
+  it("sizing rule names the position's risk at the SL, not one lot's", () => {
+    expect(p).toMatch(/the position's risk at the SL for the lots in question/);
+    expect(p).not.toMatch(/one lot's risk/);
+  });
+
   it('uses the config caps (tightened values flow through)', () => {
-    const t = planAgentSystemPrompt({ maxLots: 1, reentriesPerPlan: 2 });
+    const t = planAgentSystemPrompt({ maxLots: 1, reentriesPerPlan: 2, riskRupees: 1500 });
     expect(t).toMatch(/at or under 1 lots/);
     expect(t).toMatch(/At most 2 re-entries per plan/);
+    expect(t).toMatch(/₹1500 per order/);
   });
 
   it('is deterministic (cacheable)', () => {
-    expect(planAgentSystemPrompt({ maxLots: 2, reentriesPerPlan: 4 })).toBe(p);
+    expect(planAgentSystemPrompt({ maxLots: 2, reentriesPerPlan: 4, riskRupees: 2000 })).toBe(p);
   });
 });

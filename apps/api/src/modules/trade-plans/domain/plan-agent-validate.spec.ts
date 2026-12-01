@@ -60,8 +60,13 @@ const ctx = (p: TradePlanRow, over: Partial<PlanValidateContext> = {}): PlanVali
   lastClose: 25912,
   n15: 40,
   ownerRestingOrder: false,
+  avgEntryUnderlying: 25890,
+  capDistanceUnderlying: 60,
   ...over,
 });
+
+/** An IN_TRADE LONG whose SL (25,905) is already beyond entry (max(fill 25,890, band high 25,900) = 25,900). */
+const addable = (over: Partial<TradePlanRow> = {}, b: Partial<PlanBody> = {}) => plan({ currentSl: 25905, ...over }, b);
 
 describe('validatePlanDecision', () => {
   it('a clean MOVE_SL up is valid', () => {
@@ -112,9 +117,111 @@ describe('validatePlanDecision', () => {
   });
 
   it('ADD with add.allowed false → ADD_NOT_ALLOWED', () => {
-    expect(validatePlanDecision(r({ action: 'ADD', lots: 1 }), ctx(plan({}, { add: { allowed: false, minProfitRisk: 1.5, maxLots: 2 } })))).toEqual([
+    expect(validatePlanDecision(r({ action: 'ADD', lots: 1 }), ctx(addable({}, { add: { allowed: false, minProfitRisk: 1.5, maxLots: 2 } })))).toEqual([
       'ADD_NOT_ALLOWED',
     ]);
+  });
+
+  describe('ADD rules (defence in depth: the order gate enforces them too)', () => {
+    const add = { action: 'ADD', lots: 1 };
+
+    it('a clean ADD (SL beyond entry, 1 → 2 lots, profit:risk ≥ min) is valid', () => {
+      expect(validatePlanDecision(r(add), ctx(addable()))).toEqual([]);
+    });
+
+    it('LONG SL below entry → ADD_SL_NOT_AT_ENTRY; entry is the stricter of fill and band edge', () => {
+      expect(validatePlanDecision(r(add), ctx(plan()))).toEqual(['ADD_SL_NOT_AT_ENTRY']);
+      // SL 25,895 is above the fill (25,890) but below the band high (25,900): still refused.
+      expect(validatePlanDecision(r(add), ctx(plan({ currentSl: 25895 })))).toEqual(['ADD_SL_NOT_AT_ENTRY']);
+      // Fill 25,904 is stricter than the band high: SL 25,903 refused.
+      expect(validatePlanDecision(r(add), ctx(plan({ currentSl: 25903 }), { avgEntryUnderlying: 25904 }))).toEqual(['ADD_SL_NOT_AT_ENTRY']);
+    });
+
+    it('SHORT SL above entry → ADD_SL_NOT_AT_ENTRY; at/below the stricter entry is fine', () => {
+      const s = (sl: number) => plan({ direction: 'SHORT', currentSl: sl });
+      const c = { lastClose: 25860, avgEntryUnderlying: 25890 };
+      expect(validatePlanDecision(r(add), ctx(s(25885), c))).toEqual(['ADD_SL_NOT_AT_ENTRY']); // band low 25,880 is stricter
+      expect(validatePlanDecision(r(add), ctx(s(25880), c))).toEqual([]);
+    });
+
+    it('currentSl null or entry unknown → ADD_SL_NOT_AT_ENTRY', () => {
+      expect(validatePlanDecision(r(add), ctx(plan({ currentSl: null })))).toContain('ADD_SL_NOT_AT_ENTRY');
+      expect(validatePlanDecision(r(add), ctx(addable({}, { entry: null }), { avgEntryUnderlying: null }))).toEqual(['ADD_SL_NOT_AT_ENTRY']);
+    });
+
+    it('lotsOpen + 1 over min(lotsMax, add.maxLots, 2) → ADD_OVER_MAX_LOTS', () => {
+      expect(validatePlanDecision(r(add), ctx(addable({ lotsOpen: 2 })))).toEqual(['ADD_OVER_MAX_LOTS']);
+      expect(validatePlanDecision(r(add), ctx(addable({ lotsMax: 1 })))).toEqual(['ADD_OVER_MAX_LOTS']);
+      expect(validatePlanDecision(r(add), ctx(addable({ lotsMax: 5 }, { add: { allowed: true, minProfitRisk: 1.5, maxLots: 1 } })))).toEqual(['ADD_OVER_MAX_LOTS']);
+      expect(validatePlanDecision(r(add), ctx(addable({ lotsOpen: 2, lotsMax: 5 }, { add: { allowed: true, minProfitRisk: 1.5, maxLots: 5 } })))).toEqual([
+        'ADD_OVER_MAX_LOTS',
+      ]);
+    });
+
+    it('profitRisk below add.minProfitRisk → ADD_PROFIT_RISK_LOW', () => {
+      expect(validatePlanDecision(r({ ...add, profitRisk: 1.2 }), ctx(addable()))).toEqual(['ADD_PROFIT_RISK_LOW']);
+    });
+  });
+
+  describe('WAIT_FOR with then ADD / RE_ENTER runs the same checks against `then`', () => {
+    const waitThen = (then: string, profitRisk = 2) => ({
+      action: 'WAIT_FOR',
+      condition: { kind: 'CLOSE_ABOVE', level: 25950, closes: 1 },
+      then,
+      expiresInBars: 4,
+      profitRisk,
+    });
+
+    it('then ADD: SL not at entry, over max lots, low profit:risk, not allowed', () => {
+      expect(validatePlanDecision(r(waitThen('ADD')), ctx(addable()))).toEqual([]);
+      expect(validatePlanDecision(r(waitThen('ADD')), ctx(plan()))).toEqual(['ADD_SL_NOT_AT_ENTRY']);
+      expect(validatePlanDecision(r(waitThen('ADD')), ctx(addable({ lotsOpen: 2 })))).toEqual(['ADD_OVER_MAX_LOTS']);
+      expect(validatePlanDecision(r(waitThen('ADD', 1)), ctx(addable()))).toEqual(['ADD_PROFIT_RISK_LOW']);
+      expect(validatePlanDecision(r(waitThen('ADD')), ctx(addable({}, { add: { allowed: false, minProfitRisk: 1.5, maxLots: 2 } })))).toEqual([
+        'ADD_NOT_ALLOWED',
+      ]);
+    });
+
+    it('then ADD with an owner resting order (or unknown) → OWNER_ORDER', () => {
+      expect(validatePlanDecision(r(waitThen('ADD')), ctx(addable(), { ownerRestingOrder: true }))).toEqual(['OWNER_ORDER']);
+      expect(validatePlanDecision(r(waitThen('ADD')), ctx(addable(), { ownerRestingOrder: null }))).toEqual(['OWNER_ORDER']);
+      expect(validatePlanDecision(r(waitThen('LOOK')), ctx(addable(), { ownerRestingOrder: true }))).toEqual([]);
+    });
+
+    it('then RE_ENTER: WATCHING only, and the cap must clear the noise', () => {
+      const watching = plan({ status: 'WATCHING', lotsOpen: 0 });
+      expect(validatePlanDecision(r(waitThen('RE_ENTER')), ctx(watching))).toEqual([]);
+      expect(validatePlanDecision(r(waitThen('RE_ENTER')), ctx(plan()))).toEqual(['WRONG_STATUS']);
+      expect(validatePlanDecision(r(waitThen('RE_ENTER')), ctx(watching, { capDistanceUnderlying: 30 }))).toEqual(['CAP_INSIDE_NOISE']);
+    });
+  });
+
+  describe('CAP_INSIDE_NOISE (expiry-day finding 2026-12-01): the ₹ cap as an underlying distance must exceed one N15', () => {
+    const watching = plan({ status: 'WATCHING', lotsOpen: 0 });
+
+    it('RE_ENTER with cap distance < N15, null cap, or null N15 → CAP_INSIDE_NOISE', () => {
+      expect(validatePlanDecision(r({ action: 'RE_ENTER' }), ctx(watching, { capDistanceUnderlying: 25 }))).toEqual(['CAP_INSIDE_NOISE']);
+      expect(validatePlanDecision(r({ action: 'RE_ENTER' }), ctx(watching, { capDistanceUnderlying: null }))).toEqual(['CAP_INSIDE_NOISE']);
+      expect(validatePlanDecision(r({ action: 'RE_ENTER' }), ctx(watching, { n15: null }))).toEqual(['CAP_INSIDE_NOISE']);
+      expect(validatePlanDecision(r({ action: 'RE_ENTER' }), ctx(watching))).toEqual([]);
+    });
+
+    it('ADD with cap distance < N15 → CAP_INSIDE_NOISE; exits and stops are never refused for it', () => {
+      expect(validatePlanDecision(r({ action: 'ADD', lots: 1 }), ctx(addable(), { capDistanceUnderlying: 30 }))).toEqual(['CAP_INSIDE_NOISE']);
+      expect(validatePlanDecision(r({ action: 'EXIT' }), ctx(plan(), { capDistanceUnderlying: null }))).toEqual([]);
+      expect(validatePlanDecision(r({ action: 'MOVE_SL', underlyingSl: 25870 }), ctx(plan(), { capDistanceUnderlying: null }))).toEqual([]);
+      expect(validatePlanDecision(r({ action: 'STAND_ASIDE', until: null, untilMin: 30 }), ctx(watching, { capDistanceUnderlying: null }))).toEqual([]);
+    });
+  });
+
+  it('MOVE_SL on IN_TRADE with null currentSl → NO_CURRENT_SL', () => {
+    expect(validatePlanDecision(r({ action: 'MOVE_SL', underlyingSl: 25870 }), ctx(plan({ currentSl: null })))).toEqual(['NO_CURRENT_SL']);
+  });
+
+  it('non-finite lastClose → NO_PRICE for MOVE_SL / MOVE_TARGET', () => {
+    expect(validatePlanDecision(r({ action: 'MOVE_SL', underlyingSl: 25870 }), ctx(plan(), { lastClose: Number.NaN }))).toEqual(['NO_PRICE']);
+    expect(validatePlanDecision(r({ action: 'MOVE_TARGET', underlyingTargets: [26100] }), ctx(plan(), { lastClose: Number.NaN }))).toEqual(['NO_PRICE']);
+    expect(validatePlanDecision(r({ action: 'EXIT' }), ctx(plan(), { lastClose: Number.NaN }))).toEqual([]);
   });
 
   it('BOOK lots 1 when lotsOpen 1 → BOOK_PARTIAL_NEEDS_LOTS; ALL is fine; 1 of 2 is fine', () => {

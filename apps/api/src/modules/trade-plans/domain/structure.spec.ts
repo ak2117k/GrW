@@ -56,9 +56,41 @@ describe('detectRange', () => {
   });
 
   it('only one touch at the high => null', () => {
+    // low 1940 touched twice, then one rally to 1985 that CLOSES up there (no inside-closing outlier) => no range
+    const rows: Array<[number, number, number, number]> = [
+      [1955, 1960, 1941, 1950],
+      [1950, 1962, 1948, 1958],
+      [1958, 1960, 1940, 1945],
+      [1945, 1960, 1944, 1958],
+      [1958, 1970, 1956, 1968],
+      [1968, 1985, 1966, 1983],
+    ];
+    expect(detectRange(mk(rows), 8)).toBeNull();
+  });
+
+  it('adjacent bars resting on an edge are ONE touch (price must leave by 0.5 N15 between touches)', () => {
+    const rows: Array<[number, number, number, number]> = [
+      [1960, 1965, 1955, 1962],
+      [1962, 1985, 1960, 1980], // high touch
+      [1980, 1984, 1975, 1978], // still at the high: same touch
+      [1978, 1983, 1976, 1977], // same touch
+      [1977, 1979, 1940, 1945], // low touch
+      [1945, 1960, 1941, 1958],
+      [1958, 1962, 1940, 1950], // low touch 2 (price left by >= 4 in between)
+      [1950, 1965, 1948, 1960],
+    ];
+    expect(detectRange(mk(rows), 8)).toBeNull(); // the high is one cluster
+  });
+
+  it('one outlier wick beyond an edge with its close back inside: the edge is the cluster, not the wick', () => {
     const rows = LUPIN_LIKE.map((r) => [...r] as [number, number, number, number]);
-    rows[8] = [1965, 1970, 1962, 1965]; // second high touch removed
-    rows[9] = [1965, 1962, 1955, 1958];
+    rows[5] = [1978, 1999, 1960, 1962]; // wick to 1999, close 1962 inside
+    expect(detectRange(mk(rows), 8)).toEqual({ low: 1940, high: 1985, touchesLow: 3, touchesHigh: 2 });
+  });
+
+  it('an outlier whose close stays beyond the edge is a break, not a range', () => {
+    const rows = LUPIN_LIKE.map((r) => [...r] as [number, number, number, number]);
+    rows[11] = [1952, 2005, 1949, 2000]; // last bar closes far above 1985
     expect(detectRange(mk(rows), 8)).toBeNull();
   });
 
@@ -79,7 +111,7 @@ describe('detectRange', () => {
     expect(detectRange(bars, 8)).toEqual({ low: 1940, high: 1985, touchesLow: 3, touchesHigh: 2 });
   });
 
-  it('owner example: LUPIN 2140CE 2026-11-30 after 12:00 ranged ~38-44.5 => found (reconstructed bars)', () => {
+  it('synthetic: premium-shaped range ~38-44.5 (shape of the owner LUPIN 2140CE note) => found', () => {
     // 12:00 IST = 06:30Z. Lows ~38 (x2), mid swings ~39.6 / 41, highs 44.25 and 44.5. n15 ~2 premium points.
     const after12 = Date.UTC(2026, 10, 30, 6, 30);
     const bars = mk(
@@ -101,6 +133,36 @@ describe('detectRange', () => {
     );
     const n15 = 2;
     expect(detectRange(bars, n15)).toEqual({ low: 38, high: 44.5, touchesLow: 2, touchesHigh: 2 });
+  });
+
+  it('REAL LUPIN-EQ (NSE) 15m 2026-11-30: range ~2092-2105 found through 13:30, broken UP at 13:45', () => {
+    const ist1045 = Date.UTC(2026, 10, 30, 5, 15); // 10:45 IST
+    const real = mk(
+      [
+        [2080.5, 2082, 2073.1, 2079.3], // 10:45 context
+        [2078.9, 2084.6, 2076.9, 2084], // 11:00
+        [2084, 2093.4, 2083.6, 2090.3], // 11:15
+        [2090.2, 2098.2, 2089.3, 2096.8], // 11:30
+        [2097.7, 2106.5, 2094.2, 2104], // 11:45
+        [2104, 2112, 2094.2, 2097.3], // 12:00 (2112 = single outlier wick, close back inside)
+        [2096.1, 2100.1, 2092, 2099], // 12:15
+        [2099.6, 2105, 2098.2, 2103.4], // 12:30
+        [2103, 2104.2, 2095.8, 2100], // 12:45
+        [2100, 2103, 2099, 2101.1], // 13:00
+        [2101.1, 2103.1, 2100.3, 2100.8], // 13:15
+        [2101.7, 2106.7, 2100, 2104], // 13:30
+        [2104, 2113.8, 2103, 2111.9], // 13:45 breakout
+      ],
+      ist1045,
+    );
+    const through1330 = real.slice(0, 12);
+    const n15 = n15Of(through1330) as number;
+    expect(n15).toBeCloseTo(8.52, 2);
+    const range = detectRange(through1330, n15);
+    expect(range).toEqual({ low: 2092, high: 2106.7, touchesLow: 2, touchesHigh: 2 });
+    expect(Math.abs(range!.high - 2105)).toBeLessThanOrEqual(2);
+    expect(rangeBreak(range!, real[12], n15)).toBe('UP');
+    for (const b of through1330.slice(5)) expect(rangeBreak(range!, b, n15)).toBeNull(); // nothing broke it before
   });
 
   it('bad n15 => null', () => {
@@ -178,6 +240,12 @@ describe('rangeLevels', () => {
   });
   it('SHORT mirrors => entry [1983, 1985], sl 1989, target 1940.8', () => {
     expect(rangeLevels(range, 'SHORT', 8)).toEqual({ entryLow: 1983, entryHigh: 1985, sl: 1989, target: 1940.8 });
+  });
+  it('non-finite or <= 0 n15 => null', () => {
+    expect(rangeLevels(range, 'LONG', 0)).toBeNull();
+    expect(rangeLevels(range, 'SHORT', -1)).toBeNull();
+    expect(rangeLevels(range, 'LONG', Number.NaN)).toBeNull();
+    expect(rangeLevels(range, 'LONG', Number.POSITIVE_INFINITY)).toBeNull();
   });
 });
 

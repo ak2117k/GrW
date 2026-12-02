@@ -231,7 +231,7 @@ export class DeskStateService {
     // The Supreme's plans port (TRADE_PLANS shadow / on): the plans block + rich WATCH memory. Absent or disabled ⇒
     // no `plans` key, memory exactly as before.
     @Optional() @Inject(PLAN_DESK) private readonly planDesk?: PlanDeskPort | null,
-    // The ops manager's open trading incidents. Absent or disabled ⇒ no `health.incidents` key.
+    // The ops manager's open trading incidents. Absent or disabled, or TRADE_PLANS off ⇒ no `health.incidents` key.
     @Optional() @Inject(DESK_OPS) private readonly ops?: DeskOpsPort | null,
   ) {}
 
@@ -331,7 +331,7 @@ export class DeskStateService {
       memory.source = `${memory.source} (watches unavailable: ${watchesError})`;
       failed.push(`memory.watches: ${watchesError}`);
     }
-    const health = await timedBlock<HealthView>(SRC.health, () => this.health(now, failed));
+    const health = await timedBlock<HealthView>(SRC.health, () => this.health(now, failed, plansPort != null));
 
     const packet: DeskPacket = {
       at: now.toISOString(),
@@ -584,8 +584,9 @@ export class DeskStateService {
     return out;
   }
 
-  private async health(now: Date, failed: string[]): Promise<HealthView> {
-    const opsPort = portOn(this.ops) ? (this.ops as DeskOpsPort) : null;
+  private async health(now: Date, failed: string[], plansOn: boolean): Promise<HealthView> {
+    // C3: incidents only with TRADE_PLANS shadow / on too — OPS_MANAGER alone never changes the live packet.
+    const opsPort = plansOn && portOn(this.ops) ? (this.ops as DeskOpsPort) : null;
     const [claims, feed, agents, incidents] = await Promise.all([
       this.repo.claimsOfDay(now).then(
         (c) => ({ ok: true as const, c }),

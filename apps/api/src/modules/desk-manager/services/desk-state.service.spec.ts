@@ -644,12 +644,22 @@ describe('DeskStateService Supreme blocks (TRADE_PLANS: plans, WATCH memory, ops
 
   it('DESK_OPS returns 1 TRADING incident → health.incidents length 1 (note cut)', async () => {
     const ops = { enabled: () => true, openTradingIncidents: jest.fn(async () => [{ contractId: 'feed-stale', severity: 'TRADING', openedAt: NOW.toISOString(), note: 'n'.repeat(5000) }]) };
-    const p = await withPorts(repoMock(), undefined, ops).build('owner', NOW, cfg);
+    const p = await withPorts(repoMock({ watchesToday: jest.fn(async () => []) }), planDesk({ plans: [], reports: [] }), ops).build('owner', NOW, cfg);
     expect(p.health.value?.incidents).toHaveLength(1);
     expect(p.health.value?.incidents?.[0]).toMatchObject({ contractId: 'feed-stale', severity: 'TRADING' });
     expect(p.health.value?.incidents?.[0].note.length).toBeLessThanOrEqual(300);
     expect(ops.openTradingIncidents).toHaveBeenCalledWith(NOW);
-    expect('plans' in p).toBe(false);
+  });
+
+  it('C3: OPS_MANAGER on alone (TRADE_PLANS off: no / disabled PLAN_DESK) never changes the live packet: no incidents key, ops never read', async () => {
+    const base = await make(repoMock()).build('owner', NOW, cfg);
+    for (const pd of [undefined, planDesk({ plans: [], reports: [] }, false)]) {
+      const ops = { enabled: jest.fn(() => true), openTradingIncidents: jest.fn(async () => [{ contractId: 'feed-stale', severity: 'TRADING', openedAt: NOW.toISOString(), note: 'n' }]) };
+      const p = await withPorts(repoMock(), pd, ops).build('owner', NOW, cfg);
+      expect('incidents' in (p.health.value ?? {})).toBe(false);
+      expect(ops.openTradingIncidents).not.toHaveBeenCalled();
+      expect(JSON.stringify(p)).toBe(JSON.stringify(base));
+    }
   });
 
   it('DESK_OPS throws → health present, no incidents key, failedBlocks includes ops', async () => {
@@ -659,7 +669,7 @@ describe('DeskStateService Supreme blocks (TRADE_PLANS: plans, WATCH memory, ops
         throw new Error('ops db down');
       }),
     };
-    const p = await withPorts(repoMock(), undefined, ops).build('owner', NOW, cfg);
+    const p = await withPorts(repoMock({ watchesToday: jest.fn(async () => []) }), planDesk({ plans: [], reports: [] }), ops).build('owner', NOW, cfg);
     expect(p.health.status).toBe('present');
     expect('incidents' in (p.health.value ?? {})).toBe(false);
     expect(p.health.value?.failedBlocks).toContain('ops: ops db down');

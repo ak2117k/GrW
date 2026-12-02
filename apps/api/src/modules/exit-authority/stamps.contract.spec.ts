@@ -14,6 +14,7 @@ import {
   SENTINEL_OVERNIGHT_SCORECARD_COMPOSITE_PROMPT_VERSION,
 } from '../trade-sentinel/prompts/sentinel-overnight-prompt';
 import { sentinelCompositePromptVersion } from '../trade-sentinel/prompts/sentinel-system-prompt';
+import { PLAN_SL_PROMPT_VERSION } from '../trade-plans/services/plan-actuator.service';
 import { isAgentVerdictStamp } from './domain/agent-verdict';
 
 describe('agent verdict stamp contract: only the live sentinel judge answers an alarm', () => {
@@ -25,8 +26,10 @@ describe('agent verdict stamp contract: only the live sentinel judge answers an 
       expect([stamp, isAgentVerdictStamp(stamp)]).toEqual([stamp, true]);
     }
   });
-  it('code-rule, desk TIGHTEN, signal SL and overnight stamps are not', () => {
-    for (const s of [FLOOR_HARD_EXIT_STAMP, TARGET_LADDER_STAMP, CARRY_EXIT_STAMP, DESK_TIGHTEN_PROMPT_VERSION, 'signal-trader-v1',
+  it('code-rule, desk TIGHTEN, signal SL, trade-plan SL and overnight stamps are not', () => {
+    // PLAN_SL_PROMPT_VERSION ('trade-plan-v1', M1 Task 17): a plan's synthetic SL row is never the agent's answer to an alarm.
+    expect(PLAN_SL_PROMPT_VERSION).toBe('trade-plan-v1');
+    for (const s of [FLOOR_HARD_EXIT_STAMP, TARGET_LADDER_STAMP, CARRY_EXIT_STAMP, DESK_TIGHTEN_PROMPT_VERSION, 'signal-trader-v1', PLAN_SL_PROMPT_VERSION,
       SENTINEL_OVERNIGHT_COMPOSITE_PROMPT_VERSION, SENTINEL_OVERNIGHT_SCORECARD_COMPOSITE_PROMPT_VERSION, '', null]) {
       expect([s, isAgentVerdictStamp(s)]).toEqual([s, false]);
     }

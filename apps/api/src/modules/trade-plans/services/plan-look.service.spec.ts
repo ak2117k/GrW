@@ -422,16 +422,43 @@ describe('PlanLookService.look', () => {
     expect(t.repo.decisions[0].applyNote).toContain('retry ARM_SL 25850: skipped — owner order resting');
   });
 
-  it('a FAILED live EXIT is retried only while the plan is IN_TRADE', async () => {
-    const failed: PlanEventRow = { id: 'a1', planId: 'p1', at: new Date(BAR - BAR_MS), actor: 'code', kind: 'REPORT', payload: { actuation: { effect: 'EXIT', status: 'FAILED', detail: 'x', decisionId: 'd0', retry: true } }, barTs: null, version: 3 };
-    const prisma = { sentinelExitTrigger: { findFirst: jest.fn(async () => ({ op: 'BELOW', price: 25860 })) }, sentinelVerdict: { findFirst: jest.fn(async () => null) }, tradeAlarm: { findMany: jest.fn(async () => []) }, tradePlanDecision: { update: jest.fn(async () => ({})) } };
+  describe('a FAILED live EXIT is retried while the tracker is still OPEN, whatever the plan status (review r2)', () => {
+    const failed = (): PlanEventRow => ({ id: 'a1', planId: 'p1', at: new Date(BAR - BAR_MS), actor: 'code', kind: 'REPORT', payload: { actuation: { effect: 'EXIT', status: 'FAILED', detail: 'x', decisionId: 'd0', retry: true } }, barTs: null, version: 3 });
+    const prismaWith = (status: string | null) => ({
+      sentinelExitTrigger: { findFirst: jest.fn(async () => ({ op: 'BELOW', price: 25860 })) },
+      sentinelVerdict: { findFirst: jest.fn(async () => null) },
+      tradeAlarm: { findMany: jest.fn(async () => []) },
+      tradePlanDecision: { update: jest.fn(async () => ({})) },
+      tradeTracker: { findUnique: jest.fn(async () => (status ? { status } : null)) },
+    });
     const on = parseTradePlansConfig({ TRADE_PLANS: 'on' });
-    const a = make({ cfg: on, plan: seed({ mode: 'live' }), events: [failed], prisma });
-    await a.svc.look('p1', 'BAR_CLOSE', NOW);
-    expect(a.actuator.act).toHaveBeenCalledWith(expect.anything(), { kind: 'EXIT' }, expect.anything());
-    const b = make({ cfg: on, plan: seed({ mode: 'live', status: 'WATCHING', lotsOpen: 0 }), events: [failed], prisma });
-    await b.svc.look('p1', 'BAR_CLOSE', NOW);
-    expect(b.actuator.act).not.toHaveBeenCalled();
+    const watchingLive = () => seed({ mode: 'live', status: 'WATCHING', lotsOpen: 0 });
+
+    it('plan WATCHING + FAILED exit + tracker OPEN → retried', async () => {
+      const prisma = prismaWith('OPEN');
+      const t = make({ cfg: on, plan: watchingLive(), events: [failed()], prisma });
+      await t.svc.look('p1', 'BAR_CLOSE', NOW);
+      expect(prisma.tradeTracker.findUnique).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 't1' } }));
+      expect(t.actuator.act).toHaveBeenCalledWith(expect.anything(), { kind: 'EXIT' }, expect.anything());
+      expect(t.repo.decisions[0].applyNote).toContain('retry EXIT');
+    });
+
+    it('tracker CLOSED (or unreadable) → no retry', async () => {
+      for (const status of ['CLOSED', null]) {
+        const t = make({ cfg: on, plan: watchingLive(), events: [failed()], prisma: prismaWith(status) });
+        await t.svc.look('p1', 'BAR_CLOSE', NOW);
+        expect(t.actuator.act).not.toHaveBeenCalled();
+      }
+    });
+
+    it('once an EXIT retry lands (DONE) the next look does not retry again', async () => {
+      const prisma = prismaWith('OPEN');
+      const t = make({ cfg: on, plan: watchingLive(), events: [failed()], prisma });
+      t.actuator.act.mockResolvedValueOnce({ status: 'DONE', detail: 'SUPREME_EXIT alarm a1' });
+      await t.svc.look('p1', 'BAR_CLOSE', NOW);
+      await t.svc.look('p1', 'BAR_CLOSE', new Date(NOW.getTime() + BAR_MS));
+      expect(t.actuator.act).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('live plan whose ARMED trigger is at/tighter than currentSl → no retry', async () => {

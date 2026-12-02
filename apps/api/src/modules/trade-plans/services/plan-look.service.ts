@@ -576,10 +576,12 @@ export class PlanLookService {
     const live = this.cfg.mode === 'on' && plan.mode === 'live' && !!plan.trackerId && !isPaperTracker(plan.trackerId);
     if (!live) return out;
 
-    // EXIT retry: the newest EXIT actuation (dedicated query), only while the plan is IN_TRADE (review ruling).
-    const lastExitRow = plan.status === 'IN_TRADE' ? await this.repo.lastActuation(plan.id, 'EXIT').catch(() => null) : null;
+    // EXIT retry (review r2): the newest EXIT actuation (dedicated query) is FAILED and the plan's tracker is still
+    // OPEN — whatever the plan status (a committed EXIT has already moved it to WATCHING / DONE). Stops once the
+    // tracker is closed or an EXIT lands (a DONE actuation becomes the newest).
+    const lastExitRow = await this.repo.lastActuation(plan.id, 'EXIT').catch(() => null);
     const lastExit = lastExitRow ? actuationOf(lastExitRow) : null;
-    if (lastExit && lastExit.retry && lastExit.status === 'FAILED') {
+    if (lastExit && lastExit.retry && lastExit.status === 'FAILED' && (await this.trackerOpen(plan.trackerId!, out))) {
       const a = await this.actuator.act(plan, { kind: 'EXIT' }, { now, reason: 'retry: the last exit was not handed over', decisionId: lastExit.decisionId ?? `retry:${plan.id}:${r.barTs}` });
       out.push(`retry EXIT: ${a.status} ${a.detail}`.slice(0, 400));
       if (a.status === 'FAILED') await this.reportActuation(plan, { kind: 'EXIT' }, a, lastExit.decisionId, r.barTs, now);
@@ -617,6 +619,23 @@ export class PlanLookService {
       }
     }
     return out;
+  }
+
+  /** Is the live tracker still OPEN? Unwired / unreadable / missing → false (no blind exit retry), with a note. */
+  private async trackerOpen(trackerId: string, notes: string[]): Promise<boolean> {
+    if (!this.prisma) {
+      notes.push('retry EXIT: skipped — the tracker reader is not wired');
+      return false;
+    }
+    try {
+      const t = await this.prisma.tradeTracker.findUnique({ where: { id: trackerId }, select: { status: true } });
+      if (t?.status === 'OPEN') return true;
+      notes.push(`retry EXIT: not needed — tracker ${trackerId} is ${t?.status ?? 'missing'}`);
+      return false;
+    } catch (err) {
+      notes.push(`retry EXIT: skipped — tracker unreadable (${errText(err)})`);
+      return false;
+    }
   }
 
   private async appendDone(plan: TradePlanRow, effect: 'EXIT', a: ActResult, barTs: number, now: Date): Promise<void> {

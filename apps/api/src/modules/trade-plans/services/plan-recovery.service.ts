@@ -26,12 +26,15 @@ export const SCHEDULER_SILENT_AFTER_MS = 35 * 60_000;
 /** silentCheck cadence. */
 export const SILENT_CHECK_MS = 5 * 60_000;
 /**
- * A wait met on the last closed bar is still the scheduler's to act on while that bar's own pass can still run
- * (PLAN_BAR_CRON fires 20 s after each close; 60 s with margin). Later than that the pass was missed → stale.
+ * The scheduler's bar pass fires this long after each 15m close (PLAN_BAR_CRON '20 0,15,30,45 * * * *'). Shared with
+ * the scheduler (Task 23 should import it). A wait met on a bar is the scheduler's to act on only when THIS process was
+ * already up at that bar's pass (bootAt <= bar close + offset); otherwise the pass ran in no process → stale.
  */
-export const SCHEDULER_PASS_GRACE_MS = 60_000;
-/** FAILED exit actuations looked at for a restart retry (older ones are the owner's / ops' problem by then). */
-const FAILED_EXIT_LOOKBACK_MS = 7 * 86_400_000;
+export const PLAN_CRON_OFFSET_MS = 20_000;
+/** Exit retries: at most one per 15m bar, at most this many, then a terminal ops alert. */
+export const MAX_EXIT_RETRIES = 4;
+/** Exit refusals that are configuration, not transient: never retried. */
+const CONFIG_REFUSALS = ['EXIT_AUTHORITY_OFF', 'NO_EXIT_AUTHORITY'];
 /** History read for re-evaluating waits / stand-aside conditions on the bars closed while the app was down. */
 const BAR_HISTORY_MS = 7 * 86_400_000;
 /** Events read for the WAIT_MET / STAND_ASIDE markers. */
@@ -44,7 +47,6 @@ const FAILED_UNKNOWN_FATE = (e: { status: string; reason?: string | null; broker
   e.status === 'FAILED' && (!!e.brokerOrderId || String(e.reason ?? '').startsWith('ORDER_UNCERTAIN') || String(e.reason ?? '').startsWith('CANCEL_UNCERTAIN'));
 const SILENT_MARK = 'SILENT';
 const IST_MS = 330 * 60_000;
-const DAY_MS = 86_400_000;
 
 /** Optional owner/ops alert override (specs); default sendOpsAlert (30 min cooldown per key, telegram_outbox audit). */
 export const PLAN_RECOVERY_ALERT = Symbol('PLAN_RECOVERY_ALERT');
@@ -62,6 +64,17 @@ interface Actuation {
   detail?: string;
   decisionId?: string | null;
   retry?: boolean;
+  /** This service's retry number (1..MAX_EXIT_RETRIES). */
+  attempt?: number;
+  /** Tracker quantity the exit was for (the position the failure was about). */
+  qty?: number;
+}
+
+const isConfigRefusal = (detail: unknown) => CONFIG_REFUSALS.some((c) => String(detail ?? '').startsWith(c));
+/** IST midnight (as an instant) of the IST day containing `at`. */
+function istDayStart(at: Date): Date {
+  const d = new Date(at.getTime() + IST_MS);
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) - IST_MS);
 }
 
 const fin = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
@@ -89,28 +102,31 @@ function sessionOpenAt(exchange: string, now: Date): number {
  *  - IN_TRADE whose (non-paper) tracker is CLOSED → APP_EXIT when a live app exit on it exists since the position's
  *    legs opened, else OWNER_EXIT (ownerChange), applied through PlanStore.applyOwner (applyOwnerEvent: WATCHING for a
  *    re-entry, or DONE); the open LIVE/OWNER legs are closed at the tracker's exit price, an OWNER EXIT leg is booked
- *    for an owner exit. OPEN / missing / unreadable tracker → nothing (never act on unknown data);
+ *    for an owner exit (no real exit price → legs left open, no owner leg: never a fake P&L). OPEN / missing /
+ *    unreadable tracker → nothing (never act on unknown data);
  *  - ENTRY_PENDING whose newest plan entry order (signal_orders ENTRY / REENTRY) died without a fill (FAILED /
  *    REJECTED / CANCELLED) → WATCHING. The STATUS event carries `status`, NOT `to`: it is not an exit, so lastExitAt
  *    (and the one-continuation-fire-per-exit guard) does not move and the dead re-entry is not re-fired by it;
  *  - STOOD_ASIDE whose standAside.untilAt has passed (time-only stand-asides included) or whose `until` condition was
- *    met on a closed bar → WATCHING (stand-aside cleared, again no `to`) + a RECOVERY look;
- *  - a WAIT_FOR met while the app was down — on a bar older than the last closed bar, or on the last closed bar once
- *    that bar's own scheduler pass can no longer run — is NEVER acted on: one WAIT_MET_STALE event, the wait cleared in
+ *    met on a closed bar → WATCHING (stand-aside cleared, again no `to`); the scheduler looks at the next close;
+ *  - a WAIT_FOR met on a bar whose scheduler pass (close + PLAN_CRON_OFFSET_MS) ran before THIS process booted — i.e.
+ *    in no process: every bar older than the last closed one, and the last one unless the boot was in time for its
+ *    pass — is NEVER acted on: one WAIT_MET_STALE event, the wait cleared in
  *    the same version-locked write (no later pass can fire it at the stale price), and a WAIT_MET_STALE look on fresh
- *    bars. A wait already marked WAIT_MET (the scheduler acted before the restart) is left alone;
- *  - nextLookAt = the next 15m close;
- *  - TRADE_PLANS=on, live plan, IN_TRADE on an OPEN live tracker in an open venue → a RECOVERY look (its pre-decision
- *    retry re-arms a stop not armed at currentSl).
+ *    bars (the only immediate look at boot). A wait already marked WAIT_MET (the scheduler acted before the restart) is
+ *    left alone;
+ *  - nextLookAt = the next 15m close (IN_TRADE stops are re-armed by the scheduler's next look, not at boot).
  *  Exit retry (any status, terminal included): a live plan whose newest EXIT actuation is FAILED (retry) while its
  *  tracker is still OPEN is handed to PlanActuator again (a SUPREME_EXIT alarm, never a raw order) when its venue is
- *  open, and the outcome is reported on the plan (DONE ends the retry). Skipped when an entry-side leg opened after the
- *  failure (the open tracker then carries a newer position). Also run by every silentCheck, so it survives a boot after
- *  the close.
+ *  open, and the outcome is reported on the plan (DONE ends the retry). Bounded: failures of the venue's current session
+ *  only, one retry per 15m bar, MAX_EXIT_RETRIES then retry:false + one terminal ops alert, configuration refusals
+ *  (EXIT_AUTHORITY_OFF / NO_EXIT_AUTHORITY) never retried. Never onto another position: skipped when the tracker opened
+ *  after the failure, its |qty| differs from the failure's, an entry leg opened after it, or any owner event / OWNER leg
+ *  followed it. Also run by every silentCheck, so it survives a boot after the close.
  *
  * silentCheck(now) — every 5 min, TRADE_PLANS shadow|on, only while NSE or MCX is open:
  *  - a plan in an open venue with no look for > 2 × 15 min (reference: the latest of lastLookAt, createdAt, today's
- *    venue open and this process's boot) → sendOpsAlert('plan-silent:<planId>') once per silence streak (the FAILED
+ *    venue open and this process's boot; plans past validUntil skipped) → sendOpsAlert('plan-silent:<planId>') once per silence streak (the FAILED
  *    agent_instances row marks the streak, so a restart does not re-alert it; the helper's 30 min cooldown on top),
  *    agent_instances FAILED with a SILENT last_error, one STATUS event (cause SILENT_AGENT, no `to`);
  *  - the scheduler heartbeat (agent_instances plan-scheduler/main) older than 35 min while a venue is open and a plan
@@ -203,8 +219,6 @@ export class PlanRecoveryService implements OnApplicationBootstrap, OnModuleDest
       if (r === 'RECONCILED') {
         out.reconciled++;
         plan = await this.repo.byId(first.id);
-      } else if (r === 'OPEN' && this.cfg.mode === 'on' && plan.mode === 'live' && isExchangeOpen(venueOf(plan), now)) {
-        looks.push({ planId: plan.id, why: 'RECOVERY' });
       }
     } else if (plan.status === 'ENTRY_PENDING') {
       const next = await this.releaseDeadEntry(plan, now);
@@ -224,7 +238,6 @@ export class PlanRecoveryService implements OnApplicationBootstrap, OnModuleDest
       if (next) {
         out.reconciled++;
         plan = next;
-        looks.push({ planId: plan.id, why: 'RECOVERY' });
       }
     }
 
@@ -233,8 +246,7 @@ export class PlanRecoveryService implements OnApplicationBootstrap, OnModuleDest
       if (next) {
         out.stale++;
         plan = next;
-        if (!looks.some((l) => l.planId === plan!.id)) looks.push({ planId: plan.id, why: 'WAIT_MET_STALE' });
-        else looks.splice(looks.findIndex((l) => l.planId === plan!.id), 1, { planId: plan.id, why: 'WAIT_MET_STALE' });
+        looks.push({ planId: plan.id, why: 'WAIT_MET_STALE' });
       }
     }
 
@@ -285,14 +297,18 @@ export class PlanRecoveryService implements OnApplicationBootstrap, OnModuleDest
     const change = ownerChange({ ledgerQty: 0, brokerQty: null, trackerStatus: 'CLOSED', appOrderInFlight: false, appExitInFlight });
     if (change.kind !== 'APP_EXIT' && change.kind !== 'OWNER_EXIT') return 'UNKNOWN';
 
-    const price = fin(t.exitPrice) && t.exitPrice > 0 ? t.exitPrice : fin(t.lastLtp) && t.lastLtp > 0 ? t.lastLtp : fin(t.entryPrice) ? t.entryPrice : 0;
+    // No real exit price (exitPrice / lastLtp) → NaN: the transition is still a fact, but no leg is closed and no owner
+    // leg booked at a made-up price (no fake ₹0 P&L); the STATUS event's price is then null.
+    const price = fin(t.exitPrice) && t.exitPrice > 0 ? t.exitPrice : fin(t.lastLtp) && t.lastLtp > 0 ? t.lastLtp : Number.NaN;
     const r = await this.store.applyOwner(plan.id, { kind: change.kind, price }, now);
     if (!r.ok) {
       this.logger.warn(`[trade-plans] recovery: ${change.kind} on ${plan.id} not applied (${r.reason})`);
       return 'UNKNOWN';
     }
     await this.closeLegs(plan, open, price, now);
-    if (change.kind === 'OWNER_EXIT') {
+    if (change.kind === 'OWNER_EXIT' && !fin(price)) {
+      this.logger.warn(`[trade-plans] recovery: ${plan.id} owner exit has no price — owner EXIT leg not booked`);
+    } else if (change.kind === 'OWNER_EXIT') {
       const lotSize = plan.body?.contract?.lotSize ?? 0;
       const qty = lotSize > 0 && plan.lotsOpen > 0 ? plan.lotsOpen * lotSize : Math.abs(Number(t.qty ?? 0));
       try {
@@ -401,7 +417,8 @@ export class PlanRecoveryService implements OnApplicationBootstrap, OnModuleDest
     const r = this.evaluate(w.condition, bars, waitSinceTs(w), plan, now);
     if (!r?.met || !fin(r.metBarTs)) return null;
     const lastClosed = bars[bars.length - 1].ts;
-    const freshForScheduler = r.metBarTs >= lastClosed && now.getTime() < r.metBarTs + BAR_MS + SCHEDULER_PASS_GRACE_MS;
+    const boot = this.bootAt ?? now.getTime();
+    const freshForScheduler = r.metBarTs >= lastClosed && boot <= r.metBarTs + BAR_MS + PLAN_CRON_OFFSET_MS;
     if (freshForScheduler) return null;
     const metBarTs = r.metBarTs;
     const next = await this.locked(plan, (p) => {
@@ -477,25 +494,34 @@ export class PlanRecoveryService implements OnApplicationBootstrap, OnModuleDest
 
   /**
    * Live plans whose newest EXIT actuation is FAILED (retry) while their tracker is OPEN: hand the exit to the actuator
-   * again (venue open only). Returns the plan ids retried.
+   * again. Bounded: only failures of TODAY's session of the plan's venue, venue open now, at most one retry per 15m bar,
+   * at most MAX_EXIT_RETRIES (the look's own retries count too), never a configuration refusal, and never onto a
+   * position that is not the one that failed (tracker opened after the failure, quantity changed, or any owner event /
+   * OWNER leg since). Returns the plan ids retried.
    */
   private async retryFailedExits(now: Date): Promise<Set<string>> {
     const done = new Set<string>();
     if (this.cfg.mode !== 'on' || !this.prisma || !this.actuator) return done;
-    let ids: string[];
+    let rows: Array<{ planId: string; at: Date; payload: unknown }>;
     try {
-      const rows = (await this.prisma.tradePlanEvent.findMany({
-        where: { kind: 'REPORT', at: { gte: new Date(now.getTime() - FAILED_EXIT_LOOKBACK_MS) }, payload: { path: ['actuation', 'effect'], equals: 'EXIT' } },
-        select: { planId: true },
-      })) as Array<{ planId: string }>;
-      ids = [...new Set(rows.map((r) => r.planId))];
+      rows = (await this.prisma.tradePlanEvent.findMany({
+        where: { kind: 'REPORT', at: { gte: istDayStart(now) }, payload: { path: ['actuation', 'effect'], equals: 'EXIT' } },
+        select: { planId: true, at: true, payload: true },
+        orderBy: { at: 'asc' },
+      })) as Array<{ planId: string; at: Date; payload: unknown }>;
     } catch (err) {
       this.logger.warn(`[trade-plans] exit retry: actuation reports unreadable: ${errText(err)}`);
       return done;
     }
-    for (const id of ids) {
+    const byPlan = new Map<string, Array<{ at: Date; a: Actuation | null }>>();
+    for (const r of rows) {
+      const list = byPlan.get(r.planId) ?? [];
+      list.push({ at: new Date(r.at), a: ((r.payload as { actuation?: Actuation } | null)?.actuation ?? null) as Actuation | null });
+      byPlan.set(r.planId, list);
+    }
+    for (const [id, list] of byPlan) {
       try {
-        if (await this.retryExit(id, now)) done.add(id);
+        if (await this.retryExit(id, list, now)) done.add(id);
       } catch (err) {
         this.logger.error(`[trade-plans] exit retry ${id} failed: ${errText(err)}`);
       }
@@ -503,38 +529,70 @@ export class PlanRecoveryService implements OnApplicationBootstrap, OnModuleDest
     return done;
   }
 
-  private async retryExit(planId: string, now: Date): Promise<boolean> {
+  private async retryExit(planId: string, today: Array<{ at: Date; a: Actuation | null }>, now: Date): Promise<boolean> {
+    // The dedicated newest-actuation query decides; today's rows only count the attempts.
     const last = await this.repo.lastActuation(planId, 'EXIT');
     const a = last ? ((last.payload as { actuation?: Actuation }).actuation ?? null) : null;
     if (!last || !a || a.status !== 'FAILED' || a.retry !== true) return false;
+    if (isConfigRefusal(a.detail)) return false;
+    // Once per 15m bar (the look's retry and the 5-min check share the cap).
+    if (Math.floor(last.at.getTime() / BAR_MS) === Math.floor(now.getTime() / BAR_MS)) return false;
+    // Attempts = FAILED reports after the last non-FAILED one, minus the original failure.
+    let failedRun = 0;
+    for (const r of today) failedRun = r.a?.status === 'FAILED' ? failedRun + 1 : 0;
+    const attempts = Math.max(0, failedRun - 1);
+    if (attempts >= MAX_EXIT_RETRIES) return false;
+
     const plan = await this.repo.byId(planId);
     if (!plan || plan.mode !== 'live' || !plan.trackerId || isPaperTracker(plan.trackerId)) return false;
     const venue = plan.body?.contract?.exchange || venueOf(plan);
     if (!isExchangeOpen(venue, now)) return false;
-    const t = (await this.prisma!.tradeTracker.findUnique({ where: { id: plan.trackerId }, select: { status: true } })) as { status: string } | null;
-    if (t?.status !== 'OPEN') return false;
-    // A position opened after the failure is a NEWER one: the failed exit was not about it.
-    const newer = (await this.repo.openLegs(plan.id)).some((l) => l.mode !== 'PAPER' && new Date(l.at).getTime() > last.at.getTime());
-    if (newer) return false;
+    // Only a failure of the venue's CURRENT session.
+    if (last.at.getTime() < sessionOpenAt(venue, now)) return false;
 
+    const t = (await this.prisma!.tradeTracker.findUnique({ where: { id: plan.trackerId }, select: { status: true, qty: true, entryTime: true } })) as {
+      status: string;
+      qty: number | null;
+      entryTime: Date | null;
+    } | null;
+    if (t?.status !== 'OPEN') return false;
+    if (t.entryTime && new Date(t.entryTime).getTime() > last.at.getTime()) return false;
+    const legs = (await this.repo.openLegs(plan.id)).filter((l) => l.mode !== 'PAPER');
+    if (legs.some((l) => new Date(l.at).getTime() > last.at.getTime())) return false;
+    const recorded = fin(a.qty) && a.qty > 0 ? a.qty : legs.reduce((sum, l) => sum + Math.abs(l.qty), 0);
+    if (!(recorded > 0) || Math.abs(Number(t.qty ?? Number.NaN)) !== recorded) return false;
+    const events = await this.repo.events(plan.id, EVENTS_READ).catch(() => null);
+    if (!events || events.some((e) => e.actor === 'owner' && e.at.getTime() > last.at.getTime())) return false;
+    const ownerLeg = await this.prisma!.tradePlanLeg.findFirst({ where: { planId: plan.id, mode: 'OWNER', at: { gt: last.at } }, select: { id: true } });
+    if (ownerLeg) return false;
+
+    const attempt = attempts + 1;
     const decisionId = a.decisionId ?? `recovery:${plan.id}:${Math.floor(now.getTime() / BAR_MS) * BAR_MS}`;
     const res: ActResult = await this.actuator!.act(plan, { kind: 'EXIT' }, { now, reason: 'recovery: the last exit was not handed over', decisionId });
     const failed = res.status === 'FAILED';
-    const act: Actuation = { effect: 'EXIT', status: res.status, detail: res.detail.slice(0, 300), decisionId: a.decisionId ?? null, retry: failed };
+    const exhausted = failed && attempt >= MAX_EXIT_RETRIES;
+    const retry = failed && !exhausted && !isConfigRefusal(res.detail);
+    const act: Actuation = { effect: 'EXIT', status: res.status, detail: res.detail.slice(0, 300), decisionId: a.decisionId ?? null, retry, attempt, qty: recorded };
     try {
       await this.repo.appendEvent({
         planId: plan.id,
         at: now,
         actor: 'code',
         kind: 'REPORT',
-        payload: { text: `EXIT retry (recovery) ${res.status}: ${act.detail}${failed ? ' — retried again' : ''}`, actuation: act as unknown as Record<string, unknown> },
-        barTs: null,
+        payload: { text: `EXIT retry ${attempt}/${MAX_EXIT_RETRIES} (recovery) ${res.status}: ${act.detail}${retry ? ' (retried on the next bar)' : ''}`, actuation: act as unknown as Record<string, unknown> },
+        barTs: Math.floor(now.getTime() / BAR_MS) * BAR_MS,
         version: plan.version,
       });
     } catch (err) {
       this.logger.warn(`[trade-plans] ${plan.id} exit retry report failed: ${errText(err)}`);
     }
-    this.logger.warn(`[trade-plans] exit retry ${plan.id} (${plan.status}): ${res.status} ${res.detail}`);
+    if (exhausted) {
+      await this.send(
+        `plan-exit-retry-exhausted:${plan.id}`,
+        `GrW ALERT: trade plan ${plan.id} (${plan.underlying}) could not hand its EXIT to the exit authority after ${MAX_EXIT_RETRIES} retries (${res.detail.slice(0, 200)}). No more automatic retries; the position is still OPEN, check it by hand. The hard-loss backstop still applies.`,
+      );
+    }
+    this.logger.warn(`[trade-plans] exit retry ${attempt}/${MAX_EXIT_RETRIES} ${plan.id} (${plan.status}): ${res.status} ${res.detail}`);
     return true;
   }
 
@@ -547,7 +605,12 @@ export class PlanRecoveryService implements OnApplicationBootstrap, OnModuleDest
     if (this.checking) return 0;
     this.checking = true;
     try {
-      const plans = (await this.repo.nonTerminal()).filter((p) => isExchangeOpen(venueOf(p), now));
+      const all = await this.repo.nonTerminal();
+      // Prune the per-process streak memory to the plans still alive.
+      const alive = new Set(all.map((p) => p.id));
+      for (const id of [...this.alerted.keys()]) if (!alive.has(id)) this.alerted.delete(id);
+      // A plan past validUntil is the scheduler's to close, not a silent agent.
+      const plans = all.filter((p) => isExchangeOpen(venueOf(p), now) && !(p.validUntil instanceof Date && p.validUntil.getTime() <= now.getTime()));
       let n = 0;
       for (const p of plans) {
         try {
@@ -572,7 +635,10 @@ export class PlanRecoveryService implements OnApplicationBootstrap, OnModuleDest
 
   private async checkPlan(p: TradePlanRow, now: Date): Promise<boolean> {
     const ref = this.silenceRef(p, now);
-    if (now.getTime() - ref <= SILENT_AFTER_MS) return false;
+    if (now.getTime() - ref <= SILENT_AFTER_MS) {
+      this.alerted.delete(p.id);
+      return false;
+    }
     if (this.alerted.get(p.id) === ref) return false;
     // The streak was already reported (perhaps by the previous process): the FAILED marker is newer than its start.
     const inst = await this.repo.instance(PLAN_AGENT_KIND, p.id);

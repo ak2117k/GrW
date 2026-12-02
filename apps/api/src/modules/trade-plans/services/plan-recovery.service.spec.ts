@@ -3,7 +3,7 @@ import { BAR_MS } from '../domain/plan.types';
 import type { PlanEventRow, TradePlanRepository } from '../repositories/trade-plan.repository';
 import { parseTradePlansConfig, type TradePlansConfig } from '../trade-plans.config';
 import { PLAN_AGENT_KIND } from './plan-look.service';
-import { PLAN_SCHEDULER_KIND, PLAN_SCHEDULER_SUBJECT, PlanRecoveryService, SILENT_AFTER_MS } from './plan-recovery.service';
+import { MAX_EXIT_RETRIES, PLAN_CRON_OFFSET_MS, PLAN_SCHEDULER_KIND, PLAN_SCHEDULER_SUBJECT, PlanRecoveryService, SILENT_AFTER_MS } from './plan-recovery.service';
 import { PlanStore } from './plan-store.service';
 
 /** IST wall clock on 2026-12-02 (a Wednesday) → instant. */
@@ -185,7 +185,14 @@ function world(cfg: TradePlansConfig = shadow) {
         reads.push('tradePlanEvent');
         return repo.evs
           .filter((e) => e.kind === 'REPORT' && (e.payload as { actuation?: { effect?: string } }).actuation?.effect === 'EXIT')
-          .map((e) => ({ planId: e.planId }));
+          .sort((a, b) => a.at.getTime() - b.at.getTime())
+          .map((e) => ({ planId: e.planId, at: e.at, payload: e.payload }));
+      }),
+    },
+    tradePlanLeg: {
+      findFirst: jest.fn(async (a: { where: { planId: string; mode: string; at: { gt: Date } } }) => {
+        reads.push('tradePlanLeg');
+        return repo.legs.find((l) => l.planId === a.where.planId && l.mode === a.where.mode && l.at.getTime() > a.where.at.gt.getTime()) ?? null;
       }),
     },
   };
@@ -272,6 +279,18 @@ describe('PlanRecoveryService.recover', () => {
     expect(w.looks.look).toHaveBeenCalledWith('p1', 'WAIT_MET_STALE', now);
   });
 
+  it('boot 30 s after the close, wait met on the last closed bar → stale (its 20 s pass ran in no process)', async () => {
+    const w = world();
+    w.repo.add(plan({ body: body({ waitFor: wait() }) }));
+    w.repo.bars = [bar('12:45', 25860), bar('13:00', 25950)];
+    const now = new Date(ist('13:15').getTime() + 30_000);
+    expect(PLAN_CRON_OFFSET_MS).toBe(20_000);
+    const r = await w.build().recover(now);
+    expect(r.stale).toBe(1);
+    expect(w.repo.plans.get('p1')!.body.waitFor).toBeNull();
+    expect(w.looks.look).toHaveBeenCalledWith('p1', 'WAIT_MET_STALE', now);
+  });
+
   it('a wait the scheduler already acted on (WAIT_MET event for its id) is not touched', async () => {
     const w = world();
     w.repo.add(plan({ body: body({ waitFor: wait() }) }));
@@ -319,6 +338,30 @@ describe('PlanRecoveryService.recover', () => {
     expect(w.repo.plans.get('p1')!.status).toBe('WATCHING');
     expect(w.repo.evs.find((e) => e.kind === 'STATUS')!.payload).toEqual(expect.objectContaining({ cause: 'APP_EXIT' }));
     expect(w.repo.legs.some((l) => l.kind === 'EXIT')).toBe(false);
+    expect(w.prisma.aiExitExecution.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ trackerId: 'tr1', mode: 'live' }) }));
+  });
+
+  it('IN_TRADE live plan on an OPEN tracker in market hours: no boot look (the scheduler looks at the next close)', async () => {
+    const w = world(on);
+    w.repo.add(plan({ status: 'IN_TRADE', trackerId: 'tr1', lotsOpen: 1, mode: 'live' }));
+    w.trackers.set('tr1', { id: 'tr1', status: 'OPEN', exitPrice: null, lastLtp: 130, entryPrice: 120, entryTime: ist('10:00'), qty: 75 });
+    await w.build().recover(ist('13:46'));
+    expect(w.looks.look).not.toHaveBeenCalled();
+    expect(w.repo.plans.get('p1')!.nextLookAt).toEqual(ist('14:00'));
+  });
+
+  it('IN_TRADE tracker closed with no exit price / LTP → WATCHING, but legs stay open and no owner leg (no fake P&L)', async () => {
+    const w = world();
+    w.repo.add(plan({ status: 'IN_TRADE', trackerId: 'tr1', lotsOpen: 1, mode: 'live' }));
+    w.repo.legs.push({
+      id: 'leg1', planId: 'p1', kind: 'ENTRY', mode: 'LIVE', signalOrderId: 'o1', trackerId: 'tr1', exchange: 'NFO', token: '43210',
+      tradingsymbol: 'NIFTY02DEC2526000CE', lots: 1, qty: 75, price: 120, underlyingPrice: 25900, at: ist('10:00'), decidedBy: 'code', closedAt: null,
+    });
+    w.trackers.set('tr1', { id: 'tr1', status: 'CLOSED', exitPrice: null, lastLtp: null, entryPrice: 120, entryTime: ist('10:00'), qty: 75 });
+    await w.build().recover(ist('13:46'));
+    expect(w.repo.plans.get('p1')!.status).toBe('WATCHING');
+    expect(w.repo.legs.find((l) => l.id === 'leg1')!.closedAt).toBeNull();
+    expect(w.repo.legs.some((l) => l.kind === 'EXIT')).toBe(false);
   });
 
   it('IN_TRADE with an OPEN or unreadable tracker is not reconciled', async () => {
@@ -342,6 +385,9 @@ describe('PlanRecoveryService.recover', () => {
     const ev = w.repo.evs.find((e) => e.kind === 'STATUS')!;
     expect(ev.payload).toEqual(expect.objectContaining({ from: 'ENTRY_PENDING', status: 'WATCHING', cause: 'ENTRY_ORDER_REJECTED', orderId: 'o9' }));
     expect(ev.payload).not.toHaveProperty('to');
+    expect(w.prisma.signalOrder.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { planId: 'p1', planIntent: { in: ['ENTRY', 'REENTRY'] } }, orderBy: { createdAt: 'desc' } }),
+    );
   });
 
   it('ENTRY_PENDING with a working (PLACED) order stays pending', async () => {
@@ -353,7 +399,7 @@ describe('PlanRecoveryService.recover', () => {
     expect(w.repo.plans.get('p1')!.status).toBe('ENTRY_PENDING');
   });
 
-  it('STOOD_ASIDE released on untilAt alone (time-only stand-aside) → WATCHING + look', async () => {
+  it('STOOD_ASIDE released on untilAt alone (time-only stand-aside) → WATCHING, no boot look (scheduler looks at the next close)', async () => {
     const w = world();
     w.repo.add(plan({ status: 'STOOD_ASIDE', body: body({ standAside: { until: null, untilAt: ist('13:30').toISOString(), reason: 'event risk' } }) }));
     const now = ist('13:46');
@@ -363,7 +409,8 @@ describe('PlanRecoveryService.recover', () => {
     expect(p.status).toBe('WATCHING');
     expect(p.body.standAside).toBeNull();
     expect(w.repo.evs.find((e) => e.kind === 'STATUS')!.payload).toEqual(expect.objectContaining({ from: 'STOOD_ASIDE', status: 'WATCHING', cause: 'STAND_ASIDE_TIME' }));
-    expect(w.looks.look).toHaveBeenCalledWith('p1', 'RECOVERY', now);
+    expect(w.looks.look).not.toHaveBeenCalled();
+    expect(p.nextLookAt).toEqual(ist('14:00'));
   });
 
   it('STOOD_ASIDE released when its condition was met on a downtime bar', async () => {
@@ -384,57 +431,153 @@ describe('PlanRecoveryService.recover', () => {
     expect(w.repo.plans.get('p1')!.status).toBe('STOOD_ASIDE');
   });
 
-  it('exit retry survives restart: a DONE plan whose newest EXIT actuation FAILED while its tracker is OPEN is handed over again', async () => {
-    const w = world(on);
-    w.repo.add(plan({ status: 'DONE', trackerId: 'tr1', mode: 'live' }));
-    w.repo.evs.push({
-      id: 'e0', planId: 'p1', at: ist('13:10'), actor: 'code', kind: 'REPORT',
-      payload: { text: 'EXIT FAILED', actuation: { effect: 'EXIT', status: 'FAILED', detail: 'EXIT_AUTHORITY_OFF', decisionId: 'd7', retry: true } }, barTs: null, version: 4,
+  /** A live plan with one LIVE leg of 75 opened at 10:00, its tracker OPEN with qty 75. */
+  const exitWorld = (status: TradePlanRow['status'] = 'DONE', cfg: TradePlansConfig = on) => {
+    const w = world(cfg);
+    w.repo.add(plan({ status, trackerId: 'tr1', mode: 'live' }));
+    w.repo.legs.push({
+      id: 'leg1', planId: 'p1', kind: 'ENTRY', mode: 'LIVE', signalOrderId: 'o1', trackerId: 'tr1', exchange: 'NFO', token: '43210',
+      tradingsymbol: 'NIFTY02DEC2526000CE', lots: 1, qty: 75, price: 120, underlyingPrice: 25900, at: ist('10:00'), decidedBy: 'code', closedAt: null,
     });
-    w.trackers.set('tr1', { id: 'tr1', status: 'OPEN', exitPrice: null, lastLtp: 100, entryPrice: 120, entryTime: ist('10:00'), qty: 75 });
+    w.trackers.set('tr1', { id: 'tr1', status: 'OPEN', qty: 75, entryTime: ist('10:00') });
+    return w;
+  };
+  const failure = (w: ReturnType<typeof world>, hm: string, over: Record<string, unknown> = {}, ymd = '2026-12-02') =>
+    w.repo.evs.push({
+      id: `f${w.repo.evs.length + 1}`, planId: 'p1', at: ist(hm, ymd), actor: 'code', kind: 'REPORT',
+      payload: { text: 'EXIT FAILED', actuation: { effect: 'EXIT', status: 'FAILED', detail: 'SUPREME_EXIT alarm failed: db timeout', decisionId: 'd7', retry: true, ...over } },
+      barTs: null, version: 4,
+    });
+
+  it('exit retry survives restart: a DONE plan whose newest EXIT actuation FAILED while its tracker is OPEN is handed over again', async () => {
+    const w = exitWorld();
+    failure(w, '13:10');
     const now = ist('13:46');
     await w.build().recover(now);
     expect(w.actuator.act).toHaveBeenCalledTimes(1);
     expect(w.actuator.act).toHaveBeenCalledWith(expect.objectContaining({ id: 'p1' }), { kind: 'EXIT' }, expect.objectContaining({ now, decisionId: 'd7' }));
     const done = w.repo.evs.filter((e) => e.kind === 'REPORT').at(-1)!;
-    expect(done.payload).toEqual(expect.objectContaining({ actuation: expect.objectContaining({ effect: 'EXIT', status: 'DONE', retry: false }) }));
+    expect(done.payload).toEqual(expect.objectContaining({ actuation: expect.objectContaining({ effect: 'EXIT', status: 'DONE', retry: false, attempt: 1, qty: 75 }) }));
     // The newest actuation is now DONE: a second sweep does nothing.
-    await w.build().recover(now);
+    await w.build().recover(ist('14:10'));
     expect(w.actuator.act).toHaveBeenCalledTimes(1);
+    // The where clause: today's session, the JSON path on the actuation effect.
+    expect(w.prisma.tradePlanEvent.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { kind: 'REPORT', at: { gte: ist('00:00') }, payload: { path: ['actuation', 'effect'], equals: 'EXIT' } },
+      }),
+    );
   });
 
   it('a WATCHING plan with a FAILED exit also gets the retry; a CLOSED tracker or shadow mode does not', async () => {
-    const w = world(on);
-    w.repo.add(plan({ status: 'WATCHING', trackerId: 'tr1', mode: 'live' }));
-    w.repo.add(plan({ id: 'p2', status: 'DONE', trackerId: 'tr2', mode: 'live' }));
-    for (const id of ['p1', 'p2']) {
-      w.repo.evs.push({
-        id: `x${id}`, planId: id, at: ist('13:10'), actor: 'code', kind: 'REPORT',
-        payload: { actuation: { effect: 'EXIT', status: 'FAILED', detail: 'x', decisionId: null, retry: true } }, barTs: null, version: 4,
-      });
-    }
-    w.trackers.set('tr1', { id: 'tr1', status: 'OPEN' });
-    w.trackers.set('tr2', { id: 'tr2', status: 'CLOSED' });
+    const w = exitWorld('WATCHING');
+    failure(w, '13:10');
     await w.build().recover(ist('13:46'));
     expect(w.actuator.act).toHaveBeenCalledTimes(1);
-    expect(w.actuator.act).toHaveBeenCalledWith(expect.objectContaining({ id: 'p1' }), { kind: 'EXIT' }, expect.anything());
 
-    const s = world(shadow);
-    s.repo.add(plan({ status: 'DONE', trackerId: 'tr1', mode: 'live' }));
-    s.repo.evs.push({ id: 'x', planId: 'p1', at: ist('13:10'), actor: 'code', kind: 'REPORT', payload: { actuation: { effect: 'EXIT', status: 'FAILED', retry: true } }, barTs: null, version: 4 });
-    s.trackers.set('tr1', { id: 'tr1', status: 'OPEN' });
+    const c = exitWorld();
+    failure(c, '13:10');
+    c.trackers.set('tr1', { id: 'tr1', status: 'CLOSED', qty: 0, entryTime: ist('10:00') });
+    await c.build().recover(ist('13:46'));
+    expect(c.actuator.act).not.toHaveBeenCalled();
+
+    const s = exitWorld('DONE', shadow);
+    failure(s, '13:10');
     await s.build().recover(ist('13:46'));
     expect(s.actuator.act).not.toHaveBeenCalled();
   });
 
-  it('a FAILED exit is not retried onto a NEWER position (an entry leg opened after the failure)', async () => {
-    const w = world(on);
-    w.repo.add(plan({ status: 'IN_TRADE', trackerId: 'tr1', mode: 'live', lotsOpen: 1 }));
-    w.repo.evs.push({ id: 'x', planId: 'p1', at: ist('11:00'), actor: 'code', kind: 'REPORT', payload: { actuation: { effect: 'EXIT', status: 'FAILED', retry: true } }, barTs: null, version: 4 });
-    w.repo.legs.push({ id: 'leg1', planId: 'p1', kind: 'REENTRY', mode: 'LIVE', signalOrderId: 'o2', trackerId: 'tr1', exchange: 'NFO', token: '1', tradingsymbol: 'X', lots: 1, qty: 75, price: 100, underlyingPrice: 25900, at: ist('12:00'), decidedBy: 'code', closedAt: null });
-    w.trackers.set('tr1', { id: 'tr1', status: 'OPEN' });
-    await w.build().recover(ist('13:46'));
+  it('never onto another position: entry leg after the failure, tracker opened after it, qty changed, owner event or OWNER leg since', async () => {
+    const newerLeg = exitWorld('IN_TRADE');
+    failure(newerLeg, '11:00');
+    newerLeg.repo.legs.push({ ...newerLeg.repo.legs[0], id: 'leg2', kind: 'REENTRY', at: ist('12:00') });
+    newerLeg.trackers.set('tr1', { id: 'tr1', status: 'OPEN', qty: 150, entryTime: ist('10:00') });
+
+    const newerTracker = exitWorld();
+    failure(newerTracker, '11:00');
+    newerTracker.trackers.set('tr1', { id: 'tr1', status: 'OPEN', qty: 75, entryTime: ist('12:00') });
+
+    const qtyChanged = exitWorld();
+    failure(qtyChanged, '11:00');
+    qtyChanged.trackers.set('tr1', { id: 'tr1', status: 'OPEN', qty: 150, entryTime: ist('10:00') });
+
+    const recordedQty = exitWorld();
+    failure(recordedQty, '11:00', { qty: 50 });
+
+    const ownerEvent = exitWorld();
+    failure(ownerEvent, '11:00');
+    ownerEvent.repo.evs.push({ id: 'o', planId: 'p1', at: ist('11:30'), actor: 'owner', kind: 'STATUS', payload: { cause: 'OWNER_ADD' }, barTs: null, version: 5 });
+
+    const ownerLeg = exitWorld();
+    failure(ownerLeg, '11:00');
+    ownerLeg.repo.legs.push({ ...ownerLeg.repo.legs[0], id: 'leg9', kind: 'BOOK', mode: 'OWNER', at: ist('11:30'), closedAt: null });
+
+    for (const w of [newerLeg, newerTracker, qtyChanged, recordedQty, ownerEvent, ownerLeg]) {
+      await w.build().recover(ist('13:46'));
+      expect(w.actuator.act).not.toHaveBeenCalled();
+    }
+    expect(ownerLeg.prisma.tradePlanLeg.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { planId: 'p1', mode: 'OWNER', at: { gt: ist('11:00') } } }));
+  });
+
+  it('only the failure of the current session is retried (yesterday\'s FAILED exit is not)', async () => {
+    const w = exitWorld();
+    failure(w, '15:00', {}, '2026-12-01');
+    w.trackers.set('tr1', { id: 'tr1', status: 'OPEN', qty: 75, entryTime: ist('10:00', '2026-12-01') });
+    w.repo.legs[0].at = ist('10:00', '2026-12-01');
+    await w.build().recover(ist('09:46'));
     expect(w.actuator.act).not.toHaveBeenCalled();
+  });
+
+  it('at most one retry per 15m bar: a failure in the current bar is not retried again (look + 5-min check share it)', async () => {
+    const w = exitWorld();
+    failure(w, '13:40');
+    w.actuator.act.mockResolvedValue({ status: 'FAILED', detail: 'SUPREME_EXIT alarm failed: timeout' } as never);
+    const svc = w.build();
+    await svc.recover(ist('13:44'));
+    expect(w.actuator.act).not.toHaveBeenCalled();
+    await svc.silentCheck(ist('13:46'));
+    expect(w.actuator.act).toHaveBeenCalledTimes(1);
+    await svc.silentCheck(ist('13:51'));
+    await svc.silentCheck(ist('13:56'));
+    expect(w.actuator.act).toHaveBeenCalledTimes(1);
+    expect(w.repo.evs.filter((e) => e.kind === 'REPORT')).toHaveLength(2);
+  });
+
+  it('configuration refusals are never retried', async () => {
+    const w = exitWorld();
+    failure(w, '13:10', { detail: 'EXIT_AUTHORITY_OFF: the trade-agent exit authority is not live' });
+    await w.build().recover(ist('13:46'));
+    const n = exitWorld();
+    failure(n, '13:10', { detail: 'NO_EXIT_AUTHORITY: TRADE_ALARMS is not wired' });
+    await n.build().recover(ist('13:46'));
+    expect(w.actuator.act).not.toHaveBeenCalled();
+    expect(n.actuator.act).not.toHaveBeenCalled();
+
+    // A retry that hits a configuration refusal stops the chain (retry:false).
+    const r = exitWorld();
+    failure(r, '13:10');
+    r.actuator.act.mockResolvedValue({ status: 'FAILED', detail: 'EXIT_AUTHORITY_OFF: the trade-agent exit authority is not live' } as never);
+    await r.build().recover(ist('13:46'));
+    expect(r.repo.evs.at(-1)!.payload).toEqual(expect.objectContaining({ actuation: expect.objectContaining({ status: 'FAILED', retry: false }) }));
+    await r.build().recover(ist('14:16'));
+    expect(r.actuator.act).toHaveBeenCalledTimes(1);
+  });
+
+  it('max 4 retries, then retry:false and ONE terminal ops alert', async () => {
+    const w = exitWorld();
+    failure(w, '10:10');
+    failure(w, '10:40', { attempt: 1 });
+    failure(w, '11:10', { attempt: 2 });
+    failure(w, '11:40', { attempt: 3 });
+    w.actuator.act.mockResolvedValue({ status: 'FAILED', detail: 'SUPREME_EXIT alarm failed: timeout' } as never);
+    await w.build().recover(ist('13:46'));
+    expect(w.actuator.act).toHaveBeenCalledTimes(1);
+    expect(MAX_EXIT_RETRIES).toBe(4);
+    expect(w.repo.evs.at(-1)!.payload).toEqual(expect.objectContaining({ actuation: expect.objectContaining({ attempt: 4, retry: false }) }));
+    expect(w.alerts.map((a) => a.key)).toEqual(['plan-exit-retry-exhausted:p1']);
+    await w.build().recover(ist('14:16'));
+    expect(w.actuator.act).toHaveBeenCalledTimes(1);
+    expect(w.alerts).toHaveLength(1);
   });
 
   it('TRADE_PLANS off → zeros and no reads at all', async () => {
@@ -505,6 +648,15 @@ describe('PlanRecoveryService.silentCheck', () => {
     expect(w.alerts).toHaveLength(2);
   });
 
+  it('a plan past validUntil is not reported silent (the scheduler closes it)', async () => {
+    const w = world();
+    const now = ist('13:46');
+    w.repo.add(plan({ lastLookAt: ist('12:00'), validUntil: ist('13:00') }));
+    schedulerFresh(w, now);
+    expect(await w.build().silentCheck(now)).toBe(0);
+    expect(w.alerts).toHaveLength(0);
+  });
+
   it('20 min since the last look → none', async () => {
     const w = world();
     const now = ist('13:46');
@@ -531,7 +683,7 @@ describe('PlanRecoveryService.silentCheck', () => {
     const w = world();
     const now = ist('20:00');
     w.repo.add(plan({ lastLookAt: ist('15:00') }));
-    w.repo.add(plan({ id: 'p2', underlying: 'CRUDEOIL', lastLookAt: ist('19:00'), body: body({ underlyingRef: { exchange: 'MCX', token: '9', symbol: 'CRUDEOIL' }, contract: null }) }));
+    w.repo.add(plan({ id: 'p2', underlying: 'CRUDEOIL', validUntil: ist('23:30'), lastLookAt: ist('19:00'), body: body({ underlyingRef: { exchange: 'MCX', token: '9', symbol: 'CRUDEOIL' }, contract: null }) }));
     w.repo.instances.set(`${PLAN_SCHEDULER_KIND}|${PLAN_SCHEDULER_SUBJECT}`, { kind: PLAN_SCHEDULER_KIND, subjectId: PLAN_SCHEDULER_SUBJECT, status: 'OK', heartbeatAt: ist('19:59'), lastError: null });
     expect(await w.build().silentCheck(now)).toBe(1);
     expect(w.alerts.map((a) => a.key)).toEqual(['plan-silent:p2']);
@@ -547,7 +699,7 @@ describe('PlanRecoveryService.silentCheck', () => {
   it('scheduler heartbeat 36 min old during MCX hours → plan-scheduler-silent alert', async () => {
     const w = world();
     const now = ist('20:00');
-    w.repo.add(plan({ id: 'p2', underlying: 'CRUDEOIL', lastLookAt: ist('19:50'), body: body({ underlyingRef: { exchange: 'MCX', token: '9', symbol: 'CRUDEOIL' }, contract: null }) }));
+    w.repo.add(plan({ id: 'p2', underlying: 'CRUDEOIL', validUntil: ist('23:30'), lastLookAt: ist('19:50'), body: body({ underlyingRef: { exchange: 'MCX', token: '9', symbol: 'CRUDEOIL' }, contract: null }) }));
     w.repo.instances.set(`${PLAN_SCHEDULER_KIND}|${PLAN_SCHEDULER_SUBJECT}`, { kind: PLAN_SCHEDULER_KIND, subjectId: PLAN_SCHEDULER_SUBJECT, status: 'OK', heartbeatAt: new Date(now.getTime() - 36 * 60_000), lastError: null });
     await w.build().silentCheck(now);
     expect(w.alerts.map((a) => a.key)).toEqual(['plan-scheduler-silent']);
@@ -556,7 +708,7 @@ describe('PlanRecoveryService.silentCheck', () => {
   it('scheduler heartbeat 30 min old → no scheduler alert', async () => {
     const w = world();
     const now = ist('20:00');
-    w.repo.add(plan({ id: 'p2', underlying: 'CRUDEOIL', lastLookAt: ist('19:50'), body: body({ underlyingRef: { exchange: 'MCX', token: '9', symbol: 'CRUDEOIL' }, contract: null }) }));
+    w.repo.add(plan({ id: 'p2', underlying: 'CRUDEOIL', validUntil: ist('23:30'), lastLookAt: ist('19:50'), body: body({ underlyingRef: { exchange: 'MCX', token: '9', symbol: 'CRUDEOIL' }, contract: null }) }));
     w.repo.instances.set(`${PLAN_SCHEDULER_KIND}|${PLAN_SCHEDULER_SUBJECT}`, { kind: PLAN_SCHEDULER_KIND, subjectId: PLAN_SCHEDULER_SUBJECT, status: 'OK', heartbeatAt: new Date(now.getTime() - 30 * 60_000), lastError: null });
     await w.build().silentCheck(now);
     expect(w.alerts).toHaveLength(0);

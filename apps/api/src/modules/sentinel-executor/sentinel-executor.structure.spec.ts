@@ -136,6 +136,50 @@ describe('manual exits stay out of the AI corpus (owner Exit button)', () => {
   const GRADING_READERS = ['self-review/decisions/decision-sources.repository.ts'];
   const GRADING_LABEL_ONLY = ['self-review/decisions/ledger.ts', 'self-review/decisions/decision-grading.service.ts'];
 
+  /*
+   * READ-ONLY readers (supreme-trader M1/M2, 2026-12-02). None writes the table and none feeds a corpus:
+   *  - ops-manager/contracts/trading.ts: health probes COUNT DAILY_CAP skips and PLACED > 24 h rows (raw SELECT
+   *    count only) to alert the owner; it never reads a verdict / price and never writes.
+   *  - trade-plans/services/plan-adoption.service.ts: "who closed the position" — an app exit in flight / done on a
+   *    planned tracker means APP_EXIT, else OWNER_EXIT. It excludes the owner's Exit button (MANUAL_VERDICT_PREFIX
+   *    'man_') so a manual exit is never counted as the app's decision.
+   *  - trade-plans/services/plan-recovery.service.ts: boot recovery reads the same exit statuses to settle a plan
+   *    whose exit ran while the process was down (reads only; its man_ handling is owned by the plan-recovery fix).
+   */
+  const READ_ONLY_READERS = [
+    'ops-manager/contracts/trading.ts',
+    'trade-plans/services/plan-adoption.service.ts',
+    'trade-plans/services/plan-recovery.service.ts',
+  ];
+
+  /*
+   * SANCTIONED REPAIR WRITER (ops manager level B, 2026-11-29): `mark-stuck-exit-execution` moves a provably stuck
+   * row (PLACED > 24 h, broker order COMPLETE, tracker CLOSED) to FILLED with reason OPS_RECONCILED. Its ONLY write
+   * is that one guarded updateMany (re-checks status PLACED) — never create / upsert / delete, never a raw write.
+   */
+  const REPAIR_WRITERS = ['ops-manager/repairs/mark-stuck.ts'];
+
+  it('the read-only readers never write ai_exit_executions', () => {
+    for (const rel of READ_ONLY_READERS) {
+      const src = code(join(MODULES, rel));
+      expect(src).toMatch(/aiExitExecution|ai_exit_executions/);
+      expect(src).not.toMatch(/aiExitExecution\s*\.\s*(create|createMany|update|updateMany|upsert|delete|deleteMany)\(/);
+      expect(src).not.toMatch(/\b(INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+"?ai_exit_executions/i);
+    }
+  });
+
+  it('the sanctioned repair writer only marks PLACED → FILLED (OPS_RECONCILED) through one guarded updateMany', () => {
+    for (const rel of REPAIR_WRITERS) {
+      const src = code(join(MODULES, rel));
+      expect(src).not.toMatch(/aiExitExecution\s*\.\s*(create|createMany|update|upsert|delete|deleteMany)\(/);
+      expect(src).not.toMatch(/\b(INSERT|UPDATE|DELETE)\b|\$executeRaw/);
+      const writes = src.match(/aiExitExecution\.updateMany\(\{[\s\S]*?\}\);/g) ?? [];
+      expect(writes).toHaveLength(1);
+      expect(writes[0]).toMatch(/where: \{[^}]*status: 'PLACED'/);
+      expect(writes[0]).toContain(`data: { status: 'FILLED', reason: 'OPS_RECONCILED' }`);
+    }
+  });
+
   it('the grading reader stays read-only and never grades a manual exit', () => {
     for (const rel of GRADING_READERS) {
       const src = code(join(MODULES, rel));
@@ -160,7 +204,7 @@ describe('manual exits stay out of the AI corpus (owner Exit button)', () => {
   it('only sentinel-executor reads ai_exit_executions — no corpus writer can mistake a manual exit for an AI decision', () => {
     const offenders = all()
       .filter((f) => !f.includes(`${join('modules', 'sentinel-executor')}`))
-      .filter((f) => ![...SANCTIONED_READERS, ...AUDIT_READERS, ...GRADING_READERS, ...GRADING_LABEL_ONLY].includes(relative(MODULES, f).replace(/\\/g, '/')))
+      .filter((f) => ![...SANCTIONED_READERS, ...AUDIT_READERS, ...GRADING_READERS, ...GRADING_LABEL_ONLY, ...READ_ONLY_READERS, ...REPAIR_WRITERS].includes(relative(MODULES, f).replace(/\\/g, '/')))
       .filter((f) => /aiExitExecution|ai_exit_executions/.test(code(f)))
       .map((f) => relative(MODULES, f).replace(/\\/g, '/'));
     expect(offenders).toEqual([]);
@@ -183,9 +227,29 @@ describe('manual exits stay out of the AI corpus (owner Exit button)', () => {
 describe('price triggers stay inside the executor (price-triggers plan, Review Focus 7)', () => {
   const all = () => files(MODULES).filter((f) => !f.endsWith('.spec.ts'));
 
+  /*
+   * READ-ONLY trigger readers (supreme-trader M1): the trade plans check the stop is ARMED, never arm / move it (arming
+   * goes through the executor's own path):
+   *  - trade-plans/services/plan-look.service.ts: the look's ARM_SL retry reads the tracker's newest ARMED UNDERLYING
+   *    trigger to see whether the plan's stop is already covered.
+   *  - trade-plans/services/plan-add.service.ts: a live ADD requires that same ARMED trigger at / tighter than the
+   *    plan's SL (final-fix item 3, SL_NOT_ARMED).
+   */
+  const TRIGGER_READERS = ['trade-plans/services/plan-look.service.ts', 'trade-plans/services/plan-add.service.ts'];
+
+  it('the trade-plan trigger readers never write sentinel_exit_triggers', () => {
+    for (const rel of TRIGGER_READERS) {
+      const src = code(join(MODULES, rel));
+      expect(src).toMatch(/sentinelExitTrigger\.findFirst\(/);
+      expect(src).not.toMatch(/sentinelExitTrigger\s*\.\s*(create|createMany|update|updateMany|upsert|delete|deleteMany)\(/);
+      expect(src).not.toMatch(/\b(INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+"?sentinel_exit_triggers/i);
+    }
+  });
+
   it('only sentinel-executor names sentinel_exit_triggers — trade-sentinel never reads or writes it', () => {
     const offenders = all()
       .filter((f) => !f.includes(join('modules', 'sentinel-executor')))
+      .filter((f) => !TRIGGER_READERS.includes(relative(MODULES, f).replace(/\\/g, '/')))
       .filter((f) => /sentinelExitTrigger|sentinel_exit_triggers/.test(code(f)))
       .map((f) => relative(MODULES, f).replace(/\\/g, '/'));
     expect(offenders).toEqual([]);

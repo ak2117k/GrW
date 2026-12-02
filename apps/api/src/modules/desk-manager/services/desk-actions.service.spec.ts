@@ -672,6 +672,18 @@ describe('DISPATCH_PLAN and plan-owned trades (M1 Task 15)', () => {
     expect(t.exits.exit).not.toHaveBeenCalled();
   });
 
+  it('BRIEF on a plan-owned tracker: REFUSED PLAN_OWNS like TIGHTEN, no brief written; not owned → unchanged path', async () => {
+    const owned = setup({ authority: true, planDesk: port({ owns: true }) });
+    const brief: ManagerDecision = { action: 'BRIEF', trackerId: 'trk-1', text: 'Plan: hold for 26080 while 15m closes stay above 25980.', reason: 'trade brief', evidence: [] };
+    const r = await owned.svc.execute(brief, owned.ctx());
+    expect(r.status).toBe('REFUSED');
+    expect(r.detail).toMatch(/^PLAN_OWNS: plan .+ owns this trade$/);
+    expect(owned.briefs.write).not.toHaveBeenCalled();
+    const free = setup({ authority: true, planDesk: port({ owns: false }) });
+    expect((await free.svc.execute(brief, free.ctx())).status).toBe('DONE');
+    expect(free.briefs.write).toHaveBeenCalledTimes(1);
+  });
+
   it('TIGHTEN when ownsTracker false: unchanged path', async () => {
     const p = port({ owns: false });
     const t = setup({ planDesk: p });

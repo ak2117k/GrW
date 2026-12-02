@@ -279,7 +279,7 @@ export class DeskActionsService implements DeskActionsPort {
 
   /**
    * M1 Task 15, one decider per trade: a tracker a plan owns (TRADE_PLANS=on, live plan) is read-only to the desk's
-   * EXIT / BOOK / TIGHTEN — the plan decides its exits. The hard-loss backstop and the kill switch are not desk actions
+   * EXIT / BOOK / TIGHTEN / BRIEF — the plan decides its exits. The hard-loss backstop and the kill switch are not desk actions
    * and stay above everyone. Plans disabled → no ownership read at all (no I/O). A failed ownership read keeps the
    * legacy protective path (fail open on exits, as target-watch does).
    */
@@ -317,6 +317,9 @@ export class DeskActionsService implements DeskActionsPort {
   private async brief(d: Extract<ManagerDecision, { action: 'BRIEF' }>, ctx: ActionContext): Promise<ActionResult> {
     if (ctx.cfg.mode === 'off') return refused('mode off');
     if (!authorityLive(this.authority)) return refused('trade agent authority is off: briefs are not used');
+    // One decider per trade: a plan-owned tracker's brief is the plan's, refused like TIGHTEN (no I/O with plans off).
+    const owned = await this.planOwns(d.trackerId, ctx);
+    if (owned) return owned;
     if (ctx.cfg.mode !== 'live') return { status: 'RECORDED', detail: `shadow: brief for ${d.trackerId} recorded only` };
     if (!this.briefs) return failed('trade briefs not wired');
     const owner = ctx.cfg.ownerUserId;

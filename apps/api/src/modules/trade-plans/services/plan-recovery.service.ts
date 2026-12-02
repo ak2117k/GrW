@@ -17,7 +17,8 @@ import { parseTradePlansConfig, type TradePlansConfig } from '../trade-plans.con
 import { TRADE_PLANS_CONFIG, type LookReason } from '../trade-plans.tokens';
 import { parseSignalTraderConfig } from '../../signal-trader/domain/signal-trader.config';
 import { PlanActuator, type ActResult } from './plan-actuator.service';
-import { sweepPendingAdds, type PendingAddSweepDeps } from './plan-add.service';
+import { OwnerBrokerSessionProvider } from '../../sentinel-executor/services/owner-broker-session.provider';
+import { ownerOrderBookReader, sweepPendingAdds, type PendingAddSweepDeps } from './plan-add.service';
 import { PLAN_AGENT_KIND, PlanLookService } from './plan-look.service';
 import { releaseDeadEntry } from './plan-entry-release';
 import { PlanStore } from './plan-store.service';
@@ -170,6 +171,8 @@ export class PlanRecoveryService implements OnApplicationBootstrap, OnModuleDest
     @Optional() @Inject(PlanLookService) private readonly looks?: Pick<PlanLookService, 'look'> | null,
     @Optional() @Inject(PlanActuator) private readonly actuator?: Pick<PlanActuator, 'act'> | null,
     @Optional() @Inject(PLAN_RECOVERY_ALERT) alert?: PlanRecoveryAlert | null,
+    // The owner's borrowed broker session: the CLAIMED-orphan sweep reads the order book through it.
+    @Optional() @Inject(OwnerBrokerSessionProvider) private readonly sessions?: Pick<OwnerBrokerSessionProvider, 'withOwnerSession'> | null,
   ) {
     // No config wired → env-less defaults: TRADE_PLANS off, nothing runs.
     this.cfg = cfg ?? parseTradePlansConfig({});
@@ -220,6 +223,7 @@ export class PlanRecoveryService implements OnApplicationBootstrap, OnModuleDest
               prisma: this.prisma as unknown as PendingAddSweepDeps['prisma'],
               fillWaitSec: parseSignalTraderConfig(process.env).fillWaitSec,
               alert: (k, t) => this.send(k, t),
+              orderBook: this.sessions ? ownerOrderBookReader(this.sessions) : undefined,
               log: (m) => this.logger.log(m),
             },
             await this.repo.nonTerminal(),

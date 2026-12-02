@@ -816,3 +816,24 @@ describe('PlanRecoveryService — final fix 2 (B3, B7, minors)', () => {
     expect(w.alerts.filter((a) => a.key === 'plan-scheduler-error')).toHaveLength(2);
   });
 });
+
+describe('PlanRecoveryService — the CLAIMED-orphan sweep gets the owner order-book reader', () => {
+  it('sweepPendingAdds receives orderBook = ownerOrderBookReader(sessions)', async () => {
+    const addSvc = jest.requireActual('./plan-add.service') as typeof import('./plan-add.service');
+    const spy = jest.spyOn(addSvc, 'sweepPendingAdds').mockResolvedValue(undefined as never);
+    try {
+      const w = world();
+      const sessions = { withOwnerSession: jest.fn(async () => []) };
+      const store = new PlanStore(w.repo as unknown as TradePlanRepository, shadow);
+      const svc = new PlanRecoveryService(w.repo as unknown as TradePlanRepository, store, shadow, w.prisma as never, w.looks, w.actuator, w.alert, sessions as never);
+      await svc.recover(ist('13:46'));
+      expect(spy).toHaveBeenCalledTimes(1);
+      const deps = spy.mock.calls[0][0] as { orderBook?: (u: string) => Promise<unknown> };
+      expect(typeof deps.orderBook).toBe('function');
+      await deps.orderBook!('u1');
+      expect(sessions.withOwnerSession).toHaveBeenCalledWith('u1', expect.any(Function));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});

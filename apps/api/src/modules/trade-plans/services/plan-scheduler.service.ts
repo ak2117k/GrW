@@ -28,7 +28,8 @@ import {
 } from '../trade-plans.tokens';
 import { parseSignalTraderConfig } from '../../signal-trader/domain/signal-trader.config';
 import { PlanActuator, type ActResult } from './plan-actuator.service';
-import { pendingAddAlert, sweepPendingAdds, type PendingAddSweepDeps } from './plan-add.service';
+import { OwnerBrokerSessionProvider } from '../../sentinel-executor/services/owner-broker-session.provider';
+import { ownerOrderBookReader, pendingAddAlert, sweepPendingAdds, type PendingAddSweepDeps } from './plan-add.service';
 import { releaseDeadEntry } from './plan-entry-release';
 import { PlanLookService } from './plan-look.service';
 import { PLAN_SCHEDULER_KIND, PLAN_SCHEDULER_SUBJECT } from './plan-recovery.service';
@@ -137,6 +138,8 @@ export class PlanSchedulerService implements OnModuleDestroy {
     @Optional() @Inject(CronLeaseService) private readonly lease?: CronLeaseService | null,
     @Optional() @Inject(PrismaService) private readonly prisma?: PrismaService | null,
     @Optional() @Inject(PLAN_SCHEDULER_CLOCK) clock?: (() => number) | null,
+    // The owner's borrowed broker session: the CLAIMED-orphan sweep reads the order book through it.
+    @Optional() @Inject(OwnerBrokerSessionProvider) private readonly sessions?: Pick<OwnerBrokerSessionProvider, 'withOwnerSession'> | null,
   ) {
     // No config wired → env-less defaults: TRADE_PLANS off, nothing runs.
     this.cfg = cfg ?? parseTradePlansConfig({});
@@ -825,6 +828,7 @@ export class PlanSchedulerService implements OnModuleDestroy {
           fillWaitSec: parseSignalTraderConfig(process.env).fillWaitSec,
           alert: pendingAddAlert,
           alerted: this.addAlerted,
+          orderBook: this.sessions ? ownerOrderBookReader(this.sessions) : undefined,
           log: (m) => this.logger.log(m),
         },
         plans,

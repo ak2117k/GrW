@@ -728,3 +728,25 @@ describe('PlanSchedulerService', () => {
     expect(repo.plans.get(p.id)!.status).toBe('WATCHING');
   });
 });
+
+describe('PlanSchedulerService — the CLAIMED-orphan sweep gets the owner order-book reader', () => {
+  it('sweepPendingAdds receives orderBook = ownerOrderBookReader(sessions) (reads through the borrowed session)', async () => {
+    const addSvc = jest.requireActual('./plan-add.service') as typeof import('./plan-add.service');
+    const spy = jest.spyOn(addSvc, 'sweepPendingAdds').mockResolvedValue(undefined as never);
+    try {
+      const repo = new FakeRepo();
+      const store = new PlanStore(repo as unknown as TradePlanRepository, shadow);
+      const book = [{ orderid: 'b1' }];
+      const sessions = { withOwnerSession: jest.fn(async (_u: string, f: (s: { getOrderBookEnvelope: () => Promise<unknown> }) => Promise<unknown>) => f({ getOrderBookEnvelope: async () => ({ status: true, data: book }) })) };
+      const svc = new PlanSchedulerService(repo as unknown as TradePlanRepository, store, shadow, null, null, null, null, null, {} as never, () => 1, sessions as never);
+      await svc.pass(ist('11:00:20'));
+      expect(spy).toHaveBeenCalledTimes(1);
+      const deps = spy.mock.calls[0][0] as { orderBook?: (u: string) => Promise<unknown> };
+      expect(typeof deps.orderBook).toBe('function');
+      await deps.orderBook!('u1');
+      expect(sessions.withOwnerSession).toHaveBeenCalledWith('u1', expect.any(Function));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});

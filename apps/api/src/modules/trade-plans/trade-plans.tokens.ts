@@ -6,6 +6,7 @@ import type {
   OrderIntent,
   PlanContract,
   PlanDeskBlock,
+  PlanDirection,
   PlanGateFacts,
 } from './domain/plan.types';
 
@@ -58,7 +59,8 @@ export interface PlanDeskPort {
 export const PLAN_OWNERSHIP = Symbol('PLAN_OWNERSHIP');
 export interface PlanOwnershipPort {
   ownsTracker(trackerId: string): Promise<boolean>;
-  ownsReentry(x: { userId: string; underlying: string; trackerId: string | null }): Promise<boolean>;
+  /** `direction` = the exited position's UNDERLYING direction (bought CE = LONG); absent → no WATCHING-plan match. */
+  ownsReentry(x: { userId: string; underlying: string; trackerId: string | null; direction?: PlanDirection | null }): Promise<boolean>;
 }
 
 export const PLAN_REENTRY = Symbol('PLAN_REENTRY');

@@ -199,7 +199,8 @@ describe('ReentryWatchService', () => {
       expect(owned.length).toBeGreaterThanOrEqual(1);
       for (const r of owned) expect(r).toMatchObject({ action: 'SKIP', opened: null });
       expect(owned.every((r) => !r.live)).toBe(true);
-      expect(ownership.ownsReentry).toHaveBeenCalledWith({ userId: 'owner', underlying: 'NIFTY', trackerId: 'tr-nifty' });
+      // M1 Task 27 carry (T20): the exited position's underlying direction (bought CE = LONG) — else a WATCHING plan never owns.
+      expect(ownership.ownsReentry).toHaveBeenCalledWith({ userId: 'owner', underlying: 'NIFTY', trackerId: 'tr-nifty', direction: 'LONG' });
       expect(h.judge.judge).not.toHaveBeenCalled();
       expect(h.signalLive).not.toHaveBeenCalled();
       expect(h.executor.place).not.toHaveBeenCalled();
@@ -219,10 +220,20 @@ describe('ReentryWatchService', () => {
       const h = makeOwned({ ownership });
       const results = await sessionResults(h.svc, '10:03', '13:00');
       expect(results.some((r) => r.action === 'SKIP' && r.note?.includes('PLAN_OWNS_REENTRY'))).toBe(true);
-      expect(ownership.ownsReentry).toHaveBeenCalledWith({ userId: 'owner', underlying: 'NIFTY', trackerId: null });
+      expect(ownership.ownsReentry).toHaveBeenCalledWith({ userId: 'owner', underlying: 'NIFTY', trackerId: null, direction: 'LONG' });
       expect(h.judge.judge).not.toHaveBeenCalled();
       expect(h.paper.open).not.toHaveBeenCalled();
       expect(h.signalLive).not.toHaveBeenCalled();
+    });
+
+    it('asks with the exited position direction: bought PE / sold CE = SHORT, sold PE = LONG (M1 Task 27 carry)', async () => {
+      type Asker = { planOwnership: (x: ExitedPosition, key: string, at: Date) => Promise<unknown> };
+      for (const [kind, side, want] of [['CE', 'BUY', 'LONG'], ['PE', 'BUY', 'SHORT'], ['CE', 'SELL', 'SHORT'], ['PE', 'SELL', 'LONG']] as const) {
+        const ownership = owning(false);
+        const h = makeOwned({ ownership });
+        await (h.svc as unknown as Asker).planOwnership({ ...niftyExit, kind, side }, 'k', new Date(istTs(DAY, '10:05')));
+        expect(ownership.ownsReentry).toHaveBeenCalledWith(expect.objectContaining({ underlying: 'NIFTY', direction: want }));
+      }
     });
 
     it('the port throws ⇒ SKIP PLAN_OWNERSHIP_UNKNOWN: no entry of any kind, never two deciders', async () => {

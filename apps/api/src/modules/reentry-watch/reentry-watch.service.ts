@@ -414,6 +414,9 @@ export class ReentryWatchService {
         underlying: x.underlying,
         // Only a real tracker id; a paper trade (trades row) is matched by its underlying.
         trackerId: x.refTable === 'trade_trackers' ? x.refId : null,
+        // M1 Task 27 (T20 carry): the exited position's UNDERLYING direction (bought CE = LONG). Without it a WATCHING
+        // plan on the continuation side never owns the re-entry (PlanDeskProvider.ownsReentry matches on it).
+        direction: directionOf(x.kind, x.side) === 'BULLISH' ? 'LONG' : 'SHORT',
       });
       return owns === true ? PLAN_OWNS_REENTRY : null;
     } catch (e) {

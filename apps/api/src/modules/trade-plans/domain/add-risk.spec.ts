@@ -51,14 +51,57 @@ describe('addRisk', () => {
     expect(r.worstCaseRupeesAfter).toBeGreaterThan(r.firstLotRiskRupees);
   });
 
-  it('no original SL → the first-lot risk is one lot at the current SL distance (the order gate rule)', () => {
+  it('null original SL and no real first-lot risk → the cap is UNKNOWN (NaN), never the new lot’s own risk', () => {
     const r = addRisk({ direction: 'LONG', legs: [leg(25850)], currentSl: 25860, originalSl: null, newLot: newLot(25900), valueFactor: 1 });
-    expect(r.firstLotRiskRupees).toBe(r.worstCaseRupeesAfter);
+    expect(Number.isFinite(r.firstLotRiskRupees)).toBe(false);
+    expect(Number.isFinite(r.worstCaseRupeesAfter)).toBe(true);
   });
 
-  it('unknown delta → 1 (conservative: the premium moves at most as much as the underlying); value factor applies', () => {
+  it('an original SL not on the risk side of the first entry → cap unknown (NaN)', () => {
+    const r = addRisk({ direction: 'LONG', legs: [leg(25850)], currentSl: 25860, originalSl: 25860, newLot: newLot(25900), valueFactor: 1 });
+    expect(Number.isFinite(r.firstLotRiskRupees)).toBe(false);
+  });
+
+  it('the first lot’s REAL ₹ risk (its order) wins over the original-SL estimate', () => {
+    const r = addRisk({ direction: 'LONG', legs: [leg(25850)], currentSl: 25860, originalSl: 25800, firstLotRiskRupees: 1200, newLot: newLot(25900), valueFactor: 1 });
+    expect(r.firstLotRiskRupees).toBe(1200);
+    // new lot 40 × 0.5 × 75 = 1,500 > 1,200
+    expect(r.worstCaseRupeesAfter).toBeGreaterThan(r.firstLotRiskRupees);
+  });
+
+  it('delta null → 1 (the largest linear per-point loss); the MCX value factor multiplies every ₹ figure', () => {
     const r = addRisk({ direction: 'LONG', legs: [leg(25850)], currentSl: 25850, originalSl: 25800, newLot: newLot(25880, null), valueFactor: 2 });
     expect(r.worstCaseRupeesAfter).toBe(30 * 75 * 2);
+    expect(r.firstLotRiskRupees).toBe(50 * 75 * 2);
+    // GOLDM-style: 1 lot = 1 unit, factor 10 (₹ per point per unit) — 300 pts × delta 0.5 × 10
+    const mcx = addRisk({ direction: 'LONG', legs: [{ lots: 1, qty: 1, underlyingEntry: 120000, premiumEntry: 900 }], currentSl: 120000, originalSl: 119600, newLot: { qty: 1, underlyingEntry: 120300, premiumEntry: 1050, delta: 0.5 }, valueFactor: 10 });
+    expect(mcx.worstCaseRupeesAfter).toBe(1500);
+    expect(mcx.firstLotRiskRupees).toBe(2000);
+  });
+
+  it('premium terms: risk-free only when the price at the SL is at/above the open lots’ premium entry (long premium)', () => {
+    // LTP 140 now at 25,900; at SL 25,860 → 140 − 0.5 × 40 = 120 ≥ entry 110 → risk-free in premium too.
+    const ok = addRisk({ direction: 'LONG', premiumSide: 1, legs: [leg(25850)], currentSl: 25860, originalSl: 25800, newLot: newLot(25900), valueFactor: 1 });
+    expect(ok.premiumAtSl).toBe(120);
+    expect(ok.avgEntryPremium).toBe(110);
+    expect(ok.premiumSlAtOrBeyondEntry).toBe(true);
+    // Premium decayed: LTP 125 → at SL 105 < 110 — the underlying rule holds but the premium one does not.
+    const decayed = addRisk({ direction: 'LONG', premiumSide: 1, legs: [leg(25850)], currentSl: 25860, originalSl: 25800, newLot: { ...newLot(25900), premiumEntry: 125 }, valueFactor: 1 });
+    expect(decayed.slAtOrBeyondEntry).toBe(true);
+    expect(decayed.premiumSlAtOrBeyondEntry).toBe(false);
+    // No premium side given → unknown → false.
+    expect(addRisk({ direction: 'LONG', legs: [leg(25850)], currentSl: 25860, newLot: newLot(25900), valueFactor: 1 }).premiumSlAtOrBeyondEntry).toBe(false);
+  });
+
+  it('SHORT future (short premium): the price at the SL must be at/below the entry', () => {
+    const fut = (u: number) => ({ lots: 1, qty: 75, underlyingEntry: u, premiumEntry: u + 50 });
+    // Sold at 25,900 (underlying 25,850); now 25,770 / fut 25,820; SL 25,840 → fut at SL 25,820 + 70 = 25,890 ≤ 25,900.
+    const r = addRisk({ direction: 'SHORT', premiumSide: -1, legs: [fut(25850)], currentSl: 25840, originalSl: 25880, newLot: { qty: 75, underlyingEntry: 25770, premiumEntry: 25820, delta: 1 }, valueFactor: 1 });
+    expect(r.slAtOrBeyondEntry).toBe(true);
+    expect(r.premiumAtSl).toBe(25890);
+    expect(r.premiumSlAtOrBeyondEntry).toBe(true);
+    expect(r.openLotsLossRupees).toBe(-10 * 75);
+    expect(r.worstCaseRupeesAfter).toBe(70 * 75);
   });
 
   it('unknown inputs fail closed: no legs / a leg without an underlying entry / no SL → not at entry, NaN ₹', () => {

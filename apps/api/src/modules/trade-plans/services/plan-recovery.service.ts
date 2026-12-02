@@ -14,7 +14,9 @@ import { evaluateWait } from '../domain/wait-for';
 import { TradePlanRepository, type PlanEventRow, type PlanLegRow } from '../repositories/trade-plan.repository';
 import { parseTradePlansConfig, type TradePlansConfig } from '../trade-plans.config';
 import { TRADE_PLANS_CONFIG, type LookReason } from '../trade-plans.tokens';
+import { parseSignalTraderConfig } from '../../signal-trader/domain/signal-trader.config';
 import { PlanActuator, type ActResult } from './plan-actuator.service';
+import { sweepPendingAdds, type PendingAddSweepDeps } from './plan-add.service';
 import { PLAN_AGENT_KIND, PlanLookService } from './plan-look.service';
 import { releaseDeadEntry } from './plan-entry-release';
 import { PlanStore } from './plan-store.service';
@@ -197,6 +199,24 @@ export class PlanRecoveryService implements OnApplicationBootstrap, OnModuleDest
           await this.recoverPlan(p, now, out, looks);
         } catch (err) {
           this.logger.error(`[trade-plans] recovery of ${p.id} failed: ${errText(err)}`);
+        }
+      }
+      // Task 30: a pending ADD whose in-memory order hooks died with the old process is settled from the order rows.
+      if (this.prisma) {
+        try {
+          await sweepPendingAdds(
+            {
+              store: this.store,
+              prisma: this.prisma as unknown as PendingAddSweepDeps['prisma'],
+              fillWaitSec: parseSignalTraderConfig(process.env).fillWaitSec,
+              alert: (k, t) => this.send(k, t),
+              log: (m) => this.logger.log(m),
+            },
+            await this.repo.nonTerminal(),
+            now,
+          );
+        } catch (err) {
+          this.logger.warn(`[trade-plans] recovery: pending ADD sweep failed: ${errText(err)}`);
         }
       }
       const retried = await this.retryFailedExits(now);

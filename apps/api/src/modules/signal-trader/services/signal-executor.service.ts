@@ -53,6 +53,13 @@ export interface PlaceInput {
    */
   onRejected?: (reason: string) => Promise<unknown> | void;
   /**
+   * M1 Task 30: called once when the order ended with NO fill and was not rejected — CANCELLED (the fill wait ran out),
+   * or still unresolved 10 min after the wait (marked UNCERTAIN). Separate from onRejected, whose legacy meaning (the
+   * funds → PAPER fallback) is unchanged. In memory only: a restart's resume() has no hooks (the plan sweep covers that).
+   * A throw is logged, never propagated.
+   */
+  onUnfilled?: (reason: string) => Promise<unknown> | void;
+  /**
    * Re-entry watch LIVE mode (2026-11-23, §6a.8): who places the order. Absent (every signal-trader call) = the
    * claim is exactly as before. 'reentry' stores source + the watch key on the claimed signal_orders row (the
    * ordertag keeps the signal executor's 20-char form) so the re-entry caps count it while it is in flight.
@@ -261,7 +268,16 @@ export class SignalExecutorService {
   }
 
   /** Read our order from the book until it fills, dies, or the wait ends (then cancel it). */
-  async followUp(rowId: string, brokerOrderId: string, tag: string, i: FillInput & Pick<PlaceInput, 'fillWaitSec' | 'onRejected'>): Promise<void> {
+  private async notifyUnfilled(i: Pick<PlaceInput, 'onUnfilled' | 'plan'>, reason: string): Promise<void> {
+    if (!i.onUnfilled) return;
+    try {
+      await i.onUnfilled(reason);
+    } catch (err) {
+      this.logger.error(`[signal-exec] unfilled hook for ${i.plan.tradingsymbol} failed: ${errText(err)}`);
+    }
+  }
+
+  async followUp(rowId: string, brokerOrderId: string, tag: string, i: FillInput & Pick<PlaceInput, 'fillWaitSec' | 'onRejected' | 'onUnfilled'>): Promise<void> {
     const deadline = Date.now() + i.fillWaitSec * 1000;
     let cancelSent = false;
     for (let n = 0; n < 400; n++) {
@@ -290,6 +306,7 @@ export class SignalExecutorService {
             await this.repo.updateOrder(rowId, { status: st, statusReason: reason });
             void sendOpsAlert(`signal-order:${rowId}`, rejectAlert({ symbol: i.plan.tradingsymbol, status: st, reason }));
             if (st === 'REJECTED') await this.notifyRejected(i, reason);
+            else await this.notifyUnfilled(i, reason);
           }
           return;
         }
@@ -306,6 +323,7 @@ export class SignalExecutorService {
       if (Date.now() > deadline + 10 * 60_000) {
         await this.repo.updateOrder(rowId, { status: 'UNCERTAIN', statusReason: 'order state unresolved 10 min after the fill wait' });
         void sendOpsAlert(`signal-order:${rowId}`, rejectAlert({ symbol: i.plan.tradingsymbol, status: 'UNCERTAIN', reason: 'order state unresolved — check the broker' }));
+        await this.notifyUnfilled(i, 'order state unresolved 10 min after the fill wait (UNCERTAIN)');
         return;
       }
     }

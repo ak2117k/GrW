@@ -432,6 +432,7 @@ export class PlanAdoptionService implements OnModuleInit, OnModuleDestroy {
       const price = pos?.ltp ?? t.lastLtp ?? t.entryPrice ?? 0;
       if (r.plan.status === 'DONE') {
         await this.closeLegs(plan, open, 'ALL', price, ctx.now); // the planned position is gone (direction flipped)
+        await this.closePaperOnTop(plan, price, ctx.now);
       } else {
         const diff = Math.abs(Math.abs(change.brokerQty) - Math.abs(ledgerQty));
         const lots = newLots === null ? 0 : Math.abs(newLots - plan.lotsOpen);
@@ -450,6 +451,7 @@ export class PlanAdoptionService implements OnModuleInit, OnModuleDestroy {
       return false;
     }
     await this.closeLegs(plan, open, 'ALL', price, ctx.now);
+    await this.closePaperOnTop(plan, price, ctx.now);
     if (change.kind === 'OWNER_EXIT') {
       const qty = known ? plan.lotsOpen * lotSize : Math.abs(num(t.qty));
       await this.ownerLeg(plan.id, t, 'EXIT', qty, plan.lotsOpen, price, ctx.now);
@@ -459,10 +461,25 @@ export class PlanAdoptionService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
+   * Task 30: the broker position this plan rode is GONE (owner / app exit, or a flip that ends the plan). A PAPER lot
+   * added on top of it (a paper ADD on a shadow / live plan) cannot outlive it: close it at the same broker exit price,
+   * so it never blocks the plan's next re-entry as an "open lot". A partial owner reduce leaves paper legs alone.
+   */
+  private async closePaperOnTop(plan: TradePlanRow, exit: number, at: Date): Promise<void> {
+    try {
+      const paper = (await this.repo.openLegs(plan.id)).filter((l) => l.mode === 'PAPER');
+      if (paper.length) await this.closeLegs(plan, paper, 'ALL', exit, at);
+    } catch (err) {
+      this.logger.error(`[trade-plans] adoption: closing paper legs on ${plan.id} failed: ${(err as Error).message}`);
+    }
+  }
+
+  /**
    * Close the plan's open LIVE / OWNER entry-side legs at `exit` — all of them, or `qty` units oldest first (FIFO; a leg
    * larger than what is left is split: the open remainder keeps the leg row, the closed part becomes its own closed leg).
    * P&L and charges by the actuator's formula (contractValueFactor + estimateCharges). PAPER legs are the paper
-   * ledger's, never closed by a broker event. No positive exit price → nothing closed (logged; never a fake ₹0 exit).
+   * ledger's: closed by a broker event only when the whole position is gone (closePaperOnTop). No positive exit price →
+   * nothing closed (logged; never a fake ₹0 exit).
    */
   private async closeLegs(plan: TradePlanRow, open: PlanLegRow[], qty: number | 'ALL', exit: number, at: Date): Promise<void> {
     if (!(fin(exit) && exit > 0)) {

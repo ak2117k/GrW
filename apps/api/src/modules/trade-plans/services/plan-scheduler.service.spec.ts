@@ -314,6 +314,18 @@ describe('PlanSchedulerService', () => {
     expect(r.looks).toBe(1);
   });
 
+  it('each pass sweeps a stale pending ADD (no ADD order since the ask, older than 1 bar + fill wait → released)', async () => {
+    const { repo, svc, prisma } = setup();
+    (prisma.signalOrder as Record<string, jest.Mock>).findMany = jest.fn(async () => []);
+    (prisma as Record<string, unknown>).tradePlanLeg = { findMany: jest.fn(async () => []) };
+    repo.bars.set(NIFTY, quiet('10:45'));
+    const asked = ist('10:00:00').getTime();
+    const p = repo.add(plan({ status: 'IN_TRADE', lotsOpen: 1 }, { pendingAdd: { barTs: asked, version: 1 } } as Partial<PlanBody>));
+    await svc.pass(ist('11:00:20'));
+    expect((repo.plans.get(p.id)!.body as PlanBody & { pendingAdd?: unknown }).pendingAdd ?? null).toBeNull();
+    expect(repo.evs.some((e) => e.planId === p.id && e.payload.cause === 'ADD_REJECTED' && /ADD_NO_ORDER/.test(String(e.payload.detail)))).toBe(true);
+  });
+
   it('STOOD_ASIDE until met → WATCHING (STATUS {status}, never {to}) and one look', async () => {
     const { repo, svc, looks } = setup();
     repo.bars.set(NIFTY, withBars(quiet('10:45'), bar('10:45', 26020, 26025, 26015)));

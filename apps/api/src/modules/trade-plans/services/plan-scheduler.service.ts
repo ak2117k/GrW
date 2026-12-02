@@ -26,7 +26,9 @@ import {
   type PlanNudge,
   type PlanReentryPort,
 } from '../trade-plans.tokens';
+import { parseSignalTraderConfig } from '../../signal-trader/domain/signal-trader.config';
 import { PlanActuator, type ActResult } from './plan-actuator.service';
+import { pendingAddAlert, sweepPendingAdds, type PendingAddSweepDeps } from './plan-add.service';
 import { releaseDeadEntry } from './plan-entry-release';
 import { PlanLookService } from './plan-look.service';
 import { PLAN_SCHEDULER_KIND, PLAN_SCHEDULER_SUBJECT } from './plan-recovery.service';
@@ -118,6 +120,8 @@ export class PlanSchedulerService implements OnModuleDestroy {
   private readonly nudges = new Map<string, { timer: ReturnType<typeof setTimeout>; reason: LookReason }>();
   /** planId → open ts of the last bar the paper SL check covered (bounds the skipped-bar scan; rebuilt after a restart). */
   private readonly settledThrough = new Map<string, number>();
+  /** UNCERTAIN ADD orders already alerted (one ops alert per order). */
+  private readonly addAlerted = new Set<string>();
 
   constructor(
     private readonly repo: TradePlanRepository,
@@ -200,7 +204,8 @@ export class PlanSchedulerService implements OnModuleDestroy {
     try {
       // The bar that just closed must have been inside the venue's session (a 15:30:20 pass evaluates the NSE close).
       const barInSession = new Date(barBoundary(now) - 1_000);
-      const plans = (await this.repo.nonTerminal()).filter((p) => isExchangeOpen(planVenue(p), barInSession));
+      const all = await this.repo.nonTerminal();
+      const plans = all.filter((p) => isExchangeOpen(planVenue(p), barInSession));
       const bars = new Map<string, Promise<Bar15[]>>();
       for (const p of plans) {
         out.evaluated++;
@@ -210,6 +215,8 @@ export class PlanSchedulerService implements OnModuleDestroy {
           this.logger.error(`[trade-plans] scheduler: plan ${p.id} failed: ${errText(err)}`);
         }
       }
+      // Task 30: a pending ADD its order path can no longer settle is released (every venue, open or not).
+      await this.sweepAdds(all, at());
       await this.beat('RUNNING', null);
       return out;
     } catch (err) {
@@ -786,6 +793,27 @@ export class PlanSchedulerService implements OnModuleDestroy {
       await this.repo.appendEvent({ planId: plan.id, at: now, actor: 'code', kind: 'REPORT', payload: { text, source: 'plan-scheduler', ...extra }, barTs, version: plan.version });
     } catch (err) {
       this.logger.warn(`[trade-plans] ${plan.id} report failed: ${errText(err)}`);
+    }
+  }
+
+  /** sweepPendingAdds over every non-terminal plan (needs prisma; never throws). */
+  private async sweepAdds(plans: TradePlanRow[], now: Date): Promise<void> {
+    if (!this.prisma) return;
+    try {
+      await sweepPendingAdds(
+        {
+          store: this.store,
+          prisma: this.prisma as unknown as PendingAddSweepDeps['prisma'],
+          fillWaitSec: parseSignalTraderConfig(process.env).fillWaitSec,
+          alert: pendingAddAlert,
+          alerted: this.addAlerted,
+          log: (m) => this.logger.log(m),
+        },
+        plans,
+        now,
+      );
+    } catch (err) {
+      this.logger.warn(`[trade-plans] scheduler: pending ADD sweep failed: ${errText(err)}`);
     }
   }
 

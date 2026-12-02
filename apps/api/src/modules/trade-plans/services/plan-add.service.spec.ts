@@ -1,7 +1,7 @@
 import { BAR_MS, type NewPlanEvent, type PlanBody, type PlanGateFacts, type PlanPatch, type TradePlanRow } from '../domain/plan.types';
 import type { PlanLegRow } from '../repositories/trade-plan.repository';
 import { parseTradePlansConfig, type TradePlansConfig } from '../trade-plans.config';
-import { PlanAddService } from './plan-add.service';
+import { PlanAddService, sweepPendingAdds } from './plan-add.service';
 
 jest.mock('../../../common/utils/ops-alert', () => ({ sendOpsAlert: jest.fn(async () => true) }));
 
@@ -116,13 +116,30 @@ interface Rig {
   events: NewPlanEvent[];
   repo: Record<string, jest.Mock>;
   store: { resolvePendingAdd: jest.Mock };
-  prisma: { signalOrder: { findMany: jest.Mock }; tradePlanLeg: { findMany: jest.Mock } };
+  prisma: { signalOrder: { findMany: jest.Mock; findUnique: jest.Mock }; tradePlanLeg: { findMany: jest.Mock } };
   executor: { place: jest.Mock };
   owner: { restingOn: jest.Mock };
+  sessions: { withOwnerSession: jest.Mock };
+  market: { master: jest.Mock };
 }
 
 function rig(
-  o: { cfg?: TradePlansConfig; plan?: Partial<TradePlanRow>; legs?: PlanLegRow[]; spot?: number; ltp?: number | null; resting?: boolean | null; orders?: unknown[]; place?: jest.Mock } = {},
+  o: {
+    cfg?: TradePlansConfig;
+    plan?: Partial<TradePlanRow>;
+    legs?: PlanLegRow[];
+    spot?: number;
+    ltp?: number | null;
+    resting?: boolean | null;
+    orders?: unknown[];
+    place?: jest.Mock;
+    /** The first lot's entry order row (findUnique). */
+    entryOrder?: Record<string, unknown> | null;
+    /** Broker positions rows; null = unanswered. Default: the plan's 1 lot (+75) on NFO:501. */
+    positions?: Array<Record<string, unknown>> | null;
+    master?: unknown[];
+    bound?: Array<{ signalOrderId: string }>;
+  } = {},
 ): Rig {
   const state = { plan: planRow(o.plan) };
   const events: NewPlanEvent[] = [];
@@ -132,6 +149,7 @@ function rig(
     facts: jest.fn(async () => factsOf(state.plan)),
     openLegs: jest.fn(async () => legs),
     addLeg: jest.fn(async () => 'leg-add'),
+    closeLeg: jest.fn(async () => undefined),
     appendEvent: jest.fn(async (e: NewPlanEvent) => {
       events.push(e);
       return 'ev';
@@ -149,18 +167,24 @@ function rig(
       return { ok: true, plan: state.plan, effects: [] };
     }),
   };
-  const prisma = { signalOrder: { findMany: jest.fn(async () => o.orders ?? []) }, tradePlanLeg: { findMany: jest.fn(async () => []) } };
+  const prisma = {
+    signalOrder: { findMany: jest.fn(async () => o.orders ?? []), findUnique: jest.fn(async () => (o.entryOrder === undefined ? null : o.entryOrder)) },
+    tradePlanLeg: { findMany: jest.fn(async () => o.bound ?? []) },
+  };
   const executor = { place: o.place ?? jest.fn(async () => ({ kind: 'PLACED', orderRowId: 'o1', brokerOrderId: 'b1' })) };
   const spot = o.spot ?? 25900;
+  const positions = o.positions === undefined ? [{ exchange: 'NFO', symboltoken: '501', netqty: '75' }] : o.positions;
+  const session = { getPositionsEnvelope: jest.fn(async () => (positions === null ? {} : { status: true, data: positions })) };
+  const sessions = { withOwnerSession: jest.fn(async (_u: string, fn: (s: unknown) => Promise<unknown>) => fn(session)) };
   const market = {
-    master: jest.fn(async () => []),
+    master: jest.fn(async () => o.master ?? []),
     underlyingRef: jest.fn(async () => ({ exchange: 'NSE', token: '26000', symbol: 'NIFTY' })),
     ltps: jest.fn(async () => new Map([['NSE:26000', spot]])),
   };
   const quotes = { ltp: jest.fn(async () => (o.ltp === undefined ? 140 : o.ltp)) };
   const owner = { restingOn: jest.fn(async () => (o.resting === undefined ? false : o.resting)) };
-  const svc = new PlanAddService(repo as never, store as never, prisma as never, o.cfg ?? PAPER, executor as never, quotes as never, market as never, owner as never, null, ENV);
-  return { svc, state, events, repo, store, prisma, executor, owner };
+  const svc = new PlanAddService(repo as never, store as never, prisma as never, o.cfg ?? PAPER, executor as never, quotes as never, market as never, owner as never, null, ENV, sessions as never);
+  return { svc, state, events, repo, store, prisma, executor, owner, sessions, market };
 }
 
 const pendingOf = (p: TradePlanRow) => (p.body as PlanBody & { pendingAdd?: unknown }).pendingAdd ?? null;
@@ -359,5 +383,177 @@ describe('PlanAddService.add', () => {
     expect(out.status).toBe('DONE');
     expect(r.executor.place).not.toHaveBeenCalled();
     expect(r.repo.addLeg).toHaveBeenCalledWith(expect.objectContaining({ mode: 'PAPER' }));
+  });
+
+  // ---- review round 1 ----
+
+  const withBody = (over: Partial<PlanBody>) => ({ body: { ...body(over), pendingAdd: { barTs: BAR_TS, version: 2 } } as PlanBody });
+
+  it('null original SL and a leg with no entry order → ADD_WORST_CASE_UNKNOWN (no tautological cap)', async () => {
+    const r = rig({ plan: withBody({ sl: { underlying: null, premium: null, rule: 'none' } }) });
+    const out = await r.svc.add('p1', NOW, 'AGENT');
+    expect(out.detail).toMatch(/^ADD_WORST_CASE_UNKNOWN/);
+    expect(r.repo.addLeg).not.toHaveBeenCalled();
+  });
+
+  it('the first lot’s REAL risk comes from its entry order; new-lot risk above it → ADD_WORST_CASE; unreadable order → UNKNOWN', async () => {
+    // Entry order: fill 110, premium SL 105, 75 units, 1 lot → ₹375 < the new lot's ~₹1,605.
+    const small = rig({ legs: [leg({ signalOrderId: 'o-entry', mode: 'LIVE' })], entryOrder: { limitPrice: 110, fillPrice: 110, sl: 105, qty: 75, lots: 1, exchange: 'NFO', tradingsymbol: CONTRACT.tradingsymbol } });
+    const a = await small.svc.add('p1', NOW, 'AGENT');
+    expect(a.detail).toMatch(/^ADD_WORST_CASE:/);
+    expect(a.detail).toMatch(/₹375/);
+    expect(small.prisma.signalOrder.findUnique).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'o-entry' } }));
+    const missing = rig({ legs: [leg({ signalOrderId: 'o-entry', mode: 'LIVE' })], entryOrder: null });
+    expect((await missing.svc.add('p1', NOW, 'AGENT')).detail).toMatch(/^ADD_WORST_CASE_UNKNOWN/);
+    // A wide entry order (fill 110, SL 80 → ₹2,250) allows the add even with no original SL in the plan.
+    const wide = rig({ plan: withBody({ sl: { underlying: null, premium: null, rule: 'none' } }), legs: [leg({ signalOrderId: 'o-entry', mode: 'LIVE' })], entryOrder: { limitPrice: 110, fillPrice: 110, sl: 80, qty: 75, lots: 1, exchange: 'NFO', tradingsymbol: CONTRACT.tradingsymbol } });
+    expect((await wide.svc.add('p1', NOW, 'AGENT')).status).toBe('DONE');
+  });
+
+  it('risk-free in PREMIUM terms too: LTP decayed so the price at the SL is below the premium entry → ADD_PREMIUM_NOT_AT_ENTRY', async () => {
+    // 125 − 0.5 × (25,900 − 25,860) = 105 < entry 110, although the underlying SL 25,860 ≥ entry 25,850.
+    const r = rig({ ltp: 125 });
+    const out = await r.svc.add('p1', NOW, 'AGENT');
+    expect(out.detail).toMatch(/^ADD_PREMIUM_NOT_AT_ENTRY/);
+    expect(r.repo.addLeg).not.toHaveBeenCalled();
+  });
+
+  it('direction ↔ contract kind: a SHORT plan on a CE → CONTRACT_DIRECTION', async () => {
+    const r = rig({ plan: { direction: 'SHORT', currentSl: 25950, currentTargets: [25700] } });
+    expect((await r.svc.add('p1', NOW, 'AGENT')).detail).toMatch(/^CONTRACT_DIRECTION/);
+  });
+
+  it('never on an option expiring today; expiry unknown → EXPIRY_UNKNOWN; the master’s expiry is used when the plan has none', async () => {
+    const today = rig({ plan: withBody({ contract: { ...CONTRACT, expiry: '2026-12-01' } }) });
+    expect((await today.svc.add('p1', NOW, 'AGENT')).detail).toMatch(/^EXPIRY_DAY/);
+    const unknown = rig({ plan: withBody({ contract: { ...CONTRACT, expiry: null } }) });
+    expect((await unknown.svc.add('p1', NOW, 'AGENT')).detail).toMatch(/^EXPIRY_UNKNOWN/);
+    const fromMaster = rig({ plan: withBody({ contract: { ...CONTRACT, expiry: null } }), master: [{ exch_seg: 'NFO', token: '501', expiry: '08DEC2026', lotsize: '75' }] });
+    expect((await fromMaster.svc.add('p1', NOW, 'AGENT')).status).toBe('DONE');
+  });
+
+  it('a PARTIAL with a fill counts as filled (unbound), never as in flight', async () => {
+    const r = rig({ orders: [{ id: 'o9', status: 'PARTIAL', lots: 1, qty: 75, planIntent: 'ADD', filledAt: NOW, fillQty: 30 }] });
+    const out = await r.svc.add('p1', NOW, 'AGENT');
+    expect(out.detail).toMatch(/^ADD_LOTS_MAX/);
+    expect(out.detail).toMatch(/in flight 0, filled unbound 1/);
+  });
+
+  it('paper: the leg is written FIRST; a lost plan write closes it flat and refuses PLAN_MOVED', async () => {
+    const ok = rig();
+    await ok.svc.add('p1', NOW, 'AGENT');
+    expect(ok.repo.addLeg.mock.invocationCallOrder[0]).toBeLessThan(ok.repo.updateWithEvents.mock.invocationCallOrder[0]);
+    const moved = rig();
+    moved.repo.updateWithEvents.mockResolvedValue(null);
+    const out = await moved.svc.add('p1', NOW, 'AGENT');
+    expect(out.detail).toMatch(/^PLAN_MOVED/);
+    expect(moved.repo.closeLeg).toHaveBeenCalledWith('leg-add', expect.objectContaining({ exitPrice: 140, pnl: 0, charges: 0 }));
+  });
+
+  it('live: the broker net position must equal the held lots × lot size; unreadable → OWNER_POSITION_UNKNOWN', async () => {
+    const unread = rig({ cfg: LIVE, plan: { mode: 'live' }, positions: null });
+    expect((await unread.svc.add('p1', NOW, 'AGENT')).detail).toMatch(/^OWNER_POSITION_UNKNOWN/);
+    expect(unread.executor.place).not.toHaveBeenCalled();
+    const extra = rig({ cfg: LIVE, plan: { mode: 'live' }, positions: [{ exchange: 'NFO', symboltoken: '501', netqty: '150' }] });
+    expect((await extra.svc.add('p1', NOW, 'AGENT')).detail).toMatch(/^OWNER_POSITION_MISMATCH/);
+    expect(extra.executor.place).not.toHaveBeenCalled();
+    // Paper never reads the broker positions.
+    const paper = rig();
+    await paper.svc.add('p1', NOW, 'AGENT');
+    expect(paper.sessions.withOwnerSession).not.toHaveBeenCalled();
+  });
+
+  it('live: a CANCELLED / unresolved order with no fill releases the pending ADD through onUnfilled', async () => {
+    const r = rig({ cfg: LIVE, plan: { mode: 'live' } });
+    await r.svc.add('p1', NOW, 'AGENT');
+    const hook = r.executor.place.mock.calls[0][0].onUnfilled as (reason: string) => Promise<unknown>;
+    expect(typeof hook).toBe('function');
+    expect(r.store.resolvePendingAdd).not.toHaveBeenCalled();
+    await hook('unfilled after 60 s — cancelled');
+    expect(r.store.resolvePendingAdd).toHaveBeenCalledWith('p1', 'REJECTED', expect.any(Date), 'code', expect.stringMatching(/unfilled.*cancelled/));
+  });
+
+  it('live SHORT future: a SELL ADD on the plan’s own future, sized against the entry order’s real risk', async () => {
+    const FUT = { exchange: 'NFO', token: '700', tradingsymbol: 'LUPIN29DEC26FUT', lotSize: 10, tick: 0.05, kind: 'FUT' as const, expiry: '2026-12-29' };
+    const r = rig({
+      cfg: LIVE,
+      plan: { mode: 'live', direction: 'SHORT', underlying: 'LUPIN', currentSl: 2040, currentTargets: [1800], ...withBody({ contract: FUT, sl: { underlying: 2110, premium: null, rule: 'swing high' } }) },
+      legs: [leg({ token: '700', tradingsymbol: FUT.tradingsymbol, qty: 10, price: 2060, underlyingPrice: 2050, signalOrderId: 'o-entry', mode: 'LIVE' })],
+      entryOrder: { limitPrice: 2060, fillPrice: 2060, sl: 2140, qty: 10, lots: 1, exchange: 'NFO', tradingsymbol: FUT.tradingsymbol },
+      spot: 1990,
+      ltp: 2000,
+      positions: [{ exchange: 'NFO', symboltoken: '700', netqty: '-10' }],
+    });
+    const out = await r.svc.add('p1', NOW, 'AGENT');
+    expect(out.status).toBe('DONE');
+    const arg = r.executor.place.mock.calls[0][0];
+    expect(arg).toMatchObject({ intent: 'ADD', source: 'plan', plan: expect.objectContaining({ side: 'SELL', token: '700', lots: 1, qty: 10 }) });
+    expect(arg.plan.sl).toBeGreaterThan(arg.plan.limitPrice);
+    expect(arg.plan.riskRupees).toBeLessThanOrEqual(800);
+  });
+});
+
+describe('sweepPendingAdds', () => {
+  const B = BAR_TS;
+  const pendingPlan = (over: Partial<TradePlanRow> = {}) => planRow({ body: { ...body(), pendingAdd: { barTs: B, version: 2 } } as PlanBody, ...over });
+  const deps = (orders: unknown[], bound: unknown[] = []) => ({
+    store: { resolvePendingAdd: jest.fn(async () => ({ ok: true })) },
+    prisma: { signalOrder: { findMany: jest.fn(async () => orders) }, tradePlanLeg: { findMany: jest.fn(async () => bound) } },
+    fillWaitSec: 60,
+    alert: jest.fn(async () => true),
+    alerted: new Set<string>(),
+  });
+  const OLD = new Date(B + 2 * BAR_MS + 61_000);
+  const YOUNG = new Date(B + BAR_MS + 30_000);
+
+  it('no ADD order and older than 1 bar + fill wait → REJECTED ADD_NO_ORDER; a young ask is left', async () => {
+    const d = deps([]);
+    expect(await sweepPendingAdds(d as never, [pendingPlan()], OLD)).toMatchObject({ released: 1 });
+    expect(d.store.resolvePendingAdd).toHaveBeenCalledWith('p1', 'REJECTED', OLD, 'code', expect.stringMatching(/^ADD_NO_ORDER/));
+    const y = deps([]);
+    expect(await sweepPendingAdds(y as never, [pendingPlan()], YOUNG)).toMatchObject({ released: 0, kept: 1 });
+    expect(y.store.resolvePendingAdd).not.toHaveBeenCalled();
+  });
+
+  it('REJECTED / CANCELLED / FAILED with no fill → REJECTED ADD_ORDER_DEAD', async () => {
+    const d = deps([{ id: 'o1', status: 'CANCELLED', fillQty: null, filledAt: null }, { id: 'o2', status: 'REJECTED', fillQty: 0, filledAt: null }]);
+    await sweepPendingAdds(d as never, [pendingPlan()], YOUNG);
+    expect(d.store.resolvePendingAdd).toHaveBeenCalledWith('p1', 'REJECTED', YOUNG, 'code', expect.stringMatching(/^ADD_ORDER_DEAD/));
+  });
+
+  it('FILLED / PARTIAL-with-fill and bound → FILLED; filled but unbound → left for the hand-off', async () => {
+    const d = deps([{ id: 'o1', status: 'PARTIAL', fillQty: 30, filledAt: NOW }], [{ signalOrderId: 'o1' }]);
+    expect(await sweepPendingAdds(d as never, [pendingPlan()], YOUNG)).toMatchObject({ filled: 1 });
+    expect(d.store.resolvePendingAdd).toHaveBeenCalledWith('p1', 'FILLED', YOUNG, 'code', expect.any(String));
+    const u = deps([{ id: 'o1', status: 'FILLED', fillQty: 75, filledAt: NOW }], []);
+    expect(await sweepPendingAdds(u as never, [pendingPlan()], OLD)).toMatchObject({ kept: 1 });
+    expect(u.store.resolvePendingAdd).not.toHaveBeenCalled();
+  });
+
+  it('CLAIMED / PLACED → left; UNCERTAIN → kept locked with ONE ops alert across passes', async () => {
+    const w = deps([{ id: 'o1', status: 'PLACED', fillQty: null, filledAt: null }]);
+    await sweepPendingAdds(w as never, [pendingPlan()], OLD);
+    expect(w.store.resolvePendingAdd).not.toHaveBeenCalled();
+    const d = deps([{ id: 'o7', status: 'UNCERTAIN', fillQty: null, filledAt: null }]);
+    await sweepPendingAdds(d as never, [pendingPlan()], OLD);
+    await sweepPendingAdds(d as never, [pendingPlan()], OLD);
+    expect(d.store.resolvePendingAdd).not.toHaveBeenCalled();
+    expect(d.alert).toHaveBeenCalledTimes(1);
+    expect(d.alert).toHaveBeenCalledWith('plan-add-uncertain:o7', expect.stringMatching(/UNCERTAIN/));
+  });
+
+  it('the session ended with no order → REJECTED ADD_SESSION_END (even before the age rule)', async () => {
+    // Asked on the 15:15 IST bar (close 15:30); 15:31 IST: NSE closed, only 1 min old.
+    const bar = new Date('2026-12-01T09:45:00.000Z').getTime();
+    const d = deps([]);
+    const p = planRow({ body: { ...body(), pendingAdd: { barTs: bar, version: 2 } } as PlanBody });
+    await sweepPendingAdds(d as never, [p], new Date('2026-12-01T10:01:00.000Z'));
+    expect(d.store.resolvePendingAdd).toHaveBeenCalledWith('p1', 'REJECTED', expect.any(Date), 'code', expect.stringMatching(/^ADD_SESSION_END/));
+  });
+
+  it('plans without a pending ADD, or not IN_TRADE, are not read', async () => {
+    const d = deps([]);
+    await sweepPendingAdds(d as never, [planRow({ body: body() }), pendingPlan({ status: 'WATCHING' })], OLD);
+    expect(d.prisma.signalOrder.findMany).not.toHaveBeenCalled();
   });
 });

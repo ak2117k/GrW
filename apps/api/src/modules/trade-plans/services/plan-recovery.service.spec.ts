@@ -228,6 +228,18 @@ function wait(over: Partial<WaitFor> = {}): WaitFor {
   };
 }
 
+describe('PlanRecoveryService.recover — pending ADD sweep (Task 30)', () => {
+  it('boot releases a pending ADD whose order never existed (the in-memory hooks died with the old process)', async () => {
+    const w = world();
+    (w.prisma.signalOrder as Record<string, unknown>).findMany = jest.fn(async () => []);
+    (w.prisma.tradePlanLeg as Record<string, unknown>).findMany = jest.fn(async () => []);
+    w.repo.add(plan({ status: 'IN_TRADE', lotsOpen: 1, trackerId: null, body: { ...body(), pendingAdd: { barTs: ist('10:00').getTime(), version: 1 } } as never }));
+    await w.build().recover(ist('13:46'));
+    expect((w.repo.plans.get('p1')!.body as { pendingAdd?: unknown }).pendingAdd ?? null).toBeNull();
+    expect(w.repo.evs.some((e) => e.payload.cause === 'ADD_REJECTED' && /ADD_NO_ORDER/.test(String(e.payload.detail)))).toBe(true);
+  });
+});
+
 describe('PlanRecoveryService.recover', () => {
   it('deploy recovery re-arms a WATCHING plan: nextLookAt = next 15m close, agent RUNNING', async () => {
     const w = world();

@@ -1,16 +1,20 @@
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { contractValueFactor } from '@td/shared';
 import { PrismaService } from '../../../common/prisma/prisma.service';
+import { sendOpsAlert } from '../../../common/utils/ops-alert';
 import { SETUP_WATCH_MARKET } from '../../ai-setups/services/setup-watch.service';
 import { defaultDelta, estimatePremiumLoss, estimateSpread } from '../../desk-manager/domain/premium-risk';
 import { DESK_OPTION_DELTA, type DeskMarket, type DeskOptionDelta, type DeskRef } from '../../desk-manager/services/desk-actions.ports';
+import { parseMasterExpiry } from '../../market-data/services/master-contract';
+import { OwnerBrokerSessionProvider } from '../../sentinel-executor/services/owner-broker-session.provider';
 import { slEnforceability } from '../../signal-trader/domain/execution';
-import { ceilToTick, floorToTick, marketableLimit, type EntryPlan } from '../../signal-trader/domain/gate';
+import { ceilToTick, floorToTick, marketableLimit, riskValueFactor, type EntryPlan } from '../../signal-trader/domain/gate';
 import { evaluateOrderGate } from '../../signal-trader/domain/order-gate';
 import { parseSignalTraderConfig, type SignalTraderConfig } from '../../signal-trader/domain/signal-trader.config';
 import { SignalExecutorService, type PlaceResult } from '../../signal-trader/services/signal-executor.service';
 import { SIGNAL_QUOTES, type QuotesLike } from '../../signal-trader/services/signal-trader.service';
 import { minutesToClose } from '../../trade-sentinel/market-sessions';
+import { answeredPositions } from '../../trade-tracker/services/trade-tracker.service';
 import { addRisk, type AddRiskResult } from '../domain/add-risk';
 import { ownerBlocks } from '../domain/owner-rules';
 import { PLAN_ADD_LOTS_CAP } from '../domain/plan-agent-validate';
@@ -42,6 +46,7 @@ export interface AddResult {
 
 type Env = Record<string, string | undefined>;
 type AddPendingBody = PlanBody & { pendingAdd?: unknown };
+type OrderRow = { id: string; status: string; lots: number | null; qty: number; planIntent: string | null; filledAt?: Date | null; fillQty?: number | null };
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const fin = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
@@ -49,8 +54,22 @@ const r2 = (n: number) => Math.round(n * 100) / 100;
 const up = (v: unknown) => String(v ?? '').trim().toUpperCase();
 const out = (status: AddStatus, detail: string): AddResult => ({ status, detail: detail.slice(0, 500) });
 const keyOf = (r: Pick<DeskRef, 'exchange' | 'token'>) => `${up(r.exchange)}:${r.token}`;
+const IST_MS = 330 * 60_000;
+/** IST calendar date of an instant. */
+const istDate = (ms: number) => new Date(ms + IST_MS).toISOString().slice(0, 10);
 /** Open ts of the last CLOSED 15m bar at `now`. */
 const lastClosedBarTs = (now: Date) => Math.floor(now.getTime() / BAR_MS) * BAR_MS - BAR_MS;
+/** A PARTIAL with a fill time / quantity has filled lots (counted as filled, never as still working). */
+const hasFill = (o: Pick<OrderRow, 'status' | 'filledAt' | 'fillQty'>) =>
+  o.status === FILLED_ORDER_STATUS || (o.status === 'PARTIAL' && (!!o.filledAt || (fin(o.fillQty) && o.fillQty > 0)));
+
+/** +1 = the position is long the contract's price (bought CE / PE, LONG future), −1 = SHORT future; null = mismatch. */
+export function premiumSideOf(direction: TradePlanRow['direction'], kind: PlanContract['kind']): 1 | -1 | null {
+  if (kind === 'FUT') return direction === 'LONG' ? 1 : direction === 'SHORT' ? -1 : null;
+  if (kind === 'CE') return direction === 'LONG' ? 1 : null;
+  if (kind === 'PE') return direction === 'SHORT' ? 1 : null;
+  return null;
+}
 
 interface Lots {
   held: number;
@@ -66,9 +85,13 @@ interface Ready {
   premium: number;
   spot: number;
   sl: number;
-  /** Estimated 1-lot ₹ risk of the new lot at the plan's SL (spread included): the order's risk. */
+  /** Estimated 1-lot ₹ risk of the new lot at the plan's SL (spread included). */
   risk: number;
   risk2: AddRiskResult;
+  /** The first lot's ₹ risk, one lot (the cap). */
+  first: number;
+  /** Lots the plan holds now (open legs / lotsOpen). */
+  held: number;
   pr: number;
   barTs: number;
   cause: 'WAIT_MET' | 'AGENT';
@@ -80,26 +103,31 @@ interface Ready {
  * the actuator and the scheduler (a met WAIT_FOR then ADD); every check is made again here. HARD RULES (code, never AI):
  *
  *   TRADE_PLAN_ADD off → REFUSED ADD_OFF (TRADE_PLANS off: no read, no write; else the plan's pending ADD is cleared).
- *   plan IN_TRADE with body.add.allowed; the open legs all on body.contract (no new strike for an add).
+ *   plan IN_TRADE with body.add.allowed; contract kind matches the direction (LONG ↔ CE / FUT, SHORT ↔ PE / FUT); the
+ *   open legs all on body.contract (no new strike for an add); never an option expiring today (expiry unknown refuses).
  *   lots: open legs + in-flight plan orders + filled-but-unbound orders, + 1 ≤ min(cfg, plan, body.add, 2) whole lots;
  *   an order still working / unbound refuses (the legs are not settled).
  *   the owner's resting order on the contract (or an unreadable book) refuses — in paper too.
  *   profit:risk of the new lot (underlying now → nearest target ahead vs → SL) ≥ body.add.minProfitRisk (no target = refused).
- *   addRisk(): SL on the open lots AT OR BEYOND the average entry (LONG ≥, SHORT ≤), and the worst case after the add
- *   (the new lot's own risk; locked profit is never credited) ≤ the first lot's original risk. These facts, the 1-lot
- *   ₹ risk (≤ ₹2,000) and the venue's last 30 minutes go through the order gate's pure evaluator (paper obeys it too).
+ *   addRisk(): SL on the open lots AT OR BEYOND the average entry on the underlying AND in premium terms; the first lot's
+ *   ₹ risk is REAL (its entry order: |fill − SL| × qty × factor ÷ lots) or, for a leg with no order, its original-SL
+ *   estimate — unknown → ADD_WORST_CASE_UNKNOWN; new-lot risk + max(0, open-lots loss) ≤ that cap (ADD_WORST_CASE).
+ *   Then the order gate's pure evaluator (₹2,000 per order, the venue's last 30 minutes, the F&O-stock cutoff).
  *
- *   PAPER (TRADE_PLAN_ADD=paper, TRADE_PLANS≠on, or a non-live plan): a PAPER ADD leg at the contract LTP and the pending
- *   ADD cleared in ONE version-locked write; a paper plan's lotsOpen + 1 (a shadow / live plan's lotsOpen stays the
- *   broker's — the adoption sweep sets ledger = broker — and the PAPER leg holds the lot). SL / targets never touched.
- *   LIVE (TRADE_PLAN_ADD=on, TRADE_PLANS=on, plan mode live): SignalExecutorService.place({ source 'plan', intent 'ADD',
- *   decisionId 'plan-add:<planId>:<barTs>', 1-lot LIMIT on the plan's own contract }) — the order gate (with its own
- *   order-book read), desk guard, kill switch and LIVE_TRADING_ENABLED stay in front of it. The fill lands through the
- *   hand-off (ADD leg, lotsOpen + lots, SL / thesis kept, pending ADD FILLED); the tracker keeps the broker's average.
- *   Exits close the whole net position (a live BOOK of N lots is not supported in M1).
+ *   PAPER (TRADE_PLAN_ADD=paper, TRADE_PLANS≠on, or a non-live plan): the PAPER ADD leg first, then (version-locked) the
+ *   pending ADD cleared and — a paper plan only — lotsOpen + 1 (a shadow / live plan's lotsOpen stays the broker's: the
+ *   adoption sweep sets ledger = broker; the PAPER leg holds the lot). A lost plan write closes the leg flat. SL /
+ *   targets are never touched.
+ *   LIVE (TRADE_PLAN_ADD=on, TRADE_PLANS=on, plan mode live): the order's own risk (spread / buffer included) re-checked
+ *   against the cap; the broker's net position on the contract must equal the plan's held lots × lot size with the
+ *   plan's sign (unreadable → OWNER_POSITION_UNKNOWN); then SignalExecutorService.place({ source 'plan', intent 'ADD',
+ *   decisionId 'plan-add:<planId>:<barTs>', 1-lot LIMIT }) — the order gate, desk guard, kill switch and
+ *   LIVE_TRADING_ENABLED stay in front of it. The fill lands through the hand-off (ADD leg, lotsOpen + lots, SL / thesis
+ *   kept, pending ADD FILLED). Exits close the whole net position (a live BOOK of N lots is not supported in M1).
  *
- * Every refusal / BLOCKED / REJECTED / FAILED clears the pending ADD (PlanStore.resolvePendingAdd REJECTED). An order
- * whose state is unknown (UNCERTAIN, executor threw, DUPLICATE) keeps it locked: it may fill. Never throws.
+ * The pending ADD is released on every refusal / BLOCKED / REJECTED / FAILED, on a later book rejection (onRejected) and
+ * on an unfilled end (onUnfilled: cancelled / unresolved). UNCERTAIN / an executor throw / DUPLICATE keep it locked (it
+ * may fill); sweepPendingAdds (scheduler pass + boot recovery) settles whatever is left. Never throws.
  */
 @Injectable()
 export class PlanAddService implements PlanAddPort {
@@ -116,10 +144,12 @@ export class PlanAddService implements PlanAddPort {
     @Optional() @Inject(TRADE_PLANS_CONFIG) cfg?: TradePlansConfig | null,
     @Optional() @Inject(SignalExecutorService) private readonly executor?: Pick<SignalExecutorService, 'place'> | null,
     @Optional() @Inject(SIGNAL_QUOTES) private readonly quotes?: QuotesLike | null,
-    @Optional() @Inject(SETUP_WATCH_MARKET) private readonly market?: Pick<DeskMarket, 'underlyingRef' | 'ltps'> | null,
+    @Optional() @Inject(SETUP_WATCH_MARKET) private readonly market?: Pick<DeskMarket, 'master' | 'underlyingRef' | 'ltps'> | null,
     @Optional() @Inject(OWNER_ORDERS) private readonly owner?: OwnerOrdersPort | null,
     @Optional() @Inject(DESK_OPTION_DELTA) private readonly deltas?: DeskOptionDelta | null,
     @Optional() @Inject(PLAN_ADD_ENV) env?: Env | null,
+    // The owner's BORROWED broker session: the live add's net-position check (never a second login).
+    @Optional() @Inject(OwnerBrokerSessionProvider) private readonly sessions?: Pick<OwnerBrokerSessionProvider, 'withOwnerSession'> | null,
   ) {
     // No config wired → env-less defaults: TRADE_PLAN_ADD off, nothing runs.
     this.cfg = cfg ?? parseTradePlansConfig({});
@@ -156,9 +186,11 @@ export class PlanAddService implements PlanAddPort {
     if (!addRule?.allowed) return refuse('ADD_NOT_ALLOWED', 'the plan does not allow adding (body.add.allowed false)');
     const barTs = lastClosedBarTs(now);
 
-    // ---- the contract: the open lots' own, never a new strike ----
+    // ---- the contract: the open lots' own, never a new strike; kind matches the direction ----
     const c = plan.body?.contract ?? null;
     if (!c?.exchange || !c?.token || !(fin(c.lotSize) && c.lotSize >= 1)) return refuse('NO_CONTRACT', 'the plan has no contract (or no lot size)');
+    const pside = premiumSideOf(plan.direction, c.kind);
+    if (pside === null) return refuse('CONTRACT_DIRECTION', `${plan.direction} plan on a ${c.kind} contract (LONG ↔ CE / FUT, SHORT ↔ PE / FUT)`);
     let legs: PlanLegRow[];
     try {
       legs = await this.repo.openLegs(plan.id);
@@ -168,12 +200,17 @@ export class PlanAddService implements PlanAddPort {
     if (legs.length === 0) return refuse('UNKNOWN_INPUT', 'NO_LEGS: no open leg to add to (entry unknown)');
     const other = legs.find((l) => keyOf(l) !== keyOf(c));
     if (other) return refuse('CONTRACT_MISMATCH', `open leg ${other.tradingsymbol} is not the plan contract ${c.tradingsymbol} — no add on another contract`);
+    if (c.kind !== 'FUT') {
+      const exp = await this.expiryOf(c);
+      if (exp === null) return refuse('EXPIRY_UNKNOWN', `${c.tradingsymbol}: expiry unknown — no add`);
+      if (exp <= istDate(now.getTime())) return refuse('EXPIRY_DAY', `${c.tradingsymbol} expires ${exp} — no add on an option expiring today`);
+    }
 
     // ---- lots: open legs + in-flight + filled-unbound, never only plan.lotsOpen ----
     const lots = await this.committedLots(plan);
     if (!lots) return refuse('UNKNOWN_INPUT', 'LOTS_UNKNOWN: plan orders / legs could not be counted');
     const committed = lots.held + lots.inFlight + lots.unbound;
-    const caps = [this.cfg.maxLots, plan.lotsMax, addRule.maxLots, PLAN_ADD_LOTS_CAP].filter((v) => fin(v) && v > 0);
+    const caps = [this.cfg.maxLots, plan.lotsMax, addRule.maxLots].filter((v) => fin(v) && v > 0);
     const maxLots = Math.min(...caps, PLAN_ADD_LOTS_CAP);
     if (committed + 1 > maxLots) return refuse('ADD_LOTS_MAX', `${committed} lot(s) committed (${lots.note}) + 1 > ${maxLots}`);
     if (committed < 1) return refuse('NO_POSITION', `no open lot to add to (${lots.note})`);
@@ -210,24 +247,39 @@ export class PlanAddService implements PlanAddPort {
     if (pr === null) return refuse('ADD_PROFIT_RISK', `no target ahead of ${plan.underlying} ${spot} — profit:risk unknown`);
     if (pr < addRule.minProfitRisk) return refuse('ADD_PROFIT_RISK_LOW', `profit:risk ${pr} (${spot} → ${target} vs SL ${sl}) < ${addRule.minProfitRisk}`);
 
-    // ---- the new lot's ₹ risk and the combined worst case ----
+    // ---- the new lot's ₹ risk, the open lots and the first lot's real risk ----
     const vf = contractValueFactor(c.exchange, c.tradingsymbol);
     const side = c.kind === 'FUT' ? 'BUY_FUT' : c.kind === 'CE' ? 'BUY_CE' : 'BUY_PE';
     const delta = (await this.deltaFor(plan, c, now)) ?? defaultDelta(side, 'ATM');
     const risk = estimatePremiumLoss({ side, strikePolicy: 'ATM', underlyingEntry: spot, underlyingStop: sl, lotQty: c.lotSize, valueFactor: vf, delta, spread: estimateSpread(premium, c.tick) });
+    const realFirst = await this.firstLotOrderRisk(legs[0], c);
+    if (realFirst === 'UNKNOWN') return refuse('ADD_WORST_CASE_UNKNOWN', `the first lot's entry order ${legs[0].signalOrderId} has no readable ₹ risk`);
     const risk2 = addRisk({
       direction: plan.direction,
       // qty normalised to units of this contract (a leg's qty may be in the order's own unit).
       legs: legs.map((l) => ({ lots: l.lots, qty: (fin(l.lots) && l.lots > 0 ? l.lots : 1) * c.lotSize, underlyingEntry: fin(l.underlyingPrice) ? l.underlyingPrice : Number.NaN, premiumEntry: l.price })),
       currentSl: sl,
       originalSl: plan.body?.sl?.underlying ?? null,
+      firstLotRiskRupees: realFirst,
+      premiumSide: pside,
       newLot: { qty: c.lotSize, underlyingEntry: spot, premiumEntry: premium, delta },
       valueFactor: vf,
     });
-    // The hard rule first (the gate checks it again): the open lots must be risk-free before anything else is weighed.
+    // The hard rules first (the gate checks the underlying ones again): the open lots must be risk-free before anything else.
     if (!risk2.slAtOrBeyondEntry) {
       return refuse('ADD_SL_NOT_AT_ENTRY', `${plan.direction} SL ${sl} vs average entry ${fin(risk2.avgEntryUnderlying) ? r2(risk2.avgEntryUnderlying) : 'unknown'} — the open lots are not risk-free`);
     }
+    if (!risk2.premiumSlAtOrBeyondEntry) {
+      return refuse('ADD_PREMIUM_NOT_AT_ENTRY', `${c.tradingsymbol} at the SL ≈ ${fin(risk2.premiumAtSl) ? risk2.premiumAtSl : 'unknown'} vs premium entry ${fin(risk2.avgEntryPremium) ? risk2.avgEntryPremium : 'unknown'} — not risk-free in premium terms`);
+    }
+    const first = risk2.firstLotRiskRupees;
+    if (!fin(first) || !(first > 0)) {
+      return refuse('ADD_WORST_CASE_UNKNOWN', `the first lot's original risk is unknown (no entry order, original SL ${plan.body?.sl?.underlying ?? 'unknown'} not on the risk side of its entry)`);
+    }
+    const openLoss = fin(risk2.openLotsLossRupees) ? Math.max(0, risk2.openLotsLossRupees) : Number.NaN;
+    const worst = r2(Math.max(fin(risk2.worstCaseRupeesAfter) ? risk2.worstCaseRupeesAfter : Number.NaN, risk + openLoss));
+    if (!fin(worst)) return refuse('ADD_WORST_CASE_UNKNOWN', 'the worst case after the add is unknown');
+    if (worst > first) return refuse('ADD_WORST_CASE', `worst case after the add ₹${worst} > the first lot's risk ₹${first}`);
 
     // ---- the order gate's own limits on the same facts (paper obeys them too) ----
     let facts: PlanGateFacts | null = null;
@@ -257,8 +309,8 @@ export class PlanAddService implements PlanAddPort {
           lotsMax: Math.min(fin(facts.lotsMax) ? facts.lotsMax : maxLots, maxLots),
           currentSlUnderlying: sl,
           avgEntryUnderlying: nn(risk2.avgEntryUnderlying),
-          worstCaseRupeesAfter: nn(risk2.worstCaseRupeesAfter),
-          firstLotRiskRupees: nn(risk2.firstLotRiskRupees),
+          worstCaseRupeesAfter: worst,
+          firstLotRiskRupees: first,
           ownerRestingOrder: resting,
         },
       },
@@ -273,39 +325,28 @@ export class PlanAddService implements PlanAddPort {
     );
     if (!gate.ok) return refuse(gate.limit, gate.detail);
 
-    const ready: Ready = { plan, contract: { ...c }, premium, spot, sl, risk, risk2, pr, barTs, cause };
+    const ready: Ready = { plan, contract: { ...c }, premium, spot, sl, risk, risk2, first, held: lots.held, pr, barTs, cause };
     const live = this.cfg.add === 'on' && this.cfg.mode === 'on' && plan.mode === 'live';
     return live ? this.placeLive(ready, now) : this.paperLeg(ready, now);
   }
 
   // ---- paper ----
 
-  /** A PAPER ADD leg at the contract LTP: lotsOpen + 1 and the pending ADD cleared (version-locked), then the leg. */
+  /**
+   * The PAPER ADD leg FIRST, then (version-locked) the pending ADD cleared and — a paper plan only — lotsOpen + 1. A
+   * crash between the two leaves an open paper leg (counted, closed on exit: fail closed); a lost plan write closes the
+   * leg flat at once.
+   */
   private async paperLeg(r: Ready, now: Date): Promise<AddResult> {
     const { plan, contract: c, premium } = r;
     const qty = c.lotSize;
-    const what = `${c.tradingsymbol} x${qty} @ ${premium} (${plan.underlying} ${r.spot}, SL ${r.sl}, 1-lot risk ₹${r.risk}, worst case after ₹${r.risk2.worstCaseRupeesAfter} ≤ first lot ₹${r.risk2.firstLotRiskRupees}, profit:risk ${r.pr})`;
+    const what = `${c.tradingsymbol} x${qty} @ ${premium} (${plan.underlying} ${r.spot}, SL ${r.sl}, 1-lot risk ₹${r.risk}, first lot ₹${r.first}, profit:risk ${r.pr})`;
     // A plan on a real broker position (mode shadow / live) keeps lotsOpen = the broker's lots (the adoption sweep sets
-    // ledger = broker): its paper lot lives in the PAPER leg only (still counted by committedLots, closed by the
-    // actuator's paper close). Only a paper plan's lotsOpen grows.
+    // ledger = broker): its paper lot lives in the PAPER leg only. Only a paper plan's lotsOpen grows.
     const bump = plan.mode === 'paper' ? 1 : 0;
-    let wrote = false;
-    const written = await landPlanFact(this.repo, plan.id, (p) => {
-      wrote = false;
-      // Another writer moved the plan (an exit, a fill, another add): do not book on top of it.
-      if (p.status !== 'IN_TRADE' || p.lotsOpen !== plan.lotsOpen) return null;
-      wrote = true;
-      return {
-        patch: { ...(bump ? { lotsOpen: p.lotsOpen + bump } : {}), body: { ...p.body, pendingAdd: null } as AddPendingBody },
-        events: [
-          this.event(now, r.barTs, 'LEG', { kind: 'ADD', mode: 'PAPER', tradingsymbol: c.tradingsymbol, exchange: c.exchange, token: c.token, lots: 1, qty, price: premium, underlyingPrice: r.spot, underlyingSl: r.sl, riskRupees: r.risk, worstCaseRupeesAfter: r.risk2.worstCaseRupeesAfter, firstLotRiskRupees: r.risk2.firstLotRiskRupees, profitRisk: r.pr, addCause: r.cause }),
-          this.event(now, r.barTs, 'STATUS', { from: p.status, to: p.status, cause: 'ADD_FILLED', mode: 'PAPER', pendingAdd: pendingAddOf(p), lotsOpen: p.lotsOpen + bump, paperLots: 1 }),
-        ],
-      };
-    });
-    if (!written || !wrote) return this.refuse(plan.id, now, 'PLAN_MOVED', 'the plan changed under the ADD (exited, filled or added) — no paper leg');
+    let legId: string;
     try {
-      await this.repo.addLeg({
+      legId = await this.repo.addLeg({
         planId: plan.id,
         kind: 'ADD',
         mode: 'PAPER',
@@ -322,13 +363,28 @@ export class PlanAddService implements PlanAddPort {
         decidedBy: r.cause === 'AGENT' ? 'trade-agent' : 'code',
       });
     } catch (err) {
-      // No leg: the plan must not claim the lot.
-      await landPlanFact(this.repo, plan.id, (p) =>
-        p.status === 'IN_TRADE' && p.lotsOpen === plan.lotsOpen + bump
-          ? { patch: bump ? { lotsOpen: plan.lotsOpen } : {}, events: [this.event(now, r.barTs, 'STATUS', { from: p.status, to: p.status, cause: 'ADD_PAPER_LEG_FAILED', detail: errText(err).slice(0, 300) })] }
-          : null,
-      ).catch(() => undefined);
+      await this.clearPending(plan.id, now, `PAPER_LEG_FAILED: ${errText(err)}`);
       return out('FAILED', `PAPER_LEG_FAILED: ${errText(err)}`);
+    }
+    let wrote = false;
+    const written = await landPlanFact(this.repo, plan.id, (p) => {
+      wrote = false;
+      // Another writer moved the plan (an exit, a fill, another add): do not book on top of it.
+      if (p.status !== 'IN_TRADE' || p.lotsOpen !== plan.lotsOpen) return null;
+      wrote = true;
+      return {
+        patch: { ...(bump ? { lotsOpen: p.lotsOpen + bump } : {}), body: { ...p.body, pendingAdd: null } as AddPendingBody },
+        events: [
+          this.event(now, r.barTs, 'LEG', { kind: 'ADD', mode: 'PAPER', legId, tradingsymbol: c.tradingsymbol, exchange: c.exchange, token: c.token, lots: 1, qty, price: premium, underlyingPrice: r.spot, underlyingSl: r.sl, riskRupees: r.risk, firstLotRiskRupees: r.first, premiumAtSl: r.risk2.premiumAtSl, profitRisk: r.pr, addCause: r.cause }),
+          this.event(now, r.barTs, 'STATUS', { from: p.status, to: p.status, cause: 'ADD_FILLED', mode: 'PAPER', pendingAdd: pendingAddOf(p), lotsOpen: p.lotsOpen + bump, paperLots: 1 }),
+        ],
+      };
+    }).catch(() => null);
+    if (!written || !wrote) {
+      await this.repo.closeLeg(legId, { closedAt: now, exitPrice: premium, pnl: 0, charges: 0 }).catch((err: unknown) =>
+        this.logger.error(`[trade-plans] ${plan.id} paper ADD leg ${legId} could not be closed after a lost plan write: ${errText(err)}`),
+      );
+      return this.refuse(plan.id, now, 'PLAN_MOVED', 'the plan changed under the ADD (exited, filled or added) — paper leg closed flat');
     }
     this.logger.warn(`[trade-plans] ${plan.id} PAPER ADD 1×${what}`);
     const lotsNote = bump ? `lots ${plan.lotsOpen} → ${plan.lotsOpen + 1}` : `paper lot on a ${plan.mode} plan: lotsOpen stays ${plan.lotsOpen} (the broker's), the PAPER leg holds the lot`;
@@ -350,8 +406,23 @@ export class PlanAddService implements PlanAddPort {
       return refuse('UNKNOWN_INPUT', `ZERO_RISK_SL: premium SL ${entry.sl} vs LIMIT ${entry.limitPrice} (${entry.side})`);
     }
     if (entry.riskRupees > this.cfg.riskRupees) return refuse('RISK_PER_ORDER', `order risk ₹${entry.riskRupees} > ₹${this.cfg.riskRupees} — no lot shrink`);
+    // The REAL order risk (LIMIT buffer, tick rounding, spread) + the open lots' loss at the SL, against the first lot's risk.
+    const openLoss = Math.max(0, r.risk2.openLotsLossRupees);
+    if (!fin(openLoss)) return refuse('ADD_WORST_CASE_UNKNOWN', 'the open lots loss at the SL is unknown');
+    const worst = r2(entry.riskRupees + openLoss);
+    if (worst > r.first) return refuse('ADD_WORST_CASE', `order risk ₹${entry.riskRupees} + open lots ₹${r2(openLoss)} = ₹${worst} > the first lot's risk ₹${r.first}`);
+
+    // The broker's net position on the contract must be exactly the plan's held lots (an owner trade on it → no add).
+    const want = (premiumSideOf(plan.direction, c.kind) ?? 1) * r.held * c.lotSize;
+    const net = await this.brokerNet(plan.userId, c);
+    if (net === null) return refuse('OWNER_POSITION_UNKNOWN', `broker positions unreadable for ${c.tradingsymbol} — no live add`);
+    if (net !== want) return refuse('OWNER_POSITION_MISMATCH', `broker net ${net} on ${c.tradingsymbol} ≠ the plan's ${r.held} lot(s) × ${c.lotSize} (${want})`);
+
     const decisionId = `plan-add:${plan.id}:${r.barTs}`;
     const what = `plan ${plan.id} ADD ${plan.direction} ${plan.underlying}: LIMIT ${entry.side} ${c.tradingsymbol} x${entry.qty} (1 lot) @ ${entry.limitPrice}, risk ₹${entry.riskRupees}; plan SL ${r.sl} kept`;
+    const release = (why: string) => async (reason: string) => {
+      await this.store.resolvePendingAdd(plan.id, 'REJECTED', new Date(), 'code', `ADD order ${decisionId} ${why}: ${reason}`.slice(0, 300));
+    };
 
     let placed: PlaceResult;
     try {
@@ -369,13 +440,12 @@ export class PlanAddService implements PlanAddPort {
         intent: 'ADD',
         underlying: plan.underlying,
         underlyingPrice: r.spot,
-        // A rejection found later in the book: the ADD will not happen, so its pending lock is released (never paper-traded).
-        onRejected: async (reason: string) => {
-          await this.store.resolvePendingAdd(plan.id, 'REJECTED', new Date(), 'code', `ADD order ${decisionId} rejected: ${reason}`.slice(0, 300));
-        },
+        // The ADD will not happen: its pending lock is released (never paper-traded in its place).
+        onRejected: release('rejected'),
+        onUnfilled: release('unfilled'),
       });
     } catch (err) {
-      // The order state is not known (it may have been sent): the pending ADD stays locked (fail closed).
+      // The order state is not known (it may have been sent): the pending ADD stays locked (the sweep settles it).
       const detail = `executor error — order state unknown, check the broker: ${errText(err)}`;
       this.logger.error(`[trade-plans] ${plan.id} ADD ${detail}`);
       await this.note(plan, now, r.barTs, { cause: 'ADD_ORDER_UNKNOWN', decisionId, detail: detail.slice(0, 300) });
@@ -465,6 +535,66 @@ export class PlanAddService implements PlanAddPort {
 
   // ---- reads ----
 
+  /**
+   * The first lot's REAL ₹ risk, one lot: its entry order's |fill (else LIMIT) − premium SL| × qty × risk factor ÷ lots
+   * (the order gate's formula). null = the leg has no order (paper / owner leg: the caller uses the original-SL
+   * estimate); 'UNKNOWN' = it has one but it is unreadable (refused).
+   */
+  private async firstLotOrderRisk(l: PlanLegRow, c: PlanContract): Promise<number | null | 'UNKNOWN'> {
+    if (!l.signalOrderId) return null;
+    try {
+      const o = (await this.prisma.signalOrder.findUnique({
+        where: { id: l.signalOrderId },
+        select: { limitPrice: true, fillPrice: true, sl: true, qty: true, lots: true, exchange: true, tradingsymbol: true },
+      })) as { limitPrice: number; fillPrice: number | null; sl: number; qty: number; lots: number | null; exchange: string; tradingsymbol: string } | null;
+      if (!o) return 'UNKNOWN';
+      const price = fin(o.fillPrice) && o.fillPrice > 0 ? o.fillPrice : o.limitPrice;
+      const lots = fin(o.lots) && o.lots > 0 ? o.lots : fin(o.qty) && c.lotSize > 0 ? Math.max(1, Math.round(o.qty / c.lotSize)) : Number.NaN;
+      const vf = riskValueFactor(o.exchange, o.tradingsymbol, this.env);
+      const risk = (Math.abs(price - o.sl) * o.qty * (fin(vf) && vf > 0 ? vf : 1)) / lots;
+      return fin(risk) && risk > 0 && fin(o.sl) && o.sl > 0 ? r2(risk) : 'UNKNOWN';
+    } catch (err) {
+      this.logger.warn(`[trade-plans] first-lot order ${l.signalOrderId} unreadable: ${errText(err)}`);
+      return 'UNKNOWN';
+    }
+  }
+
+  /** The broker's signed net quantity on the contract (sum of rows); null = unreadable / no session. */
+  private async brokerNet(userId: string, c: PlanContract): Promise<number | null> {
+    if (!this.sessions) return null;
+    try {
+      const rows = await this.sessions.withOwnerSession(userId, async (s) => answeredPositions(await s.getPositionsEnvelope()));
+      if (rows === null) return null;
+      let net = 0;
+      for (const r of rows as Array<Record<string, unknown>>) {
+        if (up(r?.exchange) === up(c.exchange) && String(r?.symboltoken ?? '').trim() === c.token) {
+          const q = Number(r?.netqty);
+          if (!Number.isFinite(q)) return null;
+          net += q;
+        }
+      }
+      return net;
+    } catch (err) {
+      this.logger.warn(`[trade-plans] positions unreadable for ${c.tradingsymbol}: ${errText(err)}`);
+      return null;
+    }
+  }
+
+  /** The option's expiry as an IST calendar date 'YYYY-MM-DD': the plan contract's, else the instrument master's. */
+  private async expiryOf(c: PlanContract): Promise<string | null> {
+    if (typeof c.expiry === 'string' && /^\d{4}-\d{2}-\d{2}/.test(c.expiry)) return c.expiry.slice(0, 10);
+    if (!this.market) return null;
+    try {
+      const master = (await this.market.master()) as Array<Record<string, unknown>> | null;
+      const row = (master ?? []).find((m) => m && up(m.exch_seg) === up(c.exchange) && String(m.token ?? '') === c.token);
+      const exp = row ? parseMasterExpiry(row.expiry) : null;
+      if (!exp) return null;
+      return `${exp.getFullYear()}-${String(exp.getMonth() + 1).padStart(2, '0')}-${String(exp.getDate()).padStart(2, '0')}`;
+    } catch {
+      return null;
+    }
+  }
+
   /** Lots the plan holds or has in flight (the actuator / re-entry count). null = could not count (refused). */
   private async committedLots(plan: TradePlanRow): Promise<Lots | null> {
     try {
@@ -472,10 +602,11 @@ export class PlanAddService implements PlanAddPort {
       const legLots = legs.reduce((s, l) => s + (fin(l.lots) && l.lots > 0 ? l.lots : 1), 0);
       const orders = (await this.prisma.signalOrder.findMany({
         where: { planId: plan.id, status: { in: [...IN_FLIGHT_ORDER_STATUSES, FILLED_ORDER_STATUS] } },
-        select: { id: true, status: true, lots: true, qty: true, planIntent: true },
-      })) as Array<{ id: string; status: string; lots: number | null; qty: number; planIntent: string | null }>;
+        select: { id: true, status: true, lots: true, qty: true, planIntent: true, filledAt: true, fillQty: true },
+      })) as OrderRow[];
       const adding = orders.filter((o) => o.planIntent === null || LOT_ADDING_INTENTS.includes(up(o.planIntent)));
-      const filled = adding.filter((o) => o.status === FILLED_ORDER_STATUS);
+      // A PARTIAL that has filled is counted as filled (bound or not), never as still working.
+      const filled = adding.filter(hasFill);
       const bound = filled.length
         ? new Set(
             ((await this.prisma.tradePlanLeg.findMany({
@@ -487,7 +618,7 @@ export class PlanAddService implements PlanAddPort {
       const lotSize = plan.body?.contract?.lotSize;
       const lotsOf = (o: { lots: number | null; qty: number }) =>
         fin(o.lots) && o.lots > 0 ? o.lots : fin(lotSize) && lotSize > 0 && fin(o.qty) ? Math.max(1, Math.ceil(o.qty / lotSize)) : 1;
-      const inFlight = adding.filter((o) => IN_FLIGHT_ORDER_STATUSES.includes(o.status)).reduce((s, o) => s + lotsOf(o), 0);
+      const inFlight = adding.filter((o) => IN_FLIGHT_ORDER_STATUSES.includes(o.status) && !hasFill(o)).reduce((s, o) => s + lotsOf(o), 0);
       const unbound = filled.filter((o) => !bound.has(o.id)).reduce((s, o) => s + lotsOf(o), 0);
       const held = Math.max(fin(plan.lotsOpen) ? plan.lotsOpen : 0, legLots);
       return { held, inFlight, unbound, note: `held ${held}, in flight ${inFlight}, filled unbound ${unbound}` };
@@ -537,3 +668,101 @@ export class PlanAddService implements PlanAddPort {
     }
   }
 }
+
+// ---- the pending-ADD sweep (scheduler pass + boot recovery) ----
+
+export interface PendingAddSweepDeps {
+  store: Pick<PlanStore, 'resolvePendingAdd'>;
+  prisma: {
+    signalOrder: { findMany: (args: unknown) => Promise<unknown> };
+    tradePlanLeg: { findMany: (args: unknown) => Promise<unknown> };
+  };
+  /** The executor's fill wait (s): an ADD with no order after 1 bar + this is dead. */
+  fillWaitSec: number;
+  /** Ops alert (key, text) — one per UNCERTAIN order; `alerted` dedupes across passes. */
+  alert?: (key: string, text: string) => Promise<unknown>;
+  alerted?: Set<string>;
+  log?: (msg: string) => void;
+}
+
+export interface PendingAddSweepResult {
+  released: number;
+  filled: number;
+  kept: number;
+}
+
+/**
+ * Settle every IN_TRADE plan's pending ADD that its order path can no longer settle (a restart loses the in-memory
+ * executor hooks; an executor that was never reached leaves no order). Per plan with body.pendingAdd, the plan's ADD
+ * orders created since the ask (pendingAdd.barTs):
+ *   none, and older than 1 bar + fillWaitSec           → REJECTED ADD_NO_ORDER
+ *   any filled (FILLED / PARTIAL with a fill) and bound → FILLED (the hand-off booked it); filled unbound → left (it will)
+ *   any CLAIMED / PLACED / PARTIAL with no fill         → left (still working)
+ *   any UNCERTAIN                                       → kept locked + one ops alert per order
+ *   all REJECTED / CANCELLED / FAILED / BLOCKED, no fill → REJECTED ADD_ORDER_DEAD
+ *   the venue session over (closed, or the ask was on an earlier IST day) with no in-flight order → REJECTED ADD_SESSION_END
+ * Never throws (a failing plan is logged and skipped).
+ */
+export async function sweepPendingAdds(deps: PendingAddSweepDeps, plans: readonly TradePlanRow[], now: Date): Promise<PendingAddSweepResult> {
+  const res: PendingAddSweepResult = { released: 0, filled: 0, kept: 0 };
+  const log = deps.log ?? (() => undefined);
+  const resolve = async (p: TradePlanRow, outcome: 'FILLED' | 'REJECTED', detail: string) => {
+    const r = await deps.store.resolvePendingAdd(p.id, outcome, now, 'code', detail.slice(0, 300));
+    if (r.ok) {
+      if (outcome === 'FILLED') res.filled++;
+      else res.released++;
+      log(`[trade-plans] ${p.id} pending ADD → ${outcome} (${detail})`);
+    }
+  };
+  for (const p of plans) {
+    const pending = p.status === 'IN_TRADE' ? pendingAddOf(p) : null;
+    if (!pending || !fin(pending.barTs)) continue;
+    try {
+      const orders = ((await deps.prisma.signalOrder.findMany({
+        where: { planId: p.id, planIntent: 'ADD', createdAt: { gte: new Date(pending.barTs) } },
+        select: { id: true, status: true, fillQty: true, filledAt: true, createdAt: true },
+      })) ?? []) as Array<{ id: string; status: string; fillQty: number | null; filledAt: Date | null }>;
+      const askedAt = pending.barTs + BAR_MS;
+      const exchange = p.body?.contract?.exchange ?? (p.body?.underlyingRef?.exchange || 'NSE');
+      const sessionOver = minutesToClose(exchange, now) === null || istDate(askedAt) !== istDate(now.getTime());
+
+      if (orders.length === 0) {
+        if (now.getTime() - askedAt > BAR_MS + Math.max(0, deps.fillWaitSec) * 1000) await resolve(p, 'REJECTED', 'ADD_NO_ORDER: no ADD order since the ask');
+        else if (sessionOver) await resolve(p, 'REJECTED', 'ADD_SESSION_END: the session ended with no ADD order');
+        else res.kept++;
+        continue;
+      }
+      const filled = orders.filter(hasFill);
+      if (filled.length) {
+        const bound = ((await deps.prisma.tradePlanLeg.findMany({
+          where: { planId: p.id, signalOrderId: { in: filled.map((o) => o.id) } },
+          select: { signalOrderId: true },
+        })) ?? []) as Array<{ signalOrderId: string | null }>;
+        if (bound.length) await resolve(p, 'FILLED', `ADD order ${bound[0].signalOrderId} filled and booked`);
+        else res.kept++;
+        continue;
+      }
+      if (orders.some((o) => ['CLAIMED', 'PLACED', 'PARTIAL'].includes(o.status))) {
+        res.kept++;
+        continue;
+      }
+      const uncertain = orders.filter((o) => o.status === 'UNCERTAIN');
+      if (uncertain.length) {
+        res.kept++;
+        for (const o of uncertain) {
+          if (deps.alerted?.has(o.id)) continue;
+          deps.alerted?.add(o.id);
+          await deps.alert?.(`plan-add-uncertain:${o.id}`, `Plan ${p.id} ADD order ${o.id} is UNCERTAIN — it may exist; check the broker. The plan's pending ADD stays locked.`).catch(() => undefined);
+        }
+        continue;
+      }
+      await resolve(p, 'REJECTED', `ADD_ORDER_DEAD: ${orders.map((o) => `${o.id} ${o.status}`).join(', ')} — no fill`);
+    } catch (err) {
+      log(`[trade-plans] ${p.id} pending ADD sweep failed: ${errText(err)}`);
+    }
+  }
+  return res;
+}
+
+/** Default ops alert for the sweep (Telegram ops channel; cooldown per key). */
+export const pendingAddAlert = (key: string, text: string) => sendOpsAlert(key, text);

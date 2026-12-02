@@ -481,6 +481,20 @@ describe('PlanAdoptionService.sweep', () => {
     expect(w.repo.events).toEqual(expect.arrayContaining([expect.objectContaining({ actor: 'code', payload: expect.objectContaining({ cause: 'APP_EXIT' }) })]));
   });
 
+  it('the position is gone (owner exit): an open PAPER ADD leg on the plan is closed at the broker exit price too (Task 30)', async () => {
+    const w = world();
+    w.trackers.push(tracker({ status: 'CLOSED', exitPrice: 131 }));
+    seedPlan(w.repo);
+    w.repo.legs.push(leg({ id: 'live', underlyingPrice: 25900 }));
+    w.repo.legs.push(leg({ id: 'paper-add', kind: 'ADD', mode: 'PAPER', price: 140, signalOrderId: null, underlyingPrice: 25950 }));
+    w.setBook({ status: true, data: [] });
+    await w.build().sweep('u1', NOW);
+    const paper = w.repo.legs.find((l) => l.id === 'paper-add')!;
+    expect(paper).toEqual(expect.objectContaining({ closedAt: NOW, exitPrice: 131 }));
+    expect((paper as unknown as { pnl: number }).pnl).toBeCloseTo((131 - 140) * 75, 2);
+    expect(w.repo.legs.find((l) => l.id === 'live')).toEqual(expect.objectContaining({ closedAt: NOW, exitPrice: 131 }));
+  });
+
   it('owner exit closes the open legs; after an app re-entry facts().avgEntryUnderlying reflects only the new leg', async () => {
     const w = world();
     w.trackers.push(tracker({ status: 'CLOSED', exitPrice: 131 }));

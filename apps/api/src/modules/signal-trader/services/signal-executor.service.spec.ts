@@ -122,6 +122,27 @@ describe('SignalExecutorService', () => {
     expect(t.orders.get('o1')?.status).toBe('CANCELLED');
     expect(t.repo.recordSlVerdict).not.toHaveBeenCalled();
   });
+  it('a CANCELLED order with no fill reaches onUnfilled (never onRejected); a REJECTED one never reaches onUnfilled', async () => {
+    const t = make({ book: [[{ orderid: 'B1', ordertag: 'sgdec1', status: 'open' }]] });
+    t.svc.followUp = jest.fn(async () => undefined);
+    await t.svc.place({ ...input, fillWaitSec: 0 });
+    const real = SignalExecutorService.prototype.followUp.bind(t.svc);
+    const books = [[{ orderid: 'B1', status: 'open' }], [{ orderid: 'B1', status: 'cancelled', filledshares: '0' }]];
+    t.session.getOrderBookEnvelope.mockImplementation(async () => ({ status: true, data: books.length > 1 ? books.shift() : books[0] }));
+    const onUnfilled = jest.fn(async () => undefined);
+    const onRejected = jest.fn(async () => undefined);
+    await real('o1', 'B1', 'sgdec1', { ...input, fillWaitSec: 0, onUnfilled, onRejected });
+    expect(onUnfilled).toHaveBeenCalledTimes(1);
+    expect(onUnfilled).toHaveBeenCalledWith(expect.stringMatching(/cancelled/));
+    expect(onRejected).not.toHaveBeenCalled();
+
+    const t2 = make({ book: [[{ orderid: 'B1', ordertag: 'sgdec1', status: 'rejected', text: 'Insufficient Funds', filledshares: '0' }]] });
+    t2.svc.followUp = jest.fn(async () => undefined);
+    await t2.svc.place(input);
+    const unfilled2 = jest.fn(async () => undefined);
+    await SignalExecutorService.prototype.followUp.bind(t2.svc)('o1', 'B1', 'sgdec1', { ...input, onUnfilled: unfilled2 });
+    expect(unfilled2).not.toHaveBeenCalled();
+  });
   it('a definitive REJECTED (at placement or later in the book) reaches onRejected with the broker reason', async () => {
     const onRejected = jest.fn(async () => undefined);
     const t = make({ placement: { status: 'REJECTED', orderId: '', message: 'RMS:Margin Exceeds,Required:15377, Available:900' } });

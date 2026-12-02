@@ -8,6 +8,7 @@ import { atmCandidates, engineContract, ENGINE_LIQUIDITY, optionFutureSpot, pick
 import { istDayAt, sessionStartOf } from '../../entry-engine/domain/engine-inputs';
 import { EntryEngineRepository } from '../../entry-engine/entry-engine.repository';
 import { parseMasterExpiry } from '../../market-data/services/master-contract';
+import { OwnerBrokerSessionProvider } from '../../sentinel-executor/services/owner-broker-session.provider';
 import { segmentFor } from '../../signal-trader/domain/contract-resolver';
 import { slEnforceability } from '../../signal-trader/domain/execution';
 import { ceilToTick, floorToTick, marketableLimit, type EntryPlan } from '../../signal-trader/domain/gate';
@@ -23,6 +24,7 @@ import { countCommittedLots, type CommittedLots } from '../repositories/committe
 import { TradePlanRepository } from '../repositories/trade-plan.repository';
 import { parseTradePlansConfig, type TradePlansConfig } from '../trade-plans.config';
 import { OWNER_ORDERS, TRADE_PLANS_CONFIG, type OwnerOrdersPort, type PlanReentryPort } from '../trade-plans.tokens';
+import { brokerNetOn } from './plan-add.service';
 import { landPlanFact } from './plan-handoff.service';
 import { PlanStore } from './plan-store.service';
 
@@ -98,7 +100,7 @@ interface Ready {
  *   PAPER (TRADE_PLAN_REENTRY=paper, TRADE_PLANS≠on, or a non-live plan): a PAPER REENTRY leg at the contract LTP,
  *   reEntriesUsed + 1, IN_TRADE (version-locked); it settles through the actuator's paper close path.
  *   LIVE (TRADE_PLAN_REENTRY=on, TRADE_PLANS=on, plan mode live): owner resting order on THE chosen contract (unknown →
- *   refuse), SL enforceability, then SignalExecutorService.place({ source 'plan', intent 'REENTRY', decisionId
+ *   refuse), the broker net on it must be 0 (unreadable → OWNER_POSITION_UNKNOWN, else OWNER_POSITION_OPEN), SL enforceability, then SignalExecutorService.place({ source 'plan', intent 'REENTRY', decisionId
  *   'plan-reentry:<planId>:<barTs>', 1-lot LIMIT }) — the order gate, desk guard, kill switch and LIVE_TRADING_ENABLED
  *   are enforced inside place(). PLACED / UNCERTAIN → ENTRY_PENDING (the fill binds through the hand-off).
  *
@@ -127,6 +129,8 @@ export class PlanReentryService implements PlanReentryPort {
     @Optional() @Inject(EntryEngineRepository) private readonly engineRepo?: Pick<EntryEngineRepository, 'strikeLiquidity'> | null,
     @Optional() @Inject(SignalTraderRepository) private readonly signalRepo?: Pick<SignalTraderRepository, 'mcxFutures'> | null,
     @Optional() @Inject(PLAN_REENTRY_ENV) env?: Env | null,
+    // The owner's BORROWED broker session: the live re-entry's broker-net check (never a second login).
+    @Optional() @Inject(OwnerBrokerSessionProvider) private readonly sessions?: Pick<OwnerBrokerSessionProvider, 'withOwnerSession'> | null,
   ) {
     // No config wired → env-less defaults: TRADE_PLAN_REENTRY off, nothing runs.
     this.cfg = cfg ?? parseTradePlansConfig({});
@@ -349,6 +353,11 @@ export class PlanReentryService implements PlanReentryPort {
     if (ownerBlocks('RE_ENTER', resting)) {
       return refuse('OWNER_RESTING_ORDER', resting === null ? `owner order book unreadable for ${c.tradingsymbol} (unknown = resting)` : `the owner has a resting order on ${c.tradingsymbol} (owner wins)`);
     }
+    // Final-fix item 5: the broker must be FLAT on THE chosen contract (an owner / earlier position on it → no re-entry
+    // on top). Unreadable → refused (unknown = open).
+    const net = await brokerNetOn(this.sessions, plan.userId, c, (m) => this.logger.warn(m));
+    if (net === null) return refuse('OWNER_POSITION_UNKNOWN', `broker positions unreadable for ${c.tradingsymbol} — no live re-entry`);
+    if (net !== 0) return refuse('OWNER_POSITION_OPEN', `broker net ${net} on ${c.tradingsymbol} ≠ 0 — no live re-entry on top of an open position`);
     const enf = slEnforceability(this.env, plan.userId, c.exchange, c.tradingsymbol);
     if (!enf.ok) return refuse('SL_NOT_ENFORCEABLE', enf.detail);
 
@@ -533,11 +542,12 @@ export class PlanReentryService implements PlanReentryPort {
       reverted = false;
       if (p.status !== 'ENTRY_PENDING') return null;
       reverted = true;
-      return { patch: { status: 'WATCHING' }, events: [this.event(now, barTs, 'STATUS', { from: 'ENTRY_PENDING', to: 'WATCHING', ...info })] };
+      // Final-fix item 6: {status}, NEVER {to} — a refused re-entry is not an exit (repo.lastExitAt keys on payload.to).
+      return { patch: { status: 'WATCHING' }, events: [this.event(now, barTs, 'STATUS', { from: 'ENTRY_PENDING', status: 'WATCHING', ...info })] };
     });
     if (w && reverted) return '';
     if (w && w.status === 'WATCHING') {
-      await this.repo.appendEvent({ ...this.event(now, barTs, 'STATUS', { from: 'WATCHING', to: 'WATCHING', ...info }), planId, version: w.version }).catch(() => undefined);
+      await this.repo.appendEvent({ ...this.event(now, barTs, 'STATUS', { from: 'WATCHING', status: 'WATCHING', ...info }), planId, version: w.version }).catch(() => undefined);
       return '';
     }
     if (!w) this.logger.error(`[trade-plans] ${planId} re-entry refused (${info.limit}) but the plan could not be put back to WATCHING`);

@@ -113,9 +113,10 @@ interface Rig {
   executor: { place: jest.Mock };
   owner: { restingOn: jest.Mock };
   quotes: { ltp: jest.Mock };
+  sessions: { withOwnerSession: jest.Mock };
 }
 
-function rig(o: { cfg?: TradePlansConfig; plan?: Partial<TradePlanRow>; facts?: Partial<PlanGateFacts>; spot?: Record<string, number>; ltp?: Record<string, number>; resting?: boolean | null } = {}): Rig {
+function rig(o: { cfg?: TradePlansConfig; plan?: Partial<TradePlanRow>; facts?: Partial<PlanGateFacts>; spot?: Record<string, number>; ltp?: Record<string, number>; resting?: boolean | null; positions?: Array<Record<string, unknown>> | null } = {}): Rig {
   const state = { plan: planRow(o.plan) };
   const events: NewPlanEvent[] = [];
   const repo = {
@@ -155,6 +156,10 @@ function rig(o: { cfg?: TradePlansConfig; plan?: Partial<TradePlanRow>; facts?: 
   const prices = o.ltp ?? { '501': 118, '500': 160, '502': 80, '702': 40 };
   const quotes = { ltp: jest.fn(async (_u: string, token: string) => prices[token] ?? null) };
   const owner = { restingOn: jest.fn(async () => (o.resting === undefined ? false : o.resting)) };
+  // Broker positions (final-fix item 5): default flat (no row on any contract); null = unanswered.
+  const positions = o.positions === undefined ? [] : o.positions;
+  const session = { getPositionsEnvelope: jest.fn(async () => (positions === null ? {} : { status: true, data: positions })) };
+  const sessions = { withOwnerSession: jest.fn(async (_u: string, fn: (s: unknown) => Promise<unknown>) => fn(session)) };
   const svc = new PlanReentryService(
     repo as never,
     store as never,
@@ -168,8 +173,9 @@ function rig(o: { cfg?: TradePlansConfig; plan?: Partial<TradePlanRow>; facts?: 
     null,
     null,
     ENV,
+    sessions as never,
   );
-  return { svc, state, events, repo, store, prisma, executor, owner, quotes };
+  return { svc, state, events, repo, store, prisma, executor, owner, quotes, sessions };
 }
 
 const statusEvents = (r: Rig) => r.events.filter((e) => e.kind === 'STATUS');
@@ -215,7 +221,7 @@ describe('PlanReentryService.reenter', () => {
     expect(out.detail).toMatch(/REENTRY_PER_DAY/);
     expect(r.repo.addLeg).not.toHaveBeenCalled();
     expect(r.state.plan.status).toBe('WATCHING');
-    expect(statusEvents(r)[0].payload).toMatchObject({ from: 'ENTRY_PENDING', to: 'WATCHING', limit: 'REENTRY_PER_DAY' });
+    expect(statusEvents(r)[0].payload).toMatchObject({ from: 'ENTRY_PENDING', status: 'WATCHING', limit: 'REENTRY_PER_DAY' });
   });
 
   it('re-entries per plan used up → REENTRY_PER_PLAN, no leg', async () => {
@@ -272,7 +278,7 @@ describe('PlanReentryService.reenter', () => {
       expect.anything(),
     );
     // Reverted from ENTRY_PENDING first (STAND_ASIDE is refused on an ENTRY_PENDING plan).
-    expect(statusEvents(r)[0].payload).toMatchObject({ from: 'ENTRY_PENDING', to: 'WATCHING', limit: 'RISK_OVER_CAP' });
+    expect(statusEvents(r)[0].payload).toMatchObject({ from: 'ENTRY_PENDING', status: 'WATCHING', limit: 'RISK_OVER_CAP' });
   });
 
   it("live: place called with source 'plan', intent 'REENTRY', decisionId 'plan-reentry:p1:<barTs>', 1 lot LIMIT; plan ENTRY_PENDING", async () => {
@@ -328,7 +334,7 @@ describe('PlanReentryService.reenter', () => {
     const out = await r.svc.reenter('p1', NOW, 'WAIT_MET');
     expect(out.status).toBe('BLOCKED');
     expect(r.state.plan.status).toBe('WATCHING');
-    expect(statusEvents(r).pop()?.payload).toMatchObject({ from: 'ENTRY_PENDING', to: 'WATCHING', limit: 'REENTRY_LOSS_STOP' });
+    expect(statusEvents(r).pop()?.payload).toMatchObject({ from: 'ENTRY_PENDING', status: 'WATCHING', limit: 'REENTRY_LOSS_STOP' });
   });
 
   it('broker REJECTED → back to WATCHING (never ENTRY_PENDING with no order)', async () => {
@@ -415,6 +421,46 @@ describe('PlanReentryService.reenter', () => {
     const out = await r.svc.reenter('p1', NOW, 'WAIT_MET');
     expect(out.status).toBe('FAILED');
     expect(r.state.plan.status).toBe('ENTRY_PENDING');
+  });
+
+  // ---- final fix wave ----
+
+  it('item 5: live re-entry needs the broker FLAT on the chosen contract: unreadable → OWNER_POSITION_UNKNOWN, non-zero → OWNER_POSITION_OPEN', async () => {
+    const unread = rig({ cfg: LIVE, plan: { mode: 'live' }, positions: null });
+    const a = await unread.svc.reenter('p1', NOW, 'WAIT_MET');
+    expect(a.detail).toMatch(/^OWNER_POSITION_UNKNOWN/);
+    expect(unread.executor.place).not.toHaveBeenCalled();
+    expect(unread.state.plan.status).toBe('WATCHING');
+    const open = rig({ cfg: LIVE, plan: { mode: 'live' }, positions: [{ exchange: 'NFO', symboltoken: '501', netqty: '75' }] });
+    const b = await open.svc.reenter('p1', NOW, 'WAIT_MET');
+    expect(b.detail).toMatch(/^OWNER_POSITION_OPEN/);
+    expect(open.executor.place).not.toHaveBeenCalled();
+    // A position on ANOTHER contract, or a closed row (net 0), does not block.
+    const other = rig({ cfg: LIVE, plan: { mode: 'live' }, positions: [{ exchange: 'NFO', symboltoken: '999', netqty: '75' }, { exchange: 'NFO', symboltoken: '501', netqty: '0' }] });
+    expect((await other.svc.reenter('p1', NOW, 'WAIT_MET')).status).toBe('DONE');
+    expect(other.sessions.withOwnerSession).toHaveBeenCalledWith(OWNER, expect.any(Function));
+    // Paper never reads the broker positions.
+    const paper = rig();
+    await paper.svc.reenter('p1', NOW, 'WAIT_MET');
+    expect(paper.sessions.withOwnerSession).not.toHaveBeenCalled();
+  });
+
+  it('item 6: a refused re-entry is NOT an exit — the revert STATUS events carry status WATCHING, never `to`', async () => {
+    // ENTRY_PENDING → WATCHING revert
+    const r = rig({ facts: { reentriesToday: 6 } });
+    await r.svc.reenter('p1', NOW, 'WAIT_MET');
+    const ev = statusEvents(r);
+    expect(ev.length).toBeGreaterThan(0);
+    for (const e of ev) {
+      expect(e.payload).not.toHaveProperty('to');
+      expect(e.payload).toMatchObject({ status: 'WATCHING' });
+    }
+    // a plan already WATCHING: the refusal's STATUS event has no `to` either
+    const w = rig({ cfg: LIVE, plan: { mode: 'live', status: 'WATCHING' }, positions: null });
+    await w.svc.reenter('p1', NOW, 'WAIT_MET');
+    const wev = statusEvents(w);
+    expect(wev.length).toBeGreaterThan(0);
+    for (const e of wev) expect(e.payload).not.toHaveProperty('to');
   });
 
   it('MCX GOLDM: sized with the ₹10/pt/lot value factor (lotSize 100 × 0.1), order risk ≤ ₹2,000', async () => {

@@ -685,7 +685,7 @@ describe('sweepClaimOrphans (final-fix item 7)', () => {
   it('a plan CLAIMED row older than 10 min whose ordertag is not in the broker book → FAILED CLAIM_ORPHAN (guarded on CLAIMED)', async () => {
     const d = deps([row()], [{ ordertag: 'other', orderid: '9', status: 'complete' }]);
     expect(await sweepClaimOrphans(d as never, T)).toEqual({ failed: 1, kept: 0 });
-    const q = d.prisma.signalOrder.findMany.mock.calls[0][0] as { where: Record<string, unknown> };
+    const q = (d.prisma.signalOrder.findMany.mock.calls as unknown as Array<[{ where: Record<string, unknown> }]>)[0][0];
     expect(q.where).toEqual({ planId: { not: null }, status: 'CLAIMED', createdAt: { lt: new Date(T.getTime() - 10 * 60_000) } });
     expect(d.prisma.signalOrder.updateMany).toHaveBeenCalledWith({
       where: { id: 'o1', status: 'CLAIMED' },

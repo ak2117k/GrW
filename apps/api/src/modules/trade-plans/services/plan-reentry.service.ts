@@ -325,9 +325,10 @@ export class PlanReentryService implements PlanReentryPort {
       });
     } catch (err) {
       // No leg: the plan must not claim a position. reEntriesUsed stays counted (over-count = fail closed).
+      // {status}, NEVER {to}: a failed entry is not an exit (repo.lastExitAt keys on payload.to).
       await landPlanFact(this.repo, plan.id, (p) =>
         p.status === 'IN_TRADE' && p.reEntriesUsed === plan.reEntriesUsed + 1
-          ? { patch: { status: 'WATCHING', lotsOpen: 0 }, events: [this.event(now, r.barTs, 'STATUS', { from: 'IN_TRADE', to: 'WATCHING', cause: 'REENTRY_PAPER_LEG_FAILED', detail: errText(err).slice(0, 300) })] }
+          ? { patch: { status: 'WATCHING', lotsOpen: 0 }, events: [this.event(now, r.barTs, 'STATUS', { from: 'IN_TRADE', status: 'WATCHING', cause: 'REENTRY_PAPER_LEG_FAILED', detail: errText(err).slice(0, 300) })] }
           : null,
       ).catch(() => undefined);
       return out('FAILED', `PAPER_LEG_FAILED: ${errText(err)}`);

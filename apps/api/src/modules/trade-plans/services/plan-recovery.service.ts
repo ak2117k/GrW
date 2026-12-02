@@ -30,7 +30,8 @@ export const SILENT_CHECK_MS = 5 * 60_000;
  * the scheduler (Task 23 should import it). A wait met on a bar is the scheduler's to act on only when THIS process was
  * already up at that bar's pass (bootAt <= bar close + offset); otherwise the pass ran in no process → stale.
  */
-export const PLAN_CRON_OFFSET_MS = 20_000;
+export { PLAN_CRON_OFFSET_MS } from '../domain/schedule';
+import { PLAN_CRON_OFFSET_MS } from '../domain/schedule';
 /** Exit retries: at most one per 15m bar, at most this many, then a terminal ops alert. */
 export const MAX_EXIT_RETRIES = 4;
 /** Exit refusals that are configuration, not transient: never retried. */

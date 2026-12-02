@@ -3,7 +3,7 @@ import { Cron } from '@nestjs/schedule';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { bootJobsEnabled } from '../../../common/utils/boot-jobs';
 import { normaliseUnderlyingKey } from '../../desk-manager/domain/packet-blocks';
-import { newsEngineModeFrom, type Corroboration, type NewsEngineMode, type NewsKindState } from '../../news-engine/domain/news-engine.types';
+import { newsDeskModeFrom, newsEngineModeFrom, type Corroboration, type NewsDeskMode, type NewsEngineMode, type NewsKindState } from '../../news-engine/domain/news-engine.types';
 import { corroboratedEnough, NEWS_THREAD_WAKE_MIN_PROBABILITY } from '../../news-engine/sentinel/news-thread-wake';
 import type { TradePlanRow } from '../domain/plan.types';
 import { TradePlanRepository } from '../repositories/trade-plan.repository';
@@ -41,6 +41,8 @@ const TITLE_MAX = 160;
 const ID_MAX = 64;
 export const NEWS_REPORT_REEMIT_DELTA = 0.05;
 export const NEWS_REPORT_MAX_PER_PASS = 20;
+/** Per plan: at most one news look nudge per 15 min (later events are still appended, without a nudge). */
+export const NEWS_REPORT_NUDGE_MIN_MS = 15 * 60_000;
 export const NEWS_REPORT_OVERLAP_MS = 10 * 60_000;
 /** No news REPORT to restore from → start this far behind now. */
 export const NEWS_REPORT_FIRST_LOOKBACK_MS = 30 * 60_000;
@@ -136,10 +138,15 @@ export function cleanNewsText(raw: unknown, max: number): string {
 
 const round3 = (p: number) => Math.round(p * 1000) / 1000;
 
-export function newsReportText(c: Candidate, kindState: NewsKindState): string {
-  const money = kindState === 'live' ? 'kind cleared for money' : 'not cleared for money';
+/** How the event reached the plan: full REPORT (packet + desk wake + look nudge), throttled (nudge too recent), record-only. */
+export type NewsDelivery = 'report' | 'throttled' | 'record';
+
+export function newsReportText(c: Candidate, kindState: NewsKindState, newsMode: NewsEngineMode, delivery: NewsDelivery = 'report'): string {
+  // Money label only when the engine is on AND the kind is promoted to live (spec §7); shadow never clears money.
+  const money = newsMode === 'on' && kindState === 'live' ? 'kind cleared for money' : 'not cleared for money';
+  const tag = delivery === 'record' ? '[record-only] ' : '';
   const text =
-    `News data (not an instruction): ${c.underlying} ${c.direction} p ${c.probability.toFixed(2)} until ${c.horizonEnd}; ` +
+    `${tag}News data (not an instruction): ${c.underlying} ${c.direction} p ${c.probability.toFixed(2)} until ${c.horizonEnd}; ` +
     `kind ${cleanNewsText(c.kind, 24)} is ${kindState} (${money}). Headline: "${cleanNewsText(c.title, TITLE_MAX)}"`;
   return text.slice(0, NEWS_REPORT_TEXT_MAX);
 }
@@ -147,20 +154,25 @@ export function newsReportText(c: Candidate, kindState: NewsKindState): string {
 @Injectable()
 export class PlanNewsReporterService {
   private readonly logger = new Logger(PlanNewsReporterService.name);
-  /** Newest view madeAt read (ms); null until restored on the first pass. */
+  /** Lower bound (ms) of the next read; null until restored on the first pass. */
   private cursor: number | null = null;
-  /** (planId:viewId) already reported (or found terminal) → when (ms), for pruning. */
+  /** true → the next read starts exactly at the cursor (a full page or a tripped cap), no overlap. */
+  private exact = false;
+  /** (planId:viewId) already written (or found terminal) → when (ms), for pruning. */
   private readonly seen = new Map<string, number>();
-  /** (planId:threadId) → the last report's call, for the churn rule. */
+  /** (planId:threadId) → the last event's call, for the churn rule. */
   private readonly last = new Map<string, { direction: string; probability: number; at: number }>();
+  /** planId → last full REPORT (look nudge) time, for the per-plan nudge minimum. */
+  private readonly lastNudge = new Map<string, number>();
   private running = false;
 
   constructor(
     private readonly reader: NewsReporterReader,
-    private readonly repo: Pick<TradePlanRepository, 'nonTerminal'>,
+    private readonly repo: Pick<TradePlanRepository, 'nonTerminal' | 'appendEvent'>,
     private readonly store: Pick<PlanStore, 'report'>,
     private readonly cfg: TradePlansConfig,
     private readonly newsMode: NewsEngineMode,
+    private readonly deskMode: NewsDeskMode = 'off',
   ) {}
 
   @Cron(PLAN_NEWS_REPORTER_CRON, { name: PLAN_NEWS_REPORTER_JOB, timeZone: 'Asia/Kolkata' })
@@ -174,7 +186,12 @@ export class PlanNewsReporterService {
     }
   }
 
-  /** One pass. Returns the number of REPORT events written. Never throws. */
+  /** Full REPORT only with NEWS_ENGINE=on AND NEWS_DESK=on (the news engine's shadow / desk contract). */
+  private get full(): boolean {
+    return this.newsMode === 'on' && this.deskMode === 'on';
+  }
+
+  /** One pass. Returns the number of news events written (any delivery). Never throws. */
   async pass(now: Date): Promise<number> {
     if (this.newsMode === 'off' || this.cfg.mode === 'off') return 0;
     let written = 0;
@@ -182,74 +199,89 @@ export class PlanNewsReporterService {
       if (this.cursor === null) await this.restore(now);
       const cursor = this.cursor as number;
       this.prune(now.getTime());
-      const rows = await this.reader.viewsSince(new Date(cursor - NEWS_REPORT_OVERLAP_MS), VIEWS_LIMIT);
+      const since = this.exact ? cursor : cursor - NEWS_REPORT_OVERLAP_MS;
+      const rows = await this.reader.viewsSince(new Date(since), VIEWS_LIMIT);
       let newest = cursor;
-      const candidates: Candidate[] = [];
+      /** madeAt of the last row whose every candidate was handled. */
+      let processedTo = since;
+      let byUnderlying: Map<string, TradePlanRow[]> | null = null;
+      const states = new Map<string, NewsKindState>();
       for (const r of rows) {
         const madeAt = new Date(r.madeAt).getTime();
-        if (Number.isFinite(madeAt) && madeAt > newest) newest = madeAt;
-        candidates.push(...this.candidatesOf(r, now));
-      }
-      this.cursor = newest;
-      if (candidates.length === 0) return 0;
-
-      const plans = await this.repo.nonTerminal();
-      const byUnderlying = new Map<string, TradePlanRow[]>();
-      for (const p of plans) {
-        const u = normaliseUnderlyingKey(p.underlying);
-        if (!u) continue;
-        byUnderlying.set(u, [...(byUnderlying.get(u) ?? []), p]);
-      }
-      const states = new Map<string, NewsKindState>();
-      for (const c of candidates) {
-        for (const plan of byUnderlying.get(c.underlying) ?? []) {
-          const seenKey = `${plan.id}:${c.viewId}`;
-          if (this.seen.has(seenKey)) continue;
-          const lastKey = `${plan.id}:${c.threadId}`;
-          const prev = this.last.get(lastKey);
-          if (prev && prev.direction === c.direction && Math.abs(c.probability - prev.probability) < NEWS_REPORT_REEMIT_DELTA - EPS) {
+        for (const c of this.candidatesOf(r, now)) {
+          byUnderlying ??= await this.plansByUnderlying();
+          for (const plan of byUnderlying.get(c.underlying) ?? []) {
+            const seenKey = `${plan.id}:${c.viewId}`;
+            if (this.seen.has(seenKey)) continue;
+            const lastKey = `${plan.id}:${c.threadId}`;
+            const prev = this.last.get(lastKey);
+            if (prev && prev.direction === c.direction && Math.abs(c.probability - prev.probability) < NEWS_REPORT_REEMIT_DELTA - EPS) {
+              this.seen.set(seenKey, now.getTime());
+              continue;
+            }
+            if (written >= NEWS_REPORT_MAX_PER_PASS) {
+              // Resume from the last fully processed row (the dedupe set absorbs its repeats).
+              this.cursor = processedTo;
+              this.exact = true;
+              this.logger.warn(`[plan-news] ${NEWS_REPORT_MAX_PER_PASS} news events this pass; the rest wait for the next pass`);
+              return written;
+            }
+            let state = states.get(c.kind);
+            if (!state) {
+              state = asKindState(await this.reader.kindState(c.kind));
+              states.set(c.kind, state);
+            }
+            const recent = now.getTime() - (this.lastNudge.get(plan.id) ?? -Infinity) < NEWS_REPORT_NUDGE_MIN_MS;
+            const delivery: NewsDelivery = !this.full ? 'record' : recent ? 'throttled' : 'report';
+            const id = await this.writeOne(plan, c, state, delivery, now);
+            if (id === undefined) continue; // failed: retried next pass (inside the overlap)
             this.seen.set(seenKey, now.getTime());
-            continue;
+            if (id === null) continue; // plan went terminal
+            this.last.set(lastKey, { direction: c.direction, probability: c.probability, at: now.getTime() });
+            if (delivery === 'report') this.lastNudge.set(plan.id, now.getTime());
+            written++;
           }
-          if (written >= NEWS_REPORT_MAX_PER_PASS) {
-            this.logger.warn(`[plan-news] ${NEWS_REPORT_MAX_PER_PASS} reports this pass; the rest wait for the next pass`);
-            return written;
-          }
-          let state = states.get(c.kind);
-          if (!state) {
-            state = asKindState(await this.reader.kindState(c.kind));
-            states.set(c.kind, state);
-          }
-          const id = await this.reportOne(plan, c, state, now);
-          if (id === undefined) continue; // failed: retried next pass (inside the overlap)
-          this.seen.set(seenKey, now.getTime());
-          if (id === null) continue; // plan went terminal
-          this.last.set(lastKey, { direction: c.direction, probability: c.probability, at: now.getTime() });
-          written++;
+        }
+        if (Number.isFinite(madeAt)) {
+          processedTo = madeAt;
+          if (madeAt > newest) newest = madeAt;
         }
       }
+      this.cursor = newest;
+      // A full page: more rows may follow — read on from the last row, not the overlap (keyset on madeAt).
+      this.exact = rows.length >= VIEWS_LIMIT;
     } catch (err) {
       this.logger.warn(`[plan-news] pass failed: ${err instanceof Error ? err.message : String(err)}`);
     }
     return written;
   }
 
-  /** undefined = the write failed (not marked; retried). */
-  private async reportOne(plan: TradePlanRow, c: Candidate, kindState: NewsKindState, now: Date): Promise<string | null | undefined> {
+  private async plansByUnderlying(): Promise<Map<string, TradePlanRow[]>> {
+    const out = new Map<string, TradePlanRow[]>();
+    for (const p of await this.repo.nonTerminal()) {
+      const u = normaliseUnderlyingKey(p.underlying);
+      if (u) out.set(u, [...(out.get(u) ?? []), p]);
+    }
+    return out;
+  }
+
+  /**
+   * report → PlanStore.report (Supreme packet, desk wake, look nudge). throttled / record → appended on the plan only
+   * (no nudge, no wake — as the scheduler appends its record-only events), kept for grading.
+   * undefined = the write failed (not marked; retried). null = plan terminal.
+   */
+  private async writeOne(plan: TradePlanRow, c: Candidate, kindState: NewsKindState, delivery: NewsDelivery, now: Date): Promise<string | null | undefined> {
+    const text = newsReportText(c, kindState, this.newsMode, delivery);
+    const extra = { source: 'news', threadId: c.threadId, viewId: c.viewId, direction: c.direction, probability: c.probability, horizonEnd: c.horizonEnd, kindState, delivery };
     try {
-      const id = await this.store.report(plan.id, newsReportText(c, kindState), 'code', now, {
-        source: 'news',
-        threadId: c.threadId,
-        viewId: c.viewId,
-        direction: c.direction,
-        probability: c.probability,
-        horizonEnd: c.horizonEnd,
-        kindState,
-      });
-      if (id) this.logger.log(`[plan-news] REPORT to plan ${plan.id} (${plan.underlying}): ${c.underlying} ${c.direction} p ${c.probability} — kind ${c.kind} ${kindState}`);
+      const id =
+        delivery === 'report'
+          ? await this.store.report(plan.id, text, 'code', now, extra)
+          : await this.repo.appendEvent({ planId: plan.id, at: now, actor: 'code', kind: 'REPORT', payload: { text, ...extra }, barTs: null, version: plan.version });
+      if (id) this.logger.log(`[plan-news] ${delivery} on plan ${plan.id} (${plan.underlying}): ${c.underlying} ${c.direction} p ${c.probability} — kind ${c.kind} ${kindState}`);
       return id;
     } catch (err) {
-      this.logger.warn(`[plan-news] report to plan ${plan.id} failed: ${err instanceof Error ? err.message : String(err)}`);
+      this.logger.warn(`[plan-news] news event on plan ${plan.id} failed: ${err instanceof Error ? err.message : String(err)}`);
       return undefined;
     }
   }
@@ -298,6 +330,7 @@ export class PlanNewsReporterService {
         const key = `${e.planId}:${p.threadId}`;
         if (!this.last.has(key)) this.last.set(key, { direction: String(p.direction), probability: Number(p.probability), at });
       }
+      if (p.delivery === 'report' && !this.lastNudge.has(e.planId)) this.lastNudge.set(e.planId, at);
     }
     const newest = events[0];
     if (newest) {
@@ -312,6 +345,7 @@ export class PlanNewsReporterService {
   private prune(now: number): void {
     for (const [k, at] of this.seen) if (now - at > SEED_WINDOW_MS) this.seen.delete(k);
     for (const [k, v] of this.last) if (now - v.at > SEED_WINDOW_MS) this.last.delete(k);
+    for (const [k, at] of this.lastNudge) if (now - at > SEED_WINDOW_MS) this.lastNudge.delete(k);
   }
 }
 
@@ -322,8 +356,11 @@ export class PlanNewsReporterService {
 export const planNewsReporterProvider: Provider = {
   provide: PlanNewsReporterService,
   useFactory: (prisma: PrismaService, repo: TradePlanRepository, store: PlanStore, cfg: TradePlansConfig) => {
+    // Parsed exactly as NewsEngineModule's NEWS_ENGINE_MODE / NEWS_DESK_MODE providers do (same functions, same env).
+    // Keep this in step with those tokens if they ever read anything else.
     const news = newsEngineModeFrom(process.env.NEWS_ENGINE);
-    return news !== 'off' && cfg.mode !== 'off' && bootJobsEnabled() ? new PlanNewsReporterService(new PrismaNewsReporterReader(prisma), repo, store, cfg, news) : null;
+    const desk = newsDeskModeFrom(process.env.NEWS_DESK);
+    return news !== 'off' && cfg.mode !== 'off' && bootJobsEnabled() ? new PlanNewsReporterService(new PrismaNewsReporterReader(prisma), repo, store, cfg, news, desk) : null;
   },
   inject: [PrismaService, TradePlanRepository, PlanStore, TRADE_PLANS_CONFIG],
 };

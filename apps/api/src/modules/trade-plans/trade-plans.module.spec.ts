@@ -8,11 +8,13 @@ import { Test, type TestingModule } from '@nestjs/testing';
 import { CRON_LEASE_REDIS } from '../../common/cron-lease/cron-lease.redis';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { parseDeskManagerConfig } from '../desk-manager/desk-manager.config';
+import { DESK_OPS } from '../desk-manager/domain/desk.types';
 import { DeskActionsService } from '../desk-manager/services/desk-actions.service';
 import { DeskStateService } from '../desk-manager/services/desk-state.service';
 import { ManagerRunnerService } from '../desk-manager/services/manager-runner.service';
 import { TargetWatchService } from '../desk-manager/services/target-watch.service';
 import { GateBlockRepository } from '../gate-grades/gate-block.repository';
+import { OpsDeskProvider } from '../ops-manager/services/ops-desk.provider';
 import { ReentryWatchService } from '../reentry-watch/reentry-watch.service';
 import { OrderGateService } from '../signal-trader/services/order-gate.service';
 import { SignalExecutorService } from '../signal-trader/services/signal-executor.service';
@@ -197,7 +199,7 @@ describe('TradePlansModule wiring — all flags unset (the real AppModule)', () 
     }
   });
 
-  it('DeskActionsService resolves with PLAN_DESK; desk state + runner get PLAN_DESK; target-watch + re-entry watch get PLAN_OWNERSHIP; DESK_OPS unbound', () => {
+  it('DeskActionsService resolves with PLAN_DESK; desk state + runner get PLAN_DESK; target-watch + re-entry watch get PLAN_OWNERSHIP; DESK_OPS → OpsDeskProvider, off (no read)', async () => {
     const provider = b.ref.get(PlanDeskProvider, { strict: false });
     expect(b.ref.get(PLAN_DESK, { strict: false })).toBe(provider);
     expect(b.ref.get(PLAN_OWNERSHIP, { strict: false })).toBe(provider);
@@ -206,7 +208,15 @@ describe('TradePlansModule wiring — all flags unset (the real AppModule)', () 
     expect(field(b.ref.get(ManagerRunnerService, { strict: false }), 'planDesk')).toBe(provider);
     expect(field(b.ref.get(TargetWatchService, { strict: false }), 'ownership')).toBe(provider);
     expect(field(b.ref.get(ReentryWatchService, { strict: false }), 'ownership')).toBe(provider);
-    expect(field(b.ref.get(DeskStateService, { strict: false }), 'ops') ?? null).toBeNull();
+    // DESK_OPS (M2 Task 29) is bound to the ops manager's read port; OPS_MANAGER unset → disabled, [] with no DB read.
+    const ops = field<OpsDeskProvider>(b.ref.get(DeskStateService, { strict: false }), 'ops');
+    expect(ops).toBeInstanceOf(OpsDeskProvider);
+    expect(ops).toBe(b.ref.get(DESK_OPS, { strict: false }));
+    expect(ops.enabled()).toBe(false);
+    const before = b.calls.length;
+    await expect(ops.openTradingIncidents(new Date())).resolves.toEqual([]);
+    expect(b.calls.slice(before)).toEqual([]);
+    expect(b.calls.filter((c) => /^ops(Incident|Check)\./.test(c))).toEqual([]);
   });
 
   it('the four single-process jobs are not instantiated; no plan cron mounted; no plan listener', () => {

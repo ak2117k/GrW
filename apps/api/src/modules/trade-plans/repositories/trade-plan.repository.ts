@@ -374,6 +374,15 @@ export class TradePlanRepository implements PlanGateReader {
     return r ? (r.at as Date) : null;
   }
 
+  /** The plan's newest event of `kind` (a dedicated query: never limited to a recent-events window). */
+  async lastEventOfKind(planId: string, kind: PlanEventKind): Promise<PlanEventRow | null> {
+    const r = await this.prisma.tradePlanEvent.findFirst({
+      where: { planId, kind },
+      orderBy: [{ at: 'desc' }, { version: 'desc' }, { id: 'desc' }],
+    });
+    return r ? toEvent(r as unknown as Row) : null;
+  }
+
   /** The newest REPORT event recording an actuation of `effect` (the plan look's retry ledger). */
   async lastActuation(planId: string, effect: string): Promise<PlanEventRow | null> {
     const r = await this.prisma.tradePlanEvent.findFirst({

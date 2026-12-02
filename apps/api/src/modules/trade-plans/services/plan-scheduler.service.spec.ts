@@ -4,6 +4,7 @@ import type { TradePlanRepository } from '../repositories/trade-plan.repository'
 import { parseTradePlansConfig, type TradePlansConfig } from '../trade-plans.config';
 import { PLAN_SCHEDULER_KIND, PLAN_SCHEDULER_SUBJECT } from './plan-recovery.service';
 import { PLAN_BAR_CRON, PlanSchedulerService } from './plan-scheduler.service';
+import { PlanRecoveryService } from './plan-recovery.service';
 import { PlanStore } from './plan-store.service';
 
 /** IST wall clock on 2026-12-02 (a Wednesday) → instant. */
@@ -143,9 +144,18 @@ class FakeRepo {
     this.evs.push({ ...e, id });
     return id;
   }
-  async events(planId: string, _n: number) {
+  async events(planId: string, n: number) {
     this.calls++;
-    return this.evs.filter((e) => e.planId === planId).slice().reverse().map((e) => ({ ...e }));
+    return this.evs.filter((e) => e.planId === planId).slice().reverse().slice(0, n).map((e) => ({ ...e }));
+  }
+  async lastEventOfKind(planId: string, kind: string) {
+    this.calls++;
+    const e = this.evs.filter((x) => x.planId === planId && x.kind === kind).pop();
+    return e ? { ...e } : null;
+  }
+  async instance(_kind: string, _subjectId: string) {
+    this.calls++;
+    return null;
   }
   async openLegs(planId: string) {
     this.calls++;
@@ -637,5 +647,84 @@ describe('PlanSchedulerService', () => {
     repo.evs.push({ id: 'eS', planId: p.id, at: ist('10:45:25'), actor: 'trade-agent', kind: 'SL_MOVED', payload: { from: 25970, to: 25990 }, barTs: ms('10:30'), version: 2 });
     await svc.pass(ist('11:00:20'));
     expect(repo.legs[0].closedAt).toBeNull();
+  });
+  it('B3: RETEST_HOLD whose break is the setter bar (breakAtSetTs = setBarTs) is met on an immediate retest-and-hold on the next bar', async () => {
+    const { repo, svc, reentry } = setup();
+    // set on the 10:30 bar, which already closed above 26010; 10:45 retests 26008 and closes 26018 above
+    repo.bars.set(NIFTY, withBars(quiet('10:45'), bar('10:30', 26020, 26025, 26012), bar('10:45', 26018, 26022, 26008, 26020)));
+    const w: WaitFor = { ...retestWait('RE_ENTER'), setAt: ist('10:45:30').toISOString(), setBarTs: ms('10:30') };
+    const p = repo.add(plan({}, { waitFor: w }));
+    await svc.pass(ist('11:00:20'));
+    expect(reentry.reenter).toHaveBeenCalledWith(p.id, ist('11:00:20'), 'WAIT_MET');
+    expect(repo.evs.find((e) => e.kind === 'WAIT_MET')!.payload).toMatchObject({ metBarTs: ms('10:45') });
+  });
+
+  it('B6: a WATCHING / STOOD_ASIDE plan whose bars were not read is NOT stamped lastLookAt (nextLookAt only)', async () => {
+    const { repo, svc } = setup();
+    // underlyingRef set but no bars stored for it
+    const a = repo.add(plan({ status: 'WATCHING' }));
+    const b = repo.add(plan({ status: 'STOOD_ASIDE' }, { standAside: { until: null, untilAt: ist('14:00').toISOString(), reason: 'x' } }));
+    await svc.pass(ist('11:00:20'));
+    for (const p of [a, b]) {
+      expect(repo.plans.get(p.id)!.lastLookAt).toBeNull();
+      expect(repo.plans.get(p.id)!.nextLookAt).toEqual(ist('11:15'));
+    }
+  });
+
+  it('B6: a plan with underlyingRef null gets a rank-1 look request (its look resolves the ref) and no code stamp', async () => {
+    const { repo, svc, looks } = setup();
+    const p = repo.add(plan({ status: 'WATCHING' }, { underlyingRef: null }));
+    await svc.pass(ist('11:00:20'));
+    expect(looks.look).toHaveBeenCalledWith(p.id, 'BAR_CLOSE', ist('11:00:20'));
+    expect(repo.plans.get(p.id)!.lastLookAt).toBeNull();
+  });
+
+  it('B6: the inert case now alarms — a WATCHING plan with no bars and failing looks is reported silent by the recovery check', async () => {
+    const { repo, svc, store, looks } = setup();
+    looks.look.mockImplementation(async () => ({ status: 'NO_LOOK' as never, detail: 'NO_CLOSED_BAR' }));
+    const p = repo.add(plan({ status: 'WATCHING' }));
+    await svc.pass(ist('11:00:20'));
+    const alert = jest.fn(async () => true);
+    const rec = new PlanRecoveryService(repo as unknown as TradePlanRepository, store, shadow, null, null, null, alert);
+    expect(await rec.silentCheck(ist('11:05'))).toBe(1);
+    expect(alert).toHaveBeenCalledWith(`plan-silent:${p.id}`, expect.any(String));
+  });
+
+  it('paper SL scans only from the leg fill time: the bar the fill landed inside (it opened before the fill) never closes the leg', async () => {
+    const { repo, svc } = setup();
+    // the 10:15 bar dips to 25985 (< SL 25990) but the leg filled at 10:20, inside that bar
+    repo.bars.set(NIFTY, withBars(quiet('10:45'), bar('10:15', 25995, 26005, 25985, 26000)));
+    repo.bars.set('NFO:43210', [{ ts: ms('10:15'), open: 100, high: 101, low: 85, close: 90 }]);
+    const p = repo.add(plan({ status: 'IN_TRADE', mode: 'paper', lotsOpen: 1, currentSl: 25990 }));
+    repo.legs.push({ id: 'L1', planId: p.id, kind: 'REENTRY', mode: 'PAPER', signalOrderId: null, trackerId: null, exchange: 'NFO', token: '43210', tradingsymbol: 'NIFTY02DEC2526000CE', lots: 1, qty: 75, price: 100, underlyingPrice: 26010, at: ist('10:20'), decidedBy: 'code', closedAt: null });
+    await svc.pass(ist('11:00:20'));
+    expect(repo.legs[0].closedAt).toBeNull();
+    expect(repo.plans.get(p.id)!.status).toBe('IN_TRADE');
+  });
+
+  it('paper SL exit whose store apply fails lands an APP_EXIT owner fact (never IN_TRADE with every leg closed)', async () => {
+    const { repo, svc, store } = setup();
+    repo.bars.set(NIFTY, withBars(quiet('10:45'), bar('10:45', 25995, 26005, 25985, 26000)));
+    repo.bars.set('NFO:43210', [{ ts: ms('10:45'), open: 100, high: 101, low: 78, close: 80 }]);
+    const p = repo.add(plan({ status: 'IN_TRADE', mode: 'paper', lotsOpen: 1, currentSl: 25990 }));
+    repo.legs.push({ id: 'L1', planId: p.id, kind: 'REENTRY', mode: 'PAPER', signalOrderId: null, trackerId: null, exchange: 'NFO', token: '43210', tradingsymbol: 'NIFTY02DEC2526000CE', lots: 1, qty: 75, price: 100, underlyingPrice: 26010, at: ist('10:20'), decidedBy: 'code', closedAt: null });
+    jest.spyOn(store, 'apply').mockResolvedValue({ ok: false, reason: 'WRITE_FAILED' });
+    await svc.pass(ist('11:00:20'));
+    expect(repo.legs[0].closedAt).toEqual(ist('11:00:20'));
+    const row = repo.plans.get(p.id)!;
+    expect(row.status).not.toBe('IN_TRADE');
+    expect(row.lotsOpen).toBe(0);
+    expect(repo.evs.some((e) => e.planId === p.id && e.kind === 'STATUS' && e.payload.cause === 'APP_EXIT' && e.payload.price === 80)).toBe(true);
+  });
+
+  it('stand-aside release reads the last STAND_ASIDE by a dedicated query (not the 50-event window)', async () => {
+    const { repo, svc } = setup();
+    repo.bars.set(NIFTY, withBars(quiet('10:45'), bar('10:45', 26020, 26025, 26015)));
+    const sa = { until: { kind: 'CLOSE_ABOVE' as const, level: 26010, closes: 1 as const }, untilAt: null, reason: 'chop' };
+    const p = repo.add(plan({ status: 'STOOD_ASIDE' }, { standAside: sa }));
+    repo.evs.push({ id: 'e0', planId: p.id, at: ist('10:16'), actor: 'trade-agent', kind: 'STAND_ASIDE', payload: sa, barTs: ms('10:00'), version: 2 });
+    for (let i = 0; i < 60; i++) repo.evs.push({ id: `r${i}`, planId: p.id, at: ist('10:30'), actor: 'code', kind: 'REPORT', payload: { text: `r${i}` }, barTs: null, version: 2 });
+    await svc.pass(ist('11:00:20'));
+    expect(repo.plans.get(p.id)!.status).toBe('WATCHING');
   });
 });

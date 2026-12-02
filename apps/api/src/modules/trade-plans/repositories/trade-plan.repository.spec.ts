@@ -547,6 +547,18 @@ describe('TradePlanRepository', () => {
       expect(arg.where).toEqual({ planId: 'p1', kind: 'REPORT', payload: { path: ['actuation', 'effect'], equals: 'EXIT' } });
     });
 
+    it('lastEventOfKind: the newest event of that kind by a dedicated query (no window)', async () => {
+      const p = prismaMock();
+      const at = IST('2026-12-01T12:20:00');
+      p.tradePlanEvent.findFirst.mockResolvedValueOnce({ id: 'e3', planId: 'p1', at, actor: 'trade-agent', kind: 'STAND_ASIDE', payload: { reason: 'r' }, barTs: null, version: 2 });
+      const row = await new TradePlanRepository(p as never).lastEventOfKind('p1', 'STAND_ASIDE');
+      expect(row).toMatchObject({ id: 'e3', kind: 'STAND_ASIDE' });
+      const arg = (p.tradePlanEvent.findFirst.mock.calls[0] as unknown as [{ where: unknown; orderBy: unknown }])[0];
+      expect(arg.where).toEqual({ planId: 'p1', kind: 'STAND_ASIDE' });
+      expect(arg.orderBy).toEqual([{ at: 'desc' }, { version: 'desc' }, { id: 'desc' }]);
+      expect(await new TradePlanRepository(prismaMock() as never).lastEventOfKind('p1', 'STAND_ASIDE')).toBeNull();
+    });
+
     it('continuationFiredSince: a code-fired RE_ENTER row (meta.source LEGACY_CONTINUATION) at/after the exit', async () => {
       const p = prismaMock();
       const since = IST('2026-12-01T12:05:00');

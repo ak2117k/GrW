@@ -77,6 +77,7 @@ const istHm = (ms: number) => new Date(ms + IST_MS).toISOString().slice(11, 16);
 /** The app only buys options; a future is long for LONG, short for SHORT (the actuator's rule). */
 const sideOf = (p: TradePlanRow): 'LONG' | 'SHORT' => (p.body?.contract?.kind === 'FUT' && p.direction === 'SHORT' ? 'SHORT' : 'LONG');
 const withoutWait = (p: TradePlanRow): PlanBody => ({ ...clone(p.body), waitFor: null });
+const hasRef = (p: TradePlanRow) => !!(p.body?.underlyingRef?.exchange && p.body?.underlyingRef?.token);
 
 /**
  * THE PLAN SCHEDULER (spec 2026-11-30 §6.3, §6.8, §9a; M1 Task 23). On each closed 15m bar (PLAN_BAR_CRON, 20 s after
@@ -104,7 +105,8 @@ const withoutWait = (p: TradePlanRow): PlanBody => ({ ...clone(p.body), waitFor:
  *  6. looks (lookDue): at most cfg.maxLivePlans per user, IN_TRADE first (WAIT_MET_STALE exempt), through
  *     PlanLookService (the capped 'trade.plan' lane: exit looks keep their reserve);
  *  7. bookkeeping WITHOUT a version bump (repo.touchSchedule): nextLookAt = next close for every evaluated plan;
- *     lastLookAt = now only for WATCHING / STOOD_ASIDE (code is watching their wait). IN_TRADE / ENTRY_PENDING get
+ *     lastLookAt = now only for WATCHING / STOOD_ASIDE whose bars were read this pass (code is watching their wait; a
+ *     plan with no underlyingRef asks a rank-1 look instead). IN_TRADE / ENTRY_PENDING get
  *     lastLookAt only from a real look, so the silent-agent alarm still catches failed looks. Heartbeat
  *     agent_instances('plan-scheduler', 'main') every pass.
  * @OnEvent(PLAN_NUDGE_EVENT) → one look per plan, debounced 20 s.
@@ -244,7 +246,7 @@ export class PlanSchedulerService implements OnModuleDestroy {
     let events: PlanEventRow[] | null = null;
     const eventsOf = async () => (events ??= await this.repo.events(first.id, EVENTS_READ).catch(() => [] as PlanEventRow[]));
     const finish = async (p: TradePlanRow | null) => {
-      if (p && !isTerminal(p.status)) await this.stamp(p, now);
+      if (p && !isTerminal(p.status)) await this.stamp(p, now, bars.length > 0);
       this.pushAsks(asks, out);
     };
 
@@ -278,7 +280,7 @@ export class PlanSchedulerService implements OnModuleDestroy {
 
     // 2. stand-aside release
     if (plan.status === 'STOOD_ASIDE' && plan.body?.standAside) {
-      const released = await this.releaseStandAside(plan, bars, await eventsOf(), now);
+      const released = await this.releaseStandAside(plan, bars, now);
       if (released) {
         plan = released;
         out.acted++;
@@ -316,6 +318,8 @@ export class PlanSchedulerService implements OnModuleDestroy {
     // 6. look due
     const due = lookDue(plan, last, n15);
     if (due) ask(due, plan.status === 'IN_TRADE' ? 0 : 2);
+    // B6: no underlying line yet → code cannot watch it at all: a rank-1 look (the look resolves and stores the ref).
+    else if (!hasRef(plan)) ask('BAR_CLOSE', 1);
     await finish(plan);
   }
 
@@ -329,7 +333,7 @@ export class PlanSchedulerService implements OnModuleDestroy {
 
   // ---- stand-aside ----
 
-  private async releaseStandAside(plan: TradePlanRow, bars: Bar15[], events: PlanEventRow[], now: Date): Promise<TradePlanRow | null> {
+  private async releaseStandAside(plan: TradePlanRow, bars: Bar15[], now: Date): Promise<TradePlanRow | null> {
     const sa = plan.body.standAside!;
     let cause: string | null = null;
     let detail = '';
@@ -338,7 +342,8 @@ export class PlanSchedulerService implements OnModuleDestroy {
       cause = 'STAND_ASIDE_TIME';
       detail = `untilAt ${sa.untilAt} passed`;
     } else if (sa.until && bars.length) {
-      const set = events.find((e) => e.kind === 'STAND_ASIDE');
+      // The newest STAND_ASIDE by its own query: a busy plan's 50-event window may no longer hold it.
+      const set = await this.repo.lastEventOfKind(plan.id, 'STAND_ASIDE').catch(() => null);
       const since = set ? (fin(set.barTs) ? set.barTs + BAR_MS : barBoundary(set.at.getTime())) : null;
       if (since !== null) {
         const r = this.evaluate1(sa.until, bars, since, plan, now);
@@ -388,7 +393,9 @@ export class PlanSchedulerService implements OnModuleDestroy {
       return null;
     }
     const legsAt = Math.min(...paper.map((l) => new Date(l.at).getTime()));
-    const legBar = barBoundary(legsAt);
+    // Only bars that OPEN at or after the fill: the bar the fill landed inside traded partly before the leg existed
+    // (its low / high may predate the fill), so it is never read as an SL hit.
+    const legBar = Math.ceil(legsAt / BAR_MS) * BAR_MS;
     const checked = this.settledThrough.get(plan.id);
     const moves = events.filter((e) => e.kind === 'SL_MOVED' && e.at.getTime() >= legsAt).sort((a, b) => a.at.getTime() - b.at.getTime());
     let hit: { bar: Bar15; sl: number } | null = null;
@@ -409,7 +416,10 @@ export class PlanSchedulerService implements OnModuleDestroy {
     const closed: string[] = [];
     const missing: string[] = [];
     const side = sideOf(plan);
+    let lastExit: number | null = null;
     for (const l of paper) {
+      // A leg filled after the hit bar opened is not hit by it (a later bar is checked for it next pass).
+      if (new Date(l.at).getTime() > hit.bar.ts) continue;
       const exit = await this.contractClose(l, hit.bar.ts, now);
       if (exit === null) {
         missing.push(l.tradingsymbol);
@@ -422,6 +432,7 @@ export class PlanSchedulerService implements OnModuleDestroy {
       const charges = r2(estimateCharges({ segment, entryPrice: l.price, exitPrice: exit, qty, side, valueFactor: vf }));
       try {
         await this.repo.closeLeg(l.id, { closedAt: now, exitPrice: exit, pnl, charges });
+        lastExit = exit;
         closed.push(`${l.kind} ${l.lots}×${l.tradingsymbol} ${l.price}→${exit} P&L ${pnl}`);
       } catch (err) {
         missing.push(`${l.tradingsymbol} (${errText(err)})`);
@@ -437,8 +448,13 @@ export class PlanSchedulerService implements OnModuleDestroy {
     if (open.length - closed.length > 0) return this.repo.byId(plan.id);
     const r = await this.store.apply(plan.id, this.codeDecision({ action: 'EXIT' }, `PAPER_SL: ${hit.sl} crossed on the ${istHm(b.ts)} IST bar`, b.ts), { actor: 'code', now, barTs: b.ts });
     if (!r.ok) {
-      this.logger.warn(`[trade-plans] ${plan.id} paper SL exit not applied: ${r.reason}`);
-      return this.repo.byId(plan.id);
+      // The legs are closed: the plan must not stay IN_TRADE with nothing open. Land the exit as a code fact.
+      this.logger.warn(`[trade-plans] ${plan.id} paper SL exit not applied (${r.reason}): landing APP_EXIT`);
+      const f = await this.store.applyOwner(plan.id, { kind: 'APP_EXIT', price: lastExit ?? Number.NaN }, now).catch((err) => {
+        this.logger.error(`[trade-plans] ${plan.id} paper SL APP_EXIT not landed: ${errText(err)}`);
+        return null;
+      });
+      return f?.ok ? f.plan : this.repo.byId(plan.id);
     }
     return r.plan;
   }
@@ -465,7 +481,8 @@ export class PlanSchedulerService implements OnModuleDestroy {
       return { ...none, plan: await this.locked(plan, (p) => (p.body?.waitFor?.id === w.id ? { patch: { body: withoutWait(p) }, events: [] } : null)) };
     }
     const lastTs = bars.length ? bars[bars.length - 1].ts : null;
-    const r = bars.length ? this.evaluate1(w.condition, bars, waitSinceTs(w), plan, now) : null;
+    // B3: the setter's own bar may already be the break (as the replay reads it).
+    const r = bars.length ? this.evaluate1(w.condition, bars, waitSinceTs(w), plan, now, w.setBarTs) : null;
 
     if (!r?.met || !fin(r.metBarTs)) {
       const exp = Date.parse(w.expiresAt);
@@ -740,9 +757,9 @@ export class PlanSchedulerService implements OnModuleDestroy {
     return cache.get(key)!;
   }
 
-  private evaluate1(c: WaitCondition, bars: Bar15[], sinceTs: number, plan: TradePlanRow, now: Date) {
+  private evaluate1(c: WaitCondition, bars: Bar15[], sinceTs: number, plan: TradePlanRow, now: Date, breakAtSetTs: number | null = null) {
     try {
-      return evaluateWait(c, bars, sinceTs, { exchange: plan.body?.underlyingRef?.exchange ?? null, nowMs: now.getTime() });
+      return evaluateWait(c, bars, sinceTs, { exchange: plan.body?.underlyingRef?.exchange ?? null, nowMs: now.getTime(), breakAtSetTs });
     } catch (err) {
       this.logger.warn(`[trade-plans] scheduler: ${plan.id} condition not evaluable: ${errText(err)}`);
       return null;
@@ -756,10 +773,11 @@ export class PlanSchedulerService implements OnModuleDestroy {
 
   /**
    * Bookkeeping without a version bump: nextLookAt for every evaluated plan; lastLookAt only where CODE is the watcher
-   * (WATCHING / STOOD_ASIDE). IN_TRADE / ENTRY_PENDING are stamped by real looks only (silent-agent alarm).
+   * (WATCHING / STOOD_ASIDE) AND it actually read the plan's bars this pass (B6: a plan with no ref / no bars is not
+   * being watched, so the silent-agent alarm must still see it). IN_TRADE / ENTRY_PENDING are stamped by real looks only.
    */
-  private async stamp(plan: TradePlanRow, now: Date): Promise<void> {
-    const codeWatches = plan.status === 'WATCHING' || plan.status === 'STOOD_ASIDE';
+  private async stamp(plan: TradePlanRow, now: Date, barsRead: boolean): Promise<void> {
+    const codeWatches = barsRead && (plan.status === 'WATCHING' || plan.status === 'STOOD_ASIDE');
     try {
       await this.repo.touchSchedule(plan.id, codeWatches ? { lastLookAt: now, nextLookAt: nextClose(now) } : { nextLookAt: nextClose(now) });
     } catch (err) {

@@ -192,7 +192,9 @@ const planWaitsMetNoEntries: HealthContract = {
   purpose:
     `>= ${WAITS_MET_MIN_WITHOUT_LEG} WAIT_MET (then RE_ENTER) plan events in the last ${RESULT_WINDOW_MIN} min are followed by at least one ` +
     `REENTRY leg (paper or live). Note: late-session waits refused by hard limits (no entry in the venue's last 30 min, ` +
-    `no F&O-stock entry after 15:10 IST, re-entry caps) can trip it legitimately — read the refusals before acting`,
+    `no F&O-stock entry after 15:10 IST, re-entry caps) can trip it legitimately — read the refusals before acting. ` +
+    `Code-fired continuation re-entries (the plan look's legacy continuation rule) write no WAIT_MET event and are not counted as waits met; ` +
+    `their REENTRY legs do count as entries that answer the waits`,
   when: 'any-venue',
   severity: 'TRADING',
   realertMin: REALERT_MIN.TRADING,

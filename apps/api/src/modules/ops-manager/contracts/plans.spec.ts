@@ -324,6 +324,17 @@ describe('trading.plan-waits-met-no-entries', () => {
     expect(args).toContainEqual(before(NOW, 90));
   });
 
+  it('does NOT count code-fired continuation re-entries as waits met (they write no WAIT_MET event; their REENTRY legs still answer real waits) — documented', async () => {
+    const seen: string[] = [];
+    await c().probe(deps({ 'plan-waits-met': fx([]) }, NOW, seen));
+    // only WAIT_MET events are counted: the look's continuation fire (trade_plan_decisions RE_ENTER, meta.source
+    // LEGACY_CONTINUATION) is not read at all
+    expect(seen[0]).not.toMatch(/trade_plan_decisions|LEGACY_CONTINUATION/);
+    expect(c().purpose).toMatch(/continuation re-entries .* are not counted as waits met/i);
+    // a window of continuation fires only (no WAIT_MET event) stays GREEN
+    expect((await at(ist('2026-12-02T10:05:00'), [], [{ at: ist('2026-12-02T09:55:00'), mode: 'PAPER' }])).status).toBe('GREEN');
+  });
+
   it('purpose says late-session hard-limit refusals can trip it', () => {
     expect(c().purpose).toMatch(/hard limit/i);
     expect(c().purpose).toMatch(/last 30 min/i);

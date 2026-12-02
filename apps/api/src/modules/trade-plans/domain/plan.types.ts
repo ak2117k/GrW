@@ -194,7 +194,10 @@ export type PlanDecisionAction = PlanAction | 'NO_LOOK';
 export interface PlanReply {
   decision: PlanDecision;
   report: string;
-  /** Id of a WaitFor this look cancels (requires a reason in the decision), else null. */
+  /**
+   * The REASON (text, not an id) this look cancels or replaces its active WAIT_FOR: what changed on which 15m bar,
+   * e.g. "retest failed: 13:00 close 25,880". null = the active wait is kept (moving it without a reason is refused).
+   */
   cancelWait: string | null;
 }
 

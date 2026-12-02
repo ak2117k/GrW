@@ -110,6 +110,10 @@ function fakeRepo(start: TradePlanRow, events: PlanEventRow[] = []) {
       return `d${decisions.length}`;
     }),
     heartbeat: jest.fn(async () => undefined),
+    touchSchedule: jest.fn(async (_id: string, f: { lastLookAt?: Date; nextLookAt: Date | null }) => {
+      plan = { ...plan, nextLookAt: f.nextLookAt, ...(f.lastLookAt !== undefined ? { lastLookAt: f.lastLookAt } : {}) };
+      return true;
+    }),
   };
   return repo;
 }
@@ -392,7 +396,7 @@ describe('PlanLookService.look', () => {
     const t = make({ plan: seed({}, { underlyingRef: null }) });
     await t.svc.look('p1', 'BAR_CLOSE', NOW);
     expect(t.market.underlyingRef).toHaveBeenCalledWith('NIFTY', NOW);
-    expect(t.repo.update).toHaveBeenCalledWith('p1', 3, expect.objectContaining({ body: expect.objectContaining({ underlyingRef: { exchange: 'NSE', token: '26000', symbol: 'NIFTY' } }) }));
+    expect(t.repo.updateWithEvents).toHaveBeenCalledWith('p1', 3, expect.objectContaining({ body: expect.objectContaining({ underlyingRef: { exchange: 'NSE', token: '26000', symbol: 'NIFTY' } }) }), expect.any(Array));
     expect(t.repo.state().body.underlyingRef).toEqual({ exchange: 'NSE', token: '26000', symbol: 'NIFTY' });
   });
 
@@ -467,5 +471,60 @@ describe('PlanLookService.look', () => {
     await t.svc.look('p1', 'BAR_CLOSE', NOW);
     expect(t.actuator.act).not.toHaveBeenCalled();
     expect(t.alert).not.toHaveBeenCalled(); // live plan under on: no owner suggestion
+  });
+});
+
+describe('PlanLookService — final fix 2 (B5, INVALID alarm, resolveRef event)', () => {
+  const exited = (): PlanEventRow[] => [{ id: 'x1', planId: 'p1', at: new Date(BAR - 40 * 60_000), actor: 'code', kind: 'STATUS', payload: { from: 'IN_TRADE', to: 'WATCHING' }, barTs: null, version: 2 }];
+  const watching = () => seed({ status: 'WATCHING', lotsOpen: 0 });
+  const UP = minuteBars(['2026-11-26', '2026-11-27', '2026-12-01'], NOW, 0.5);
+
+  it('B5: a committed EXIT is actuated even when recording its decision row fails (synthetic decision id)', async () => {
+    const t = make({ llm: ok({ action: 'EXIT' }) });
+    t.repo.recordDecision.mockRejectedValueOnce(new Error('db down'));
+    const r = await t.svc.look('p1', 'BAR_CLOSE', NOW);
+    expect(t.repo.state().status).not.toBe('IN_TRADE');
+    expect(t.actuator.act).toHaveBeenCalledWith(expect.objectContaining({ id: 'p1' }), { kind: 'EXIT' }, expect.objectContaining({ decisionId: expect.stringMatching(/^unrecorded:p1:/) }));
+    expect(r.status).toBe('APPLIED');
+  });
+
+  it('B5: a committed MOVE_SL is armed even when recording its decision row fails', async () => {
+    const t = make({ llm: ok({ action: 'MOVE_SL', underlyingSl: 25880 }) });
+    t.repo.recordDecision.mockRejectedValueOnce(new Error('db down'));
+    await t.svc.look('p1', 'BAR_CLOSE', NOW);
+    expect(t.repo.state().currentSl).toBe(25880);
+    expect(t.actuator.act).toHaveBeenCalledWith(expect.objectContaining({ id: 'p1' }), { kind: 'ARM_SL', underlying: 25880 }, expect.any(Object));
+  });
+
+  it('B5: the continuation path still re-enters when its decision row fails to record', async () => {
+    const t = make({ cfg: SHADOW_REENTRY, plan: watching(), events: exited(), reentry: true, indicators: BULL, bars1m: UP });
+    t.repo.recordDecision.mockRejectedValueOnce(new Error('db down'));
+    const r = await t.svc.look('p1', 'BAR_CLOSE', NOW);
+    expect(r.status).toBe('APPLIED');
+    expect(t.reentry!.reenter).toHaveBeenCalledWith('p1', NOW, 'WAIT_MET');
+  });
+
+  it('persistent INVALID looks stamp lastLookAt (the agent is alive: no silent alarm) and raise ONE separate INVALID alarm per streak', async () => {
+    const wait = { id: 'w1', condition: { kind: 'CLOSE_ABOVE' as const, level: 25950, closes: 1 as const }, then: 'LOOK' as const, setAt: 'x', setBarTs: BAR - BAR_MS, expiresAt: '2026-12-01T09:00:00.000Z', reason: 'r' };
+    const t = make({
+      plan: seed({}, { waitFor: wait }),
+      llm: ok({ action: 'WAIT_FOR', condition: { kind: 'CLOSE_ABOVE', level: 25990, closes: 1 }, then: 'LOOK', expiresInBars: 4 }),
+    });
+    for (let i = 0; i < 4; i++) expect((await t.svc.look('p1', 'BAR_CLOSE', new Date(NOW.getTime() + i * BAR_MS))).status).toBe('INVALID');
+    expect(t.repo.state().lastLookAt).toEqual(new Date(NOW.getTime() + 3 * BAR_MS));
+    expect(t.repo.state().version).toBe(3); // bookkeeping only, no version bump
+    const invalid = (t.alert.mock.calls as unknown as Array<[string, string]>).filter(([k]) => k === 'plan-invalid:p1');
+    expect(invalid).toHaveLength(1);
+    expect(invalid[0][1]).toMatch(/INVALID/);
+  });
+
+  it('resolveRef stores the resolved line with a STATUS event (not an exit: no `to`)', async () => {
+    const t = make({ plan: seed({}, { underlyingRef: null }) });
+    await t.svc.look('p1', 'BAR_CLOSE', NOW);
+    const ev = t.repo.eventLog.find((e) => e.kind === 'STATUS' && (e.payload as { cause?: string }).cause === 'UNDERLYING_REF');
+    expect(ev).toBeDefined();
+    expect(ev!.payload).toEqual(expect.objectContaining({ underlyingRef: { exchange: 'NSE', token: '26000', symbol: 'NIFTY' } }));
+    expect(ev!.payload).not.toHaveProperty('to');
+    expect(t.repo.state().body.underlyingRef).toEqual({ exchange: 'NSE', token: '26000', symbol: 'NIFTY' });
   });
 });

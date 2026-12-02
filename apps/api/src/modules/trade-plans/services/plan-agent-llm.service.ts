@@ -37,9 +37,12 @@ export interface PlanAgentCap {
   capDistanceUnderlying?: number | null;
 }
 
+/** Reports the ACTUAL wait: the look's elapsed time and, when shorter (a retry), this attempt's own wait. */
 class PlanTimeoutError extends Error {
-  constructor(ms: number) {
-    super(`no plan decision within ${Math.round(ms / 1000)} s`);
+  constructor(lookMs: number, attemptMs: number) {
+    const look = Math.round(lookMs / 1000);
+    const attempt = Math.round(attemptMs / 1000);
+    super(`no plan decision within ${look} s${attempt < look ? ` (this attempt waited ${attempt} s)` : ''}`);
     this.name = 'PlanTimeoutError';
   }
 }
@@ -200,9 +203,11 @@ export class PlanAgentLlmService {
   /** One call through the shared slot, bounded by what is left of the look's budget. */
   private async attempt(transport: MessagesTransport, request: TransportRequest, userId: string, deadline: number): Promise<TransportMessage> {
     const left = Math.max(1, deadline - Date.now());
+    const attemptStart = Date.now();
+    const lookStart = deadline - PLAN_AGENT_TIMEOUT_MS;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new PlanTimeoutError(PLAN_AGENT_TIMEOUT_MS)), left);
+      timer = setTimeout(() => reject(new PlanTimeoutError(Date.now() - lookStart, Date.now() - attemptStart)), left);
       timer.unref?.();
     });
     const call = runInSharedSlot(

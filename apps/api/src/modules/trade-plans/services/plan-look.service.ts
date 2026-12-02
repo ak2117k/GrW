@@ -56,8 +56,12 @@ const IST_MS = 330 * 60_000;
 export const NOT_CONTINUATION = 'NOT_CONTINUATION';
 /** Telegram keys remembered for the one-per-bar dedupe (bounded). */
 const SENT_KEYS_MAX = 5_000;
+/** This many INVALID agent replies in a row on one plan → one ops alarm (the agent is alive but every reply is refused). */
+export const INVALID_LOOKS_ALARM = 3;
 
 export type LookStatus = 'APPLIED' | 'INVALID' | 'NO_LOOK' | 'SKIPPED';
+/** Prefix of the synthetic decision id a committed decision carries when its row could not be recorded (B5). */
+export const UNRECORDED = 'unrecorded:';
 export interface LookResult {
   status: LookStatus;
   decisionId?: string;
@@ -130,6 +134,8 @@ export class PlanLookService {
   private readonly running = new Set<string>();
   private readonly sent = new Set<string>();
   private readonly alert: PlanLookAlert;
+  /** planId → INVALID agent replies in a row (reset by an applied look); alarmed once per streak. */
+  private readonly invalidRun = new Map<string, { n: number; alarmed: boolean }>();
 
   constructor(
     private readonly repo: TradePlanRepository,
@@ -232,6 +238,7 @@ export class PlanLookService {
     if (problems.length) {
       const id = await this.record(r, reply, meta, now, false, note([`INVALID: ${problems.join(', ')}`, ...warnText(warnings), ...retryNotes]), res.latencyMs);
       await this.beat(r.plan.id, 'OK', null);
+      await this.invalidLook(r.plan, now, problems.join(', '));
       return { status: 'INVALID', decisionId: id, detail: problems.join(', ') };
     }
 
@@ -249,10 +256,13 @@ export class PlanLookService {
         return this.lookOnce(planId, why, now, depth + 1, seen);
       }
       await this.beat(r.plan.id, 'OK', null);
+      await this.invalidLook(r.plan, now, why2);
       return { status: 'INVALID', decisionId: id, detail: why2 };
     }
 
-    const decisionId = await this.record(r, reply, meta, now, true, note([...warnText(warnings), ...retryNotes]), res.latencyMs);
+    // B5: the decision is committed — its effects (a live EXIT / MOVE_SL) run even when its row cannot be recorded.
+    const decisionId = await this.recordCommitted(r, reply, meta, now, note([...warnText(warnings), ...retryNotes]), res.latencyMs);
+    this.invalidRun.delete(r.plan.id);
     const acted = await this.actOn(applied.plan, applied.effects, reply, decisionId, r, now);
     await this.amendNote(decisionId, note([...warnText(warnings), ...retryNotes, ...acted]));
     await this.afterApplied(applied.plan, reply, decisionId, r, now);
@@ -274,7 +284,11 @@ export class PlanLookService {
       return { plan, ref: null };
     }
     if (!ref?.exchange || !ref?.token) return { plan, ref: null };
-    const stored = await this.repo.update(plan.id, plan.version, { body: { ...plan.body, underlyingRef: { exchange: ref.exchange, token: ref.token, symbol: ref.symbol } } });
+    const underlyingRef = { exchange: ref.exchange, token: ref.token, symbol: ref.symbol };
+    // Stored with a STATUS event (status, never `to`: not an exit) so the ledger shows where the line came from.
+    const stored = await this.repo.updateWithEvents(plan.id, plan.version, { body: { ...plan.body, underlyingRef } }, [
+      { planId: plan.id, at: now, actor: 'code', kind: 'STATUS', payload: { status: plan.status, cause: 'UNDERLYING_REF', underlyingRef, note: 'underlying line resolved' }, barTs: null, version: plan.version },
+    ]);
     return { plan: stored ?? (await this.repo.byId(plan.id)) ?? plan, ref };
   }
 
@@ -450,6 +464,8 @@ export class PlanLookService {
     if (refuse) {
       const id = await this.record(r, reply, meta, now, false, note([refuse, ...retryNotes]), null);
       await this.beat(r.plan.id, 'OK', null);
+      // A code refusal is not the agent failing: the plan was looked at (no silent alarm), no INVALID streak.
+      await this.stampLook(r.plan, now);
       return { status: 'INVALID', decisionId: id, detail: refuse };
     }
     const applied = await this.store.apply(r.plan.id, reply, { actor: 'code', now, barTs: r.barTs });
@@ -457,9 +473,11 @@ export class PlanLookService {
       const detail = `${applied.reason}${applied.problems?.length ? `: ${applied.problems.join(', ')}` : ''}`;
       const id = await this.record(r, reply, meta, now, false, note([`NOT_APPLIED ${detail}`, ...retryNotes]), null);
       await this.beat(r.plan.id, 'OK', null);
+      await this.stampLook(r.plan, now);
       return { status: 'INVALID', decisionId: id, detail };
     }
-    const decisionId = await this.record(r, reply, meta, now, true, note(retryNotes), null);
+    // B5: committed — the re-entry is handed over even when the row cannot be recorded.
+    const decisionId = await this.recordCommitted(r, reply, meta, now, note(retryNotes), null);
     const acted: string[] = [];
     if (applied.effects.some((e) => e.kind === 'REENTER')) acted.push(await this.reenter(applied.plan, now, 'WAIT_MET'));
     await this.amendNote(decisionId, note([...retryNotes, ...acted]));
@@ -736,9 +754,57 @@ export class PlanLookService {
     });
   }
 
+  /**
+   * B5: the row of a COMMITTED decision. A failed insert must never stop its effects (a live EXIT / MOVE_SL): it is
+   * logged loudly and a synthetic id (unrecorded:<plan>:<bar>:<now>) carries the actuation instead.
+   */
+  private async recordCommitted(
+    r: Pick<LookReads, 'plan' | 'barTs' | 'underlyingNow' | 'legacy'>,
+    reply: PlanReply,
+    meta: Record<string, unknown>,
+    now: Date,
+    applyNote: string | null,
+    latencyMs: number | null,
+  ): Promise<string> {
+    try {
+      return await this.record(r, reply, meta, now, true, applyNote, latencyMs);
+    } catch (err) {
+      const id = `${UNRECORDED}${r.plan.id}:${r.barTs}:${now.getTime()}`;
+      this.logger.error(`[trade-plans] ${r.plan.id} committed ${reply.decision.action} NOT recorded (${errText(err)}): acting on it as ${id}`);
+      return id;
+    }
+  }
+
+  /** The agent replied but code refused it: the agent is alive (lastLookAt, no version bump) — and a streak alarms. */
+  private async invalidLook(plan: TradePlanRow, now: Date, detail: string): Promise<void> {
+    await this.stampLook(plan, now);
+    const run = this.invalidRun.get(plan.id) ?? { n: 0, alarmed: false };
+    run.n++;
+    this.invalidRun.set(plan.id, run);
+    if (run.n < INVALID_LOOKS_ALARM || run.alarmed) return;
+    run.alarmed = true;
+    try {
+      await this.alert(
+        `plan-invalid:${plan.id}`,
+        `GrW ALERT: trade plan ${plan.id} (${plan.underlying} ${plan.direction}, ${plan.status}) — its agent's last ${run.n} replies were all refused (INVALID; latest: ${detail.slice(0, 200)}). The agent is running but none of its decisions apply — check its prompt / packet.`,
+      );
+    } catch (err) {
+      this.logger.warn(`[trade-plans] ${plan.id} INVALID alarm failed: ${errText(err)}`);
+    }
+  }
+
+  /** lastLookAt = now as bookkeeping (touchSchedule: no version bump, nextLookAt kept). */
+  private async stampLook(plan: TradePlanRow, now: Date): Promise<void> {
+    try {
+      await this.repo.touchSchedule(plan.id, { lastLookAt: now, nextLookAt: plan.nextLookAt ?? null });
+    } catch (err) {
+      this.logger.warn(`[trade-plans] ${plan.id} lastLookAt not stamped: ${errText(err)}`);
+    }
+  }
+
   /** The actuation results go on the decision row after the effects ran (the actuator needs the row id first). */
   private async amendNote(decisionId: string, applyNote: string | null): Promise<void> {
-    if (!this.prisma) return;
+    if (!this.prisma || decisionId.startsWith(UNRECORDED)) return;
     try {
       await this.prisma.tradePlanDecision.update({ where: { id: decisionId }, data: { applyNote } });
     } catch (err) {

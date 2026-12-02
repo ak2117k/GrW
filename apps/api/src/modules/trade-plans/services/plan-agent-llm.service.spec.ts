@@ -184,6 +184,24 @@ describe('PlanAgentLlmService.decide', () => {
     expect(PLAN_LOOK_JOB).toBe('trade.plan');
   });
 
+  it('a timeout after a retry reports the ACTUAL wait (the attempt and the look), not a flat 120 s', async () => {
+    jest.useFakeTimers();
+    try {
+      const create = jest
+        .fn()
+        .mockImplementationOnce(() => new Promise((_, rej) => setTimeout(() => rej(new Error('ECONNRESET socket hang up')), 30_000)))
+        .mockImplementationOnce(() => new Promise(() => undefined));
+      const p = make(create).decide(packet, 'u1');
+      await jest.advanceTimersByTimeAsync(120_001);
+      const r = await p;
+      expect(!r.ok && r.cause).toBe('TIMEOUT');
+      expect(create).toHaveBeenCalledTimes(2);
+      expect(!r.ok && r.reason).toMatch(/within 120 s \(this attempt waited 90 s\)/);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('timeout → NO_LOOK cause TIMEOUT, never throws', async () => {
     jest.useFakeTimers();
     try {

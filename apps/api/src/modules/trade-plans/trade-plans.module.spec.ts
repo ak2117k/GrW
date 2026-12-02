@@ -354,9 +354,8 @@ describe('TradePlansModule wiring — BOOT_JOBS=false process (one-shot scripts)
     restoreEnv();
   });
 
-  it('no adoption timer and no recovery pass in a script process; the order-path pieces still resolve', () => {
-    expect(b.ref.get(PlanAdoptionService as never, { strict: false })).toBeNull();
-    expect(b.ref.get(PlanRecoveryService as never, { strict: false })).toBeNull();
+  it('none of the four background jobs in a script process; the order-path pieces still resolve', () => {
+    for (const cls of [PlanAdoptionService, PlanRecoveryService, PlanSchedulerService, PlanGradeCron]) expect(b.ref.get(cls as never, { strict: false })).toBeNull();
     expect(b.ref.get(PLAN_HANDOFF, { strict: false })).toBeInstanceOf(PlanHandoffService);
     expect(b.ref.get(PLAN_DESK, { strict: false })).toBeInstanceOf(PlanDeskProvider);
   });

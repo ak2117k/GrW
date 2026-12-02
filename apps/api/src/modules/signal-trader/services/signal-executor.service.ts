@@ -162,8 +162,8 @@ export class SignalExecutorService {
       }
     }
 
-    // THE order gate (M1 Task 11, spec §6.4): binding for plan orders; for legacy sources a verdict is only recorded
-    // (ORDER_GATE=observe, the default) unless the owner set ORDER_GATE=enforce. A plan order fails closed when the gate
+    // THE order gate (M1 Task 11, spec §6.4): binding for plan orders; legacy sources are not evaluated with ORDER_GATE
+    // unset (off, the default), only recorded under ORDER_GATE=observe, and bound under ORDER_GATE=enforce. A plan order fails closed when the gate
     // is missing or throws; a legacy order is never stopped by a gate fault.
     let gateBlock: string | null = null;
     if (this.orderGate) {

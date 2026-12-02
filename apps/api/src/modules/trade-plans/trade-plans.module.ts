@@ -51,9 +51,8 @@ export const planActuatorProvider: Provider = {
 /*
  * SINGLE-PROCESS JOBS (carry: never in the AI-agent containers). The adoption sweep, boot recovery + silent-plan check,
  * the 15m scheduler and the nightly grade exist only in the main grw-api process: the agent containers run
- * `node dist/agents/main.js`, which boots no Nest module at all; a BOOT_JOBS=false process (one-shot scripts) gets no
- * adoption timer and no recovery pass, and no ScheduleModule (schedulingImports), so neither cron mounts; the scheduler
- * and the grade additionally hold a Redis cron lease (runExclusiveFailClosed) under their named crons.
+ * `node dist/agents/main.js`, which boots no Nest module at all; a BOOT_JOBS=false process (one-shot scripts) gets none of the
+ * four (and no ScheduleModule, see schedulingImports); the scheduler and the grade additionally hold a Redis cron lease (runExclusiveFailClosed) under their named crons.
  * With TRADE_PLANS=off (the default) none of the four is even instantiated: no timer, no cron, no event listener, no
  * job_runs row, no DB read, no log line — exactly today's app.
  */
@@ -86,14 +85,14 @@ export const planSchedulerProvider: Provider = {
     lease?: CronLeaseService,
     prisma?: PrismaService,
     clock?: never,
-  ) => (plansOn(cfg) ? new PlanSchedulerService(repo, store, cfg, looks, actuator, reentry ?? null, add ?? null, lease ?? null, prisma ?? null, clock ?? null) : null),
+  ) => (plansOn(cfg) && bootJobsEnabled() ? new PlanSchedulerService(repo, store, cfg, looks, actuator, reentry ?? null, add ?? null, lease ?? null, prisma ?? null, clock ?? null) : null),
   inject: [TradePlanRepository, PlanStore, TRADE_PLANS_CONFIG, PlanLookService, PlanActuator, opt(PLAN_REENTRY), opt(PLAN_ADD), opt(CronLeaseService), PrismaService, opt(PLAN_SCHEDULER_CLOCK)],
 };
 
 export const planGradeProvider: Provider = {
   provide: PlanGradeCron,
   useFactory: (repo: TradePlanRepository, prisma: PrismaService, cfg: TradePlansConfig, gateBlocks?: GateBlockRepository, lease?: CronLeaseService, nowFn?: never, alert?: never) =>
-    plansOn(cfg) ? new PlanGradeCron(repo, prisma, cfg, gateBlocks ?? null, lease ?? null, nowFn ?? null, alert ?? null) : null,
+    plansOn(cfg) && bootJobsEnabled() ? new PlanGradeCron(repo, prisma, cfg, gateBlocks ?? null, lease ?? null, nowFn ?? null, alert ?? null) : null,
   inject: [TradePlanRepository, PrismaService, TRADE_PLANS_CONFIG, opt(GateBlockRepository), opt(CronLeaseService), opt(PLAN_GRADE_NOW), opt(PLAN_GRADE_ALERT)],
 };
 

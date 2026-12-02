@@ -45,6 +45,9 @@ import {
 } from './services/signal-trader.service';
 import { SignalTraderController } from './controllers/signal-trader.controller';
 import { MarketEventsRepository } from '../news-events/events/market-events.repository';
+import { GateGradesModule } from '../gate-grades/gate-grades.module';
+import { PlanCoreModule } from '../trade-plans/plan-core.module';
+import { OrderGateService } from './services/order-gate.service';
 
 /**
  * Telegram signal trading — stream X (docs/superpowers/plans/2026-10-23-telegram-signals-contract.md).
@@ -65,6 +68,11 @@ import { MarketEventsRepository } from '../news-events/events/market-events.repo
     PaperSentinelModule,
     AiGatewayModule,
     MbmModule,
+    // M1 Task 27: the one order gate records its blocks (GateBlockRepository) and reads plan facts / hands plan fills
+    // off (PLAN_GATE_READER, PLAN_HANDOFF from PlanCoreModule — never the plan agent's module). With ORDER_GATE and
+    // TRADE_PLANS unset the gate does not evaluate legacy orders and the hand-off returns at once: placement unchanged.
+    GateGradesModule,
+    PlanCoreModule,
   ],
   controllers: [SignalTraderController],
   providers: [
@@ -72,6 +80,7 @@ import { MarketEventsRepository } from '../news-events/events/market-events.repo
     SignalJudgeService,
     SignalContextService,
     SignalExecutorService,
+    OrderGateService,
     SignalTraderService,
     SignalPaperService,
     SignalOiCheckService,

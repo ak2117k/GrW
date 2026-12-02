@@ -69,6 +69,7 @@ import { SignalTraderModule } from './modules/signal-trader/signal-trader.module
 import { MessageReaderModule } from './modules/message-reader/message-reader.module';
 import { AiSetupsModule } from './modules/ai-setups/ai-setups.module';
 import { DeskManagerModule } from './modules/desk-manager/desk-manager.module';
+import { TradePlansModule } from './modules/trade-plans/trade-plans.module';
 import { ExitNoiseModule } from './modules/exit-noise/exit-noise.module';
 import { EntryEngineModule } from './modules/entry-engine/entry-engine.module';
 import { ReentryWatchModule } from './modules/reentry-watch/reentry-watch.module';
@@ -351,6 +352,9 @@ import { PortfolioReviewModule } from './modules/portfolio-review/portfolio-revi
     AiSetupsModule,
     // Desk manager (2026-11-26): off unless DESK_MANAGER=shadow|live.
     DeskManagerModule,
+    // Trade plans (M1, 2026-11-30): per-setup plans the Supreme dispatches; the plan agent looks on closed 15m bars.
+    // TRADE_PLANS / TRADE_PLAN_ADD / TRADE_PLAN_REENTRY = off (default) | shadow|paper | on. Off: no job, no cron, no read.
+    TradePlansModule,
 
     // "Noise or real?" read at every AI exit (paper, signal paper, real) — RECORD ONLY, fired after the
     // exit decision and never awaited; a 5-min sweep fills the 15 / 30-min follow-up for the night review.

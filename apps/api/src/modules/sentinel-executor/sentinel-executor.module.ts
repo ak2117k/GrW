@@ -117,6 +117,7 @@ import { ExecutorAuthorityBootCheck } from './services/authority-boot-check.serv
     },
   ],
   // The desk manager EXIT / BOOK go through the owner manual-exit path (desk-manager plan Task 7).
-  exports: [ManualExitService, EXIT_EXECUTION_READER],
+  // M1 Task 27: the trade plans' owner-order reads (OwnerOrdersAdapter) borrow the same owner session provider.
+  exports: [ManualExitService, EXIT_EXECUTION_READER, OwnerBrokerSessionProvider],
 })
 export class SentinelExecutorModule {}

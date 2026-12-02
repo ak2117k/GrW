@@ -13,6 +13,7 @@ import { SentinelExecutorModule } from '../sentinel-executor/sentinel-executor.m
 import { SignalTraderModule } from '../signal-trader/signal-trader.module';
 import { TradeEngineModule } from '../trade-engine/trade-engine.module';
 import { TradeSentinelModule } from '../trade-sentinel/trade-sentinel.module';
+import { PlanCoreModule } from '../trade-plans/plan-core.module';
 import { DeskMarketAdapter } from './adapters/desk-market.adapter';
 import { DeskManagerController } from './controllers/desk-manager.controller';
 import { DESK_MANAGER_CONFIG, type DeskManagerConfig } from './desk-manager.config';
@@ -59,6 +60,11 @@ import { DESK_WAKE as TARGET_WATCH_WAKE, TargetWatchService } from './services/t
     // News engine (2026-11-29): NewsDeskProvider for DESK_NEWS. enabled() is false while NEWS_ENGINE=off, so the
     // packet, the prompt and every OPEN route stay exactly as before (no news block, no news leads, no read).
     NewsEngineModule,
+    // Trade plans (M1 Task 27): PLAN_DESK (plans block, DISPATCH_PLAN, plan_report wake) and PLAN_OWNERSHIP (target-watch
+    // stands down on plan-owned trades) — both PlanDeskProvider from PlanCoreModule, never the plan agent's module.
+    // enabled() is false and ownership reads are false with no I/O while TRADE_PLANS is unset: packet, prompt and
+    // every action stay exactly as before. DESK_OPS stays unbound until Task 29.
+    PlanCoreModule,
   ],
   controllers: [DeskManagerController],
   providers: [

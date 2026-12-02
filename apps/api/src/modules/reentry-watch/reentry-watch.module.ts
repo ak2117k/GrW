@@ -25,6 +25,8 @@ import { PerUserBrokerSessionFactory } from '../auto-execution/services/per-user
 import { OwnerBrokerSessionProvider } from '../sentinel-executor/services/owner-broker-session.provider';
 import { usableFunds } from '../signal-trader/domain/funds';
 import { SignalExecutorService } from '../signal-trader/services/signal-executor.service';
+import { OrderGateService } from '../signal-trader/services/order-gate.service';
+import { PlanCoreModule } from '../trade-plans/plan-core.module';
 import type { FundsLike } from '../signal-trader/services/signal-trader.service';
 import { parseReentryWatchConfig, REENTRY_WATCH_CONFIG } from './reentry-watch.config';
 import { ReentryWatchRepository } from './reentry-watch.repository';
@@ -46,7 +48,9 @@ import { REENTRY_ALERT, REENTRY_CLOCK, REENTRY_ENV, REENTRY_FUNDS, REENTRY_MASTE
 @Module({
   // TradeSentinelModule: the AI entry judge (EntryJudgeService).
   // GateGradesModule: every AI judge refusal is recorded as a gate_block_grades row (M0 F7).
-  imports: [PrismaModule, MarketDataModule, TradeEngineModule, TradeSentinelModule, TradeTrackerModule, CredentialDecryptorModule, CredentialVaultModule, DeskGuardModule, GateGradesModule],
+  // PlanCoreModule (M1 Task 27): PLAN_OWNERSHIP for the one-decider check, and PLAN_GATE_READER / PLAN_HANDOFF for this
+  // module's own SignalExecutorService instance (same order gate + plan hand-off as SignalTraderModule's).
+  imports: [PrismaModule, MarketDataModule, TradeEngineModule, TradeSentinelModule, TradeTrackerModule, CredentialDecryptorModule, CredentialVaultModule, DeskGuardModule, GateGradesModule, PlanCoreModule],
   providers: [
     ReentryWatchRepository,
     ReentryWatchService,
@@ -58,6 +62,8 @@ import { REENTRY_ALERT, REENTRY_CLOCK, REENTRY_ENV, REENTRY_FUNDS, REENTRY_MASTE
     PerUserBrokerSessionFactory,
     OwnerBrokerSessionProvider,
     SignalExecutorService,
+    // The one order gate in front of every order this executor places (ORDER_GATE unset: legacy not evaluated).
+    OrderGateService,
     {
       // The owner's usable RMS margin, read exactly as the signal trader reads it (BrokerOverviewService).
       provide: REENTRY_FUNDS,

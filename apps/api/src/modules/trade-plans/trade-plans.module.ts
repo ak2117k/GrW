@@ -28,6 +28,7 @@ import { PlanAgentLlmService } from './services/plan-agent-llm.service';
 import { PLAN_GRADE_ALERT, PLAN_GRADE_NOW, PlanGradeCron } from './services/plan-grade.cron';
 import { PlanHandoffService } from './services/plan-handoff.service';
 import { PlanLookService } from './services/plan-look.service';
+import { planNewsReporterProvider } from './services/plan-news-reporter.service';
 import { PLAN_RECOVERY_ALERT, PlanRecoveryService } from './services/plan-recovery.service';
 import { PlanReentryService } from './services/plan-reentry.service';
 import { PLAN_SCHEDULER_CLOCK, PlanSchedulerService } from './services/plan-scheduler.service';
@@ -145,6 +146,8 @@ export const planGradeProvider: Provider = {
     planRecoveryProvider,
     planSchedulerProvider,
     planGradeProvider,
+    // M2 Task 28: news views REPORT into the plans they touch. null unless NEWS_ENGINE and TRADE_PLANS are both not off (BOOT_JOBS process only).
+    planNewsReporterProvider,
   ],
   exports: [PlanLookService, PlanActuator, PLAN_REENTRY, OWNER_ORDERS],
 })

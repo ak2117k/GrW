@@ -49,6 +49,8 @@ const BAR_HISTORY_MS = 7 * 86_400_000;
 /** Events read for the WAIT_MET / STAND_ASIDE / SL_MOVED markers. */
 const EVENTS_READ = 50;
 const IST_MS = 330 * 60_000;
+/** B6: a plan with no underlying line asks a look at most this often. */
+export const NULL_REF_LOOK_EVERY_MS = 60 * 60_000;
 
 export interface PassResult {
   evaluated: number;
@@ -123,6 +125,8 @@ export class PlanSchedulerService implements OnModuleDestroy {
   private readonly nudges = new Map<string, { timer: ReturnType<typeof setTimeout>; reason: LookReason }>();
   /** planId → open ts of the last bar the paper SL check covered (bounds the skipped-bar scan; rebuilt after a restart). */
   private readonly settledThrough = new Map<string, number>();
+  /** planId → when its null-underlyingRef look was last asked (B6: at most one per NULL_REF_LOOK_EVERY_MS). */
+  private readonly nullRefAskedAt = new Map<string, number>();
   /** UNCERTAIN ADD orders already alerted (one ops alert per order). */
   private readonly addAlerted = new Set<string>();
 
@@ -321,8 +325,15 @@ export class PlanSchedulerService implements OnModuleDestroy {
     // 6. look due
     const due = lookDue(plan, last, n15);
     if (due) ask(due, plan.status === 'IN_TRADE' ? 0 : 2);
-    // B6: no underlying line yet → code cannot watch it at all: a rank-1 look (the look resolves and stores the ref).
-    else if (!hasRef(plan)) ask('BAR_CLOSE', 1);
+    // B6: no underlying line yet → code cannot watch it at all: a rank-1 look (the look resolves and stores the ref),
+    // at most once per NULL_REF_LOOK_EVERY_MS so an unresolvable line does not cost an AI call every pass.
+    else if (!hasRef(plan)) {
+      const lastAsk = this.nullRefAskedAt.get(plan.id);
+      if (lastAsk === undefined || now.getTime() - lastAsk >= NULL_REF_LOOK_EVERY_MS) {
+        this.nullRefAskedAt.set(plan.id, now.getTime());
+        ask('BAR_CLOSE', 1);
+      }
+    } else this.nullRefAskedAt.delete(plan.id);
     await finish(plan);
   }
 

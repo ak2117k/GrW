@@ -69,9 +69,9 @@ export const planAdoptionProvider: Provider = {
 
 export const planRecoveryProvider: Provider = {
   provide: PlanRecoveryService,
-  useFactory: (repo: TradePlanRepository, store: PlanStore, cfg: TradePlansConfig, prisma: PrismaService, looks: PlanLookService, actuator: PlanActuator, alert?: never) =>
-    plansOn(cfg) && bootJobsEnabled() ? new PlanRecoveryService(repo, store, cfg, prisma, looks, actuator, alert ?? null) : null,
-  inject: [TradePlanRepository, PlanStore, TRADE_PLANS_CONFIG, PrismaService, PlanLookService, PlanActuator, opt(PLAN_RECOVERY_ALERT)],
+  useFactory: (repo: TradePlanRepository, store: PlanStore, cfg: TradePlansConfig, prisma: PrismaService, looks: PlanLookService, actuator: PlanActuator, alert?: never, sessions?: OwnerBrokerSessionProvider) =>
+    plansOn(cfg) && bootJobsEnabled() ? new PlanRecoveryService(repo, store, cfg, prisma, looks, actuator, alert ?? null, sessions ?? null) : null,
+  inject: [TradePlanRepository, PlanStore, TRADE_PLANS_CONFIG, PrismaService, PlanLookService, PlanActuator, opt(PLAN_RECOVERY_ALERT), opt(OwnerBrokerSessionProvider)],
 };
 
 export const planSchedulerProvider: Provider = {
@@ -87,8 +87,12 @@ export const planSchedulerProvider: Provider = {
     lease?: CronLeaseService,
     prisma?: PrismaService,
     clock?: never,
-  ) => (plansOn(cfg) && bootJobsEnabled() ? new PlanSchedulerService(repo, store, cfg, looks, actuator, reentry ?? null, add ?? null, lease ?? null, prisma ?? null, clock ?? null) : null),
-  inject: [TradePlanRepository, PlanStore, TRADE_PLANS_CONFIG, PlanLookService, PlanActuator, opt(PLAN_REENTRY), opt(PLAN_ADD), opt(CronLeaseService), PrismaService, opt(PLAN_SCHEDULER_CLOCK)],
+    sessions?: OwnerBrokerSessionProvider,
+  ) =>
+    plansOn(cfg) && bootJobsEnabled()
+      ? new PlanSchedulerService(repo, store, cfg, looks, actuator, reentry ?? null, add ?? null, lease ?? null, prisma ?? null, clock ?? null, sessions ?? null)
+      : null,
+  inject: [TradePlanRepository, PlanStore, TRADE_PLANS_CONFIG, PlanLookService, PlanActuator, opt(PLAN_REENTRY), opt(PLAN_ADD), opt(CronLeaseService), PrismaService, opt(PLAN_SCHEDULER_CLOCK), opt(OwnerBrokerSessionProvider)],
 };
 
 export const planGradeProvider: Provider = {

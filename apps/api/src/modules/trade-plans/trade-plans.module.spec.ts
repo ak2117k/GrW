@@ -156,6 +156,8 @@ async function shutdown(ref: TestingModule | undefined): Promise<void> {
 const PLAN_MODELS = /^(tradePlan|tradePlanLeg|tradePlanEvent|agentInstance)\./;
 const field = <T = unknown>(o: unknown, k: string): T => (o as Record<string, T>)[k];
 
+const adopt0 = (b: { ref: { get: (c: unknown, o: { strict: boolean }) => unknown } }) => b.ref.get(PlanAdoptionService, { strict: false });
+
 describe('TradePlansModule wiring — all flags unset (the real AppModule)', () => {
   let b: Booted;
   let cronJobs: string[];
@@ -335,11 +337,14 @@ describe('TradePlansModule wiring — TRADE_PLANS=shadow (the real AppModule)', 
     expect(field(sched, 'actuator')).toBe(act);
     expect(field(sched, 'reentry')).toBe(b.ref.get(PLAN_REENTRY, { strict: false }));
     expect(field(sched, 'add')).toBe(b.ref.get(PLAN_ADD, { strict: false }));
-    for (const k of ['lease', 'prisma']) expect(field(sched, k)).toBeTruthy();
+    for (const k of ['lease', 'prisma', 'sessions']) expect(field(sched, k)).toBeTruthy();
     const rec = b.ref.get(PlanRecoveryService, { strict: false });
     expect(field(rec, 'looks')).toBe(look);
     expect(field(rec, 'actuator')).toBe(act);
     expect(field(rec, 'prisma')).toBeTruthy();
+    // the CLAIMED-orphan sweep's order-book reader: the owner's borrowed session reaches both
+    expect(field(rec, 'sessions')).toBe(field(adopt0(b), 'sessions'));
+    expect(field(sched, 'sessions')).toBe(field(adopt0(b), 'sessions'));
     const adopt = b.ref.get(PlanAdoptionService, { strict: false });
     expect(field(adopt, 'handoff')).toBe(b.ref.get(PlanHandoffService, { strict: false }));
     expect(field(adopt, 'events')).toBe(b.ref.get(EventEmitter2, { strict: false }));

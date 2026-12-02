@@ -671,6 +671,18 @@ describe('PlanSchedulerService', () => {
     }
   });
 
+  it('B6: a null-underlyingRef plan asks its rank-1 look at most once per 60 min (not every pass)', async () => {
+    const { repo, svc, looks } = setup();
+    const p = repo.add(plan({ status: 'WATCHING' }, { underlyingRef: null }));
+    await svc.pass(ist('11:00:20'));
+    await svc.pass(ist('11:15:20'));
+    await svc.pass(ist('11:45:20'));
+    expect(looks.look).toHaveBeenCalledTimes(1);
+    await svc.pass(ist('12:00:20'));
+    expect(looks.look).toHaveBeenCalledTimes(2);
+    expect(looks.look).toHaveBeenLastCalledWith(p.id, 'BAR_CLOSE', ist('12:00:20'));
+  });
+
   it('B6: a plan with underlyingRef null gets a rank-1 look request (its look resolves the ref) and no code stamp', async () => {
     const { repo, svc, looks } = setup();
     const p = repo.add(plan({ status: 'WATCHING' }, { underlyingRef: null }));

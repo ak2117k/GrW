@@ -13,7 +13,7 @@ import { SentinelCycleService } from '../../trade-sentinel/services/sentinel-cyc
 import { DESK_MANAGER_CONFIG, type DeskManagerConfig } from '../desk-manager.config';
 import { authorityLive } from '../domain/authority';
 import type { DeskPacket } from '../domain/desk.types';
-import { managerPromptVersion, managerSystemPrompt, managerUserMessage } from '../domain/manager-prompt';
+import { managerPromptVersion, managerSystemPrompt, managerUserMessage, type PlansPromptMode } from '../domain/manager-prompt';
 
 /** `ai_calls.job` for every manager call; config/ai-agents.json routes it to the trading agent (1 at once, 120 s). */
 export const MANAGER_JOB = 'desk.manager';
@@ -70,14 +70,16 @@ export class ManagerLlmService {
    * The system prompt in force: today's (off), or with the trade-agents / briefs section (authority live).
    * `news`: the packet carries a news block (NEWS_ENGINE shadow / on) ⇒ plus the NEWS section; else unchanged.
    */
-  systemPrompt(opts: { news?: boolean; plans?: boolean } = {}): string {
-    // M1 Task 15: `plans` (the runner's PLAN_DESK is enabled) adds the PLANS section; without it, unchanged.
+  systemPrompt(opts: { news?: boolean; plans?: boolean | PlansPromptMode } = {}): string {
+    // M1 Task 15: `plans` (the runner's PLAN_DESK is enabled) adds the PLANS section for that TRADE_PLANS mode
+    // ('shadow' records only / 'on' live-plan ownership; true = 'on'); without it, unchanged.
     if (opts.plans) {
+      const mode: PlansPromptMode = opts.plans === 'shadow' ? 'shadow' : 'on';
       const authority = authorityLive(this.authority);
-      const key = `${authority}|${opts.news === true}`;
+      const key = `${authority}|${opts.news === true}|${mode}`;
       let hit = this.plansSystem.get(key);
       if (hit === undefined) {
-        hit = managerSystemPrompt(this.cfg, { authority, news: opts.news === true, plans: true });
+        hit = managerSystemPrompt(this.cfg, { authority, news: opts.news === true, plans: mode });
         this.plansSystem.set(key, hit);
       }
       return hit;
@@ -116,10 +118,10 @@ export class ManagerLlmService {
       .join('');
   }
 
-  async decide(userId: string, packet: DeskPacket, opts: { plans?: boolean } = {}): Promise<ManagerLlmReply> {
+  async decide(userId: string, packet: DeskPacket, opts: { plans?: boolean | PlansPromptMode } = {}): Promise<ManagerLlmReply> {
     const started = Date.now();
     const news = packet.news !== undefined;
-    const plans = opts.plans === true;
+    const plans: PlansPromptMode | false = opts.plans === 'shadow' ? 'shadow' : opts.plans === true || opts.plans === 'on' ? 'on' : false;
     const request: TransportRequest = {
       model: this.cfg.model,
       max_tokens: MAX_TOKENS,

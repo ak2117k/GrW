@@ -72,7 +72,7 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
  * one-decider ownership reads legacy writers ask before acting.
  *
  *  - enabled(): TRADE_PLANS shadow / on. Synchronous, no I/O, never throws. Unwired config = every flag off.
- *  - ownsTracker(): only under TRADE_PLANS=on (no I/O otherwise) and a non-terminal plan holds the tracker.
+ *  - ownsTracker(): only under TRADE_PLANS=on (no I/O otherwise) and a non-terminal plan of mode live holds the tracker.
  *  - ownsReentry(): only under TRADE_PLAN_REENTRY=on (no I/O otherwise; under paper the legacy re-entry watch keeps
  *    acting and plans only paper-trade beside it); see the method for which live plans own.
  *  - dispatch(): refines an existing plan (planId, or the plan holding trackerId) as actor `supreme` — every SL change
@@ -103,7 +103,9 @@ export class PlanDeskProvider implements PlanDeskPort, PlanOwnershipPort {
 
   async ownsTracker(trackerId: string): Promise<boolean> {
     if (this.cfg.mode !== 'on' || !present(trackerId)) return false;
-    return (await this.repo.activeForTracker(trackerId)) !== null;
+    // Only a LIVE plan decides a real trade's exits; a shadow / paper plan places no real order, so the desk and the
+    // legacy protective paths keep its tracker.
+    return (await this.repo.activeForTracker(trackerId))?.mode === 'live';
   }
 
   /**

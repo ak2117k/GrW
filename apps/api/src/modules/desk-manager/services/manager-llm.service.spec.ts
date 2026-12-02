@@ -128,4 +128,16 @@ describe('ManagerLlmService: plans prompt (M1 Task 15)', () => {
     expect(out.promptVersion).toBe(managerPromptVersion({ plans: true }));
     expect(on.svc.systemPrompt({ plans: false })).toBe(managerSystemPrompt(on.cfg));
   });
+
+  it("C1: decide(..., { plans: 'shadow' }) sends the SHADOW plans section (records only) and its version; 'on' the ownership one", async () => {
+    const sh = make();
+    const out = await sh.svc.decide('owner-1', packet, { plans: 'shadow' });
+    expect(sh.req().system[0].text).toBe(managerSystemPrompt(sh.cfg, { plans: 'shadow' }));
+    expect(sh.req().system[0].text).toMatch(/records only/);
+    expect(out.promptVersion).toBe(managerPromptVersion({ plans: 'shadow' }));
+    const on = make();
+    await on.svc.decide('owner-1', packet, { plans: 'on' });
+    expect(on.req().system[0].text).toBe(managerSystemPrompt(on.cfg, { plans: 'on' }));
+    expect(on.svc.systemPrompt({ plans: 'shadow' })).not.toBe(on.svc.systemPrompt({ plans: 'on' }));
+  });
 });

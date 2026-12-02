@@ -1,8 +1,10 @@
 import { Inject, Injectable, Logger, Optional, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
 import { sendOpsAlert } from '../../../common/utils/ops-alert';
+import { parseTradePlansConfig } from '../../trade-plans/trade-plans.config';
 import { PLAN_DESK, type PlanDeskPort } from '../../trade-plans/trade-plans.tokens';
 import { isAnyVenueOpen, istYmd, liveSessionClock } from '../../trade-sentinel/overnight/overnight-calendar';
 import { DESK_MANAGER_CONFIG, type DeskManagerConfig } from '../desk-manager.config';
+import type { PlansPromptMode } from '../domain/manager-prompt';
 import { DESK_ACTIONS, type ActionResult, type DeskActionsPort, type DeskPacket, type DeskWakePort, type ManagerDecision, type WakeReason } from '../domain/desk.types';
 import { validateDecision } from '../domain/decision-validate';
 import { parseManagerReply } from '../domain/manager-schema';
@@ -230,7 +232,7 @@ export class ManagerRunnerService implements DeskWakePort, OnModuleInit, OnModul
     let text: string;
     let aiMs: number;
     try {
-      const r = plans ? await this.llm.decide(owner, packet, { plans: true }) : await this.llm.decide(owner, packet);
+      const r = plans ? await this.llm.decide(owner, packet, { plans: this.plansPromptMode() }) : await this.llm.decide(owner, packet);
       text = r.text;
       aiMs = r.ms;
     } catch (e) {
@@ -325,6 +327,18 @@ export class ManagerRunnerService implements DeskWakePort, OnModuleInit, OnModul
       return this.planDesk?.enabled() === true;
     } catch {
       return false;
+    }
+  }
+
+  /**
+   * Which PLANS section the prompt carries (only asked while plansOn()): 'on' under TRADE_PLANS=on (live plans own
+   * their positions), else 'shadow' (plans are records only). Read from the same env the plans config is built from.
+   */
+  private plansPromptMode(): PlansPromptMode {
+    try {
+      return parseTradePlansConfig(process.env).mode === 'on' ? 'on' : 'shadow';
+    } catch {
+      return 'shadow';
     }
   }
 

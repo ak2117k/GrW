@@ -1,7 +1,7 @@
 import { parseDeskManagerConfig } from '../desk-manager.config';
 import { createHash } from 'crypto';
 import { PAPER_WATCH_STRATEGIES } from '../../signal-trader/domain/paper';
-import { MANAGER_PROMPT_VERSION, MANAGER_PROMPT_VERSION_NEWS, MANAGER_PROMPT_VERSION_PLANS, managerPromptVersion, managerSystemPrompt, NEWS_SECTION, PLANS_SECTION } from './manager-prompt';
+import { MANAGER_PROMPT_VERSION, MANAGER_PROMPT_VERSION_NEWS, MANAGER_PROMPT_VERSION_PLANS, managerPromptVersion, managerSystemPrompt, NEWS_SECTION, PLANS_SECTION, PLANS_SECTION_SHADOW } from './manager-prompt';
 
 const cfg = parseDeskManagerConfig({ DESK_MANAGER: 'shadow', HUB_OWNER_USER_ID: 'owner' });
 
@@ -124,23 +124,48 @@ describe('manager system prompt: plans (Supreme M1, Task 10)', () => {
     expect(managerPromptVersion({ news: true, plans: false })).toBe('desk-manager-v5');
   });
 
-  it('with plans:true the prompt mentions DISPATCH_PLAN, the plans block, reports and plan ownership', () => {
-    const p = managerSystemPrompt(cfg, { authority: true, news: true, plans: true });
+  it("with plans 'on' the prompt mentions DISPATCH_PLAN, the plans block, reports and LIVE-plan ownership", () => {
+    const p = managerSystemPrompt(cfg, { authority: true, news: true, plans: 'on' });
     expect(p).toBe(`${managerSystemPrompt(cfg, { authority: true, news: true })}\n\n${PLANS_SECTION}`);
-    expect(managerSystemPrompt(cfg, { plans: true })).toBe(`${managerSystemPrompt(cfg)}\n\n${PLANS_SECTION}`);
+    expect(managerSystemPrompt(cfg, { plans: 'on' })).toBe(`${managerSystemPrompt(cfg)}\n\n${PLANS_SECTION}`);
+    // true (legacy callers) = 'on'
+    expect(managerSystemPrompt(cfg, { plans: true })).toBe(managerSystemPrompt(cfg, { plans: 'on' }));
     expect(p).toContain('DISPATCH_PLAN');
     expect(p).toContain('packet.plans');
     expect(p).toMatch(/reports/);
-    expect(p).toMatch(/the plan owns SL\/targets\/re-entries of the trades it holds/);
+    expect(p).toMatch(/mode live/);
+    expect(p).toMatch(/Never TIGHTEN, BOOK, EXIT or BRIEF/);
     expect(p).toMatch(/maxReentries 0-4/);
     expect(p).toMatch(/validMin 15-390/);
     expect(p).toMatch(/packet\.memory\.watches/);
     expect(p).toMatch(/packet\.health\.incidents/);
   });
 
-  it('the version reports the plans section', () => {
-    expect(MANAGER_PROMPT_VERSION_PLANS).toBe('desk-manager-v4+plans');
+  it("C1: with plans 'shadow' the plans are records only and the desk manages positions exactly as before (no ownership rule)", () => {
+    const p = managerSystemPrompt(cfg, { plans: 'shadow' });
+    expect(p).toBe(`${managerSystemPrompt(cfg)}\n\n${PLANS_SECTION_SHADOW}`);
+    expect(PLANS_SECTION_SHADOW).toMatch(/records only/);
+    expect(PLANS_SECTION_SHADOW).toMatch(/exactly as before/);
+    expect(PLANS_SECTION_SHADOW).not.toMatch(/never TIGHTEN|PLAN_OWNS/i);
+    expect(PLANS_SECTION_SHADOW).toContain('DISPATCH_PLAN');
+  });
+
+  it('C2: the wording matches the code — EXIT refused PLAN_OWNS (raise it with the plan), waitFor only triggers a look, entry only via the agent RE_ENTER, setup DEFAULT is a label', () => {
+    expect(PLANS_SECTION).toMatch(/code refuses those \(PLAN_OWNS\)/);
+    expect(PLANS_SECTION).toMatch(/raise it with the plan instead/);
+    for (const s of [PLANS_SECTION, PLANS_SECTION_SHADOW]) {
+      expect(s).toMatch(/waitFor never places an order: when it is met it only makes the plan agent look/);
+      expect(s).toMatch(/enters only through its agent's RE_ENTER/);
+      expect(s).toMatch(/setup DEFAULT is only a label/);
+      expect(s).not.toMatch(/Code then watches the entry zone/);
+    }
+  });
+
+  it('the version reports the plans section and its mode', () => {
+    expect(MANAGER_PROMPT_VERSION_PLANS).toBe('desk-manager-v4+plans2');
+    expect(managerPromptVersion({ plans: 'on' })).toBe(MANAGER_PROMPT_VERSION_PLANS);
     expect(managerPromptVersion({ plans: true })).toBe(MANAGER_PROMPT_VERSION_PLANS);
-    expect(managerPromptVersion({ news: true, plans: true })).toBe(`${MANAGER_PROMPT_VERSION_NEWS}+plans`);
+    expect(managerPromptVersion({ news: true, plans: 'on' })).toBe(`${MANAGER_PROMPT_VERSION_NEWS}+plans2`);
+    expect(managerPromptVersion({ plans: 'shadow' })).toBe('desk-manager-v4+plans2-shadow');
   });
 });

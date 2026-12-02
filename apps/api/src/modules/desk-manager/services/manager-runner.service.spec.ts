@@ -352,10 +352,27 @@ describe('ManagerRunnerService: trade plans (M1 Task 15)', () => {
     expect(m.llm.decide.mock.calls[0]).toHaveLength(2);
   });
 
-  it('flag on: the reply parses, decide gets { plans: true }; ORDER puts EXIT before DISPATCH_PLAN before WATCH', async () => {
+  it("C1: decide gets the TRADE_PLANS mode: 'on' under TRADE_PLANS=on, else 'shadow'", async () => {
+    const prev = process.env.TRADE_PLANS;
+    try {
+      process.env.TRADE_PLANS = 'on';
+      const on = make({ text: reply(WATCH), planDesk: { enabled: () => true }, packet: PLANS_PACKET });
+      await on.svc.runOnce(['manual'], T0);
+      expect(on.llm.decide).toHaveBeenCalledWith('owner', PLANS_PACKET, { plans: 'on' });
+      process.env.TRADE_PLANS = 'shadow';
+      const sh = make({ text: reply(WATCH), planDesk: { enabled: () => true }, packet: PLANS_PACKET });
+      await sh.svc.runOnce(['manual'], T0);
+      expect(sh.llm.decide).toHaveBeenCalledWith('owner', PLANS_PACKET, { plans: 'shadow' });
+    } finally {
+      if (prev === undefined) delete process.env.TRADE_PLANS;
+      else process.env.TRADE_PLANS = prev;
+    }
+  });
+
+  it('flag on: the reply parses, decide gets the plans mode; ORDER puts EXIT before DISPATCH_PLAN before WATCH', async () => {
     const m = make({ text: reply(WATCH, DISPATCH, EXIT), planDesk: { enabled: () => true }, packet: PLANS_PACKET });
     await m.svc.runOnce(['manual'], T0);
-    expect(m.llm.decide).toHaveBeenCalledWith('owner', PLANS_PACKET, { plans: true });
+    expect(m.llm.decide).toHaveBeenCalledWith('owner', PLANS_PACKET, { plans: 'shadow' });
     expect(failedAlerts(m.alerts)).toHaveLength(0);
     expect(m.actions.execute.mock.calls.map((c) => (c[0] as ManagerDecision).action)).toEqual(['EXIT', 'DISPATCH_PLAN', 'WATCH']);
   });

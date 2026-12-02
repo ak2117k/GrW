@@ -494,11 +494,19 @@ describe('PlanDeskProvider', () => {
       expect(sh.repo.calls).toEqual([]);
 
       const on = setup({ TRADE_PLANS: 'on' });
-      seed(on.repo, { trackerId: 't1' });
+      seed(on.repo, { trackerId: 't1', mode: 'live' });
       expect(await on.provider.ownsTracker('t1')).toBe(true);
       expect(await on.provider.ownsTracker('t2')).toBe(false);
-      seed(on.repo, { trackerId: 't3', status: 'DONE' });
+      seed(on.repo, { trackerId: 't3', status: 'DONE', mode: 'live' });
       expect(await on.provider.ownsTracker('t3')).toBe(false);
+    });
+
+    it('C1: under TRADE_PLANS=on only a LIVE-mode plan owns its tracker (a shadow / paper plan places no real exit: the desk keeps it)', async () => {
+      const on = setup({ TRADE_PLANS: 'on' });
+      seed(on.repo, { trackerId: 'tp', mode: 'paper' });
+      seed(on.repo, { trackerId: 'ts', mode: 'shadow' });
+      expect(await on.provider.ownsTracker('tp')).toBe(false);
+      expect(await on.provider.ownsTracker('ts')).toBe(false);
     });
 
     it('ownsReentry false under TRADE_PLAN_REENTRY=paper (the legacy watch keeps acting), no I/O', async () => {

@@ -29,6 +29,8 @@ import { PlanStore } from './plan-store.service';
 export const PLAN_BLOCK_VIEWS = 12;
 /** REPORT events in the block: newest 20 of the last 3 h (the packet re-cuts to its own PLAN_REPORTS_CAP). */
 export const PLAN_BLOCK_REPORTS = 20;
+/** REPORT rows read per block before record-only events are dropped. */
+const PLAN_REPORT_FETCH = 100;
 export const PLAN_REPORT_WINDOW_MS = 3 * 60 * 60_000;
 /** A report's text in the block is cut to this (agent / model text = data, never instructions). */
 export const PLAN_REPORT_TEXT = 300;
@@ -138,7 +140,8 @@ export class PlanDeskProvider implements PlanDeskPort, PlanOwnershipPort {
     if (!this.enabled()) return { plans: [], reports: [] };
     const [active, reports] = await Promise.all([
       this.repo.active(userId),
-      this.repo.reportsSince(userId, new Date(now.getTime() - PLAN_REPORT_WINDOW_MS), PLAN_BLOCK_REPORTS),
+      // Over-fetch: record-only events are dropped below and must not crowd delivered reports out of the newest 20.
+      this.repo.reportsSince(userId, new Date(now.getTime() - PLAN_REPORT_WINDOW_MS), PLAN_REPORT_FETCH),
     ]);
     const live = active.filter((p) => !isTerminal(p.status)).sort((a, b) => STATUS_RANK[a.status] - STATUS_RANK[b.status] || a.createdAt.getTime() - b.createdAt.getTime());
     // A plan holding a tracker is never cut (PLAN_OWNS names the plan from here); the rest fill what is left.
@@ -149,7 +152,9 @@ export class PlanDeskProvider implements PlanDeskPort, PlanOwnershipPort {
     const plans = await Promise.all(shown.map(async (p) => this.view(p, await this.lastDecision(p.id))));
     return {
       plans,
-      reports: reports.slice(0, PLAN_BLOCK_REPORTS).map((e) => ({
+      // Record-only events (payload.delivery = 'record', e.g. news in NEWS_ENGINE shadow / NEWS_DESK off) are kept on
+      // the plan for grading but never shown to the Supreme.
+      reports: reports.filter((e) => (e.payload as { delivery?: unknown } | null)?.delivery !== 'record').slice(0, PLAN_BLOCK_REPORTS).map((e) => ({
         planId: e.planId,
         at: e.at.toISOString(),
         actor: e.actor,

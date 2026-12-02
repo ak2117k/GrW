@@ -469,6 +469,21 @@ describe('PlanDeskProvider', () => {
       expect(b.reports[0].text.length).toBe(300);
       expect(b.reports.some((r) => r.text === 'old')).toBe(false);
     });
+
+    it('record-only news events (payload.delivery = record) never reach the block; delivered news reports and scheduler reports do', async () => {
+      const { provider, repo } = setup();
+      seed(repo, { id: 'it', status: 'IN_TRADE', trackerId: 't1' });
+      const news = (id: string, delivery: string, minsAgo: number) =>
+        repo.ledger.push({ id, planId: 'it', at: new Date(NOW.getTime() - minsAgo * 60_000), actor: 'code', kind: 'REPORT', payload: { text: `${delivery} ${id}`, source: 'news', delivery }, barTs: null, version: 3 });
+      // 25 newer record-only events must not crowd the delivered ones out of the newest 20.
+      for (let i = 0; i < 25; i++) news(`rec${i}`, 'record', i);
+      news('rep', 'report', 30);
+      news('thr', 'throttled', 31);
+      repo.ledger.push({ id: 'sch', planId: 'it', at: new Date(NOW.getTime() - 32 * 60_000), actor: 'code', kind: 'REPORT', payload: { text: 'scheduler note', source: 'plan-scheduler' }, barTs: null, version: 3 });
+      const b = await provider.block('u1', NOW);
+      expect(b.reports.some((r) => r.text.startsWith('record'))).toBe(false);
+      expect(b.reports.map((r) => r.text)).toEqual(['report rep', 'throttled thr', 'scheduler note']);
+    });
   });
 
   describe('ownership', () => {

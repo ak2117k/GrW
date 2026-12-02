@@ -1,6 +1,7 @@
 import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { contractValueFactor } from '@td/shared';
+import { MANUAL_VERDICT_PREFIX } from '../../sentinel-executor/domain/manual-exit';
 import { contractByToken } from '../../../common/instruments/contract-by-token';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { underlyingFromSymbol } from '../../desk-manager/domain/packet-blocks';
@@ -58,6 +59,8 @@ const FILLED = ['FILLED', 'PARTIAL'];
 const ENTRY_INTENTS: ReadonlyArray<string | null> = [null, 'ENTRY', 'ADD', 'REENTRY'];
 /** ai_exit_executions statuses meaning the app is exiting (or has exited) this tracker. */
 const APP_EXIT_STATUSES = ['CLAIMED', 'PLACED', 'FILLED'];
+/** ai_exit_executions written by the owner's Exit button (ManualExitService) carry verdictId 'man_…'. */
+const isOwnerManualExit = (verdictId: string | null | undefined) => typeof verdictId === 'string' && verdictId.startsWith(MANUAL_VERDICT_PREFIX);
 /** A FAILED exit whose order may have reached the broker (fate unknown) still counts as the app's exit. */
 const FAILED_UNKNOWN_FATE = (e: { status: string; reason?: string | null; brokerOrderId?: string | null }) =>
   e.status === 'FAILED' && (!!e.brokerOrderId || String(e.reason ?? '').startsWith('ORDER_UNCERTAIN') || String(e.reason ?? '').startsWith('CANCEL_UNCERTAIN'));
@@ -281,8 +284,11 @@ export class PlanAdoptionService implements OnModuleInit, OnModuleDestroy {
     const exits = tradeIds.length
       ? ((await this.prisma.aiExitExecution.findMany({
           where: { trackerId: { in: tradeIds }, mode: 'live', status: { in: [...APP_EXIT_STATUSES, 'FAILED'] } },
-          select: { trackerId: true, status: true, mode: true, reason: true, brokerOrderId: true, createdAt: true },
-        })) as Array<{ trackerId: string; status: string; mode: string; reason: string | null; brokerOrderId: string | null; createdAt: Date }>)
+          select: { trackerId: true, status: true, mode: true, reason: true, brokerOrderId: true, createdAt: true, verdictId: true },
+        })) as Array<{ trackerId: string; status: string; mode: string; reason: string | null; brokerOrderId: string | null; createdAt: Date; verdictId?: string | null }>)
+          // Final-fix item 8: the owner's Exit button (ManualExitService writes verdictId 'man_…') is the OWNER's exit,
+          // never an APP_EXIT — only the app's own (AI / sentinel / trigger) executions count here.
+          .filter((e) => !isOwnerManualExit(e.verdictId))
           .filter((e) => e.mode === 'live' && (APP_EXIT_STATUSES.includes(e.status) || FAILED_UNKNOWN_FATE(e)))
           .map((e) => ({ trackerId: e.trackerId, createdAt: new Date(e.createdAt) }))
       : [];

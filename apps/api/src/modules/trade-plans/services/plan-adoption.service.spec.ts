@@ -87,7 +87,7 @@ type Order = Record<string, unknown>;
 function world() {
   const trackers: Tracker[] = [];
   const orders: Order[] = [];
-  const exits: Array<{ trackerId: string; status: string; mode: string; createdAt: Date; reason?: string | null; brokerOrderId?: string | null }> = [];
+  const exits: Array<{ trackerId: string; status: string; mode: string; createdAt: Date; reason?: string | null; brokerOrderId?: string | null; verdictId?: string | null }> = [];
   const instruments: Array<Record<string, unknown>> = [];
   const theses: Array<Record<string, unknown>> = [];
   const repo = new FakeRepo();
@@ -339,6 +339,31 @@ describe('PlanAdoptionService.sweep', () => {
     expect(w.repo.events).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'STATUS', actor: 'code', payload: expect.objectContaining({ cause: 'APP_EXIT' }) })]));
     expect(w.repo.legs).toHaveLength(0);
     expect(w.nudges).toHaveLength(0);
+  });
+
+  it("final-fix item 8: the owner's Exit button (ManualExitService, verdictId 'man_…') is an OWNER_EXIT, not an APP_EXIT", async () => {
+    const w = world();
+    w.trackers.push(tracker());
+    w.exits.push({ trackerId: 'tr1', status: 'FILLED', mode: 'live', verdictId: 'man_abc123', createdAt: new Date(NOW.getTime() - 60_000) });
+    seedPlan(w.repo);
+    w.setBook({ status: true, data: [] });
+    await w.build().sweep('u1', NOW);
+    expect(w.repo.plans.get('p1')!.status).toBe('WATCHING');
+    expect(w.repo.events).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'STATUS', actor: 'owner', payload: expect.objectContaining({ cause: 'OWNER_EXIT' }) })]));
+    expect(w.repo.events).not.toEqual(expect.arrayContaining([expect.objectContaining({ payload: expect.objectContaining({ cause: 'APP_EXIT' }) })]));
+    // verdictId is selected so the classification can see it
+    const sel = (w.prisma.aiExitExecution.findMany.mock.calls[0] as unknown as [{ select: Record<string, unknown> }])[0].select;
+    expect(sel).toMatchObject({ verdictId: true });
+  });
+
+  it('final-fix item 8: an AI / sentinel exit (verdictId not man_) stays APP_EXIT', async () => {
+    const w = world();
+    w.trackers.push(tracker());
+    w.exits.push({ trackerId: 'tr1', status: 'FILLED', mode: 'live', verdictId: 'v_7f00', createdAt: new Date(NOW.getTime() - 60_000) });
+    seedPlan(w.repo);
+    w.setBook({ status: true, data: [] });
+    await w.build().sweep('u1', NOW);
+    expect(w.repo.events).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'STATUS', actor: 'code', payload: expect.objectContaining({ cause: 'APP_EXIT' }) })]));
   });
 
   it('failed positions read ({} — SmartAPI never rejects) is UNKNOWN, never "owner exited"', async () => {

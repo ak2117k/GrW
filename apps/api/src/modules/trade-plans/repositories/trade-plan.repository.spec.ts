@@ -488,4 +488,37 @@ describe('TradePlanRepository', () => {
       expect(data).toMatchObject({ planId: row.id, version: 1, kind: 'PLAN_SET', barTs: null });
     });
   });
+
+  describe('plan look reads (Task 21): dedicated queries, never a recent-events slice', () => {
+    it('lastExitAt: the newest STATUS event whose payload.to is WATCHING', async () => {
+      const p = prismaMock();
+      const at = IST('2026-12-01T12:05:00');
+      p.tradePlanEvent.findFirst.mockResolvedValueOnce({ at });
+      expect(await new TradePlanRepository(p as never).lastExitAt('p1')).toEqual(at);
+      const arg = (p.tradePlanEvent.findFirst.mock.calls[0] as unknown as [{ where: unknown; orderBy: unknown }])[0];
+      expect(arg.where).toEqual({ planId: 'p1', kind: 'STATUS', payload: { path: ['to'], equals: 'WATCHING' } });
+      expect(arg.orderBy).toEqual([{ at: 'desc' }, { version: 'desc' }]);
+      expect(await new TradePlanRepository(prismaMock() as never).lastExitAt('p1')).toBeNull();
+    });
+
+    it('lastActuation: the newest REPORT event carrying payload.actuation.effect', async () => {
+      const p = prismaMock();
+      const at = IST('2026-12-01T12:20:00');
+      p.tradePlanEvent.findFirst.mockResolvedValueOnce({ id: 'e9', planId: 'p1', at, actor: 'code', kind: 'REPORT', payload: { actuation: { effect: 'EXIT', status: 'FAILED' } }, barTs: null, version: 4 });
+      const row = await new TradePlanRepository(p as never).lastActuation('p1', 'EXIT');
+      expect(row?.payload).toEqual({ actuation: { effect: 'EXIT', status: 'FAILED' } });
+      const arg = (p.tradePlanEvent.findFirst.mock.calls[0] as unknown as [{ where: unknown }])[0];
+      expect(arg.where).toEqual({ planId: 'p1', kind: 'REPORT', payload: { path: ['actuation', 'effect'], equals: 'EXIT' } });
+    });
+
+    it('continuationFiredSince: a code-fired RE_ENTER row (meta.source LEGACY_CONTINUATION) at/after the exit', async () => {
+      const p = prismaMock();
+      const since = IST('2026-12-01T12:05:00');
+      p.tradePlanDecision.count.mockResolvedValueOnce(1);
+      expect(await new TradePlanRepository(p as never).continuationFiredSince('p1', since)).toBe(true);
+      const arg = (p.tradePlanDecision.count.mock.calls[0] as unknown as [{ where: unknown }])[0];
+      expect(arg.where).toEqual({ planId: 'p1', action: 'RE_ENTER', at: { gte: since }, payload: { path: ['meta', 'source'], equals: 'LEGACY_CONTINUATION' } });
+      expect(await new TradePlanRepository(prismaMock() as never).continuationFiredSince('p1', since)).toBe(false);
+    });
+  });
 });

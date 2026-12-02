@@ -347,6 +347,25 @@ export class TradePlanRepository implements PlanGateReader {
     return rows.map(toEvent);
   }
 
+  /** The plan's last exit: the newest STATUS event that moved it to WATCHING. null = it never had a position closed. */
+  async lastExitAt(planId: string): Promise<Date | null> {
+    const r = await this.prisma.tradePlanEvent.findFirst({
+      where: { planId, kind: 'STATUS', payload: { path: ['to'], equals: 'WATCHING' } },
+      orderBy: [{ at: 'desc' }, { version: 'desc' }],
+      select: { at: true },
+    });
+    return r ? (r.at as Date) : null;
+  }
+
+  /** The newest REPORT event recording an actuation of `effect` (the plan look's retry ledger). */
+  async lastActuation(planId: string, effect: string): Promise<PlanEventRow | null> {
+    const r = await this.prisma.tradePlanEvent.findFirst({
+      where: { planId, kind: 'REPORT', payload: { path: ['actuation', 'effect'], equals: effect } },
+      orderBy: [{ at: 'desc' }, { version: 'desc' }, { id: 'desc' }],
+    });
+    return r ? toEvent(r as unknown as Row) : null;
+  }
+
   // ---- legs ----
 
   async addLeg(l: NewPlanLeg): Promise<string> {
@@ -392,6 +411,14 @@ export class TradePlanRepository implements PlanGateReader {
       },
     });
     return id;
+  }
+
+  /** Has the code fired a continuation re-entry (meta.source LEGACY_CONTINUATION) on this plan at/after `since`? */
+  async continuationFiredSince(planId: string, since: Date): Promise<boolean> {
+    const n = await this.prisma.tradePlanDecision.count({
+      where: { planId, action: 'RE_ENTER', at: { gte: since }, payload: { path: ['meta', 'source'], equals: 'LEGACY_CONTINUATION' } },
+    });
+    return n > 0;
   }
 
   /** Every decision taken on IST day `ymd` (YYYY-MM-DD), oldest first. */

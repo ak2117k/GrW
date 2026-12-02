@@ -19,7 +19,6 @@ import {
   chooseUnderlyingNow,
   legacyContinuation,
   indexReadsFuture,
-  lastExitAt,
   trendLeanFrom,
   type ContinuationRead,
 } from '../domain/plan-packet';
@@ -159,10 +158,13 @@ export class PlanLookService {
     if (this.cfg.mode === 'off') return { status: 'SKIPPED', detail: 'TRADE_PLANS off' };
     if (this.running.has(planId)) return { status: 'SKIPPED', detail: 'BUSY: a look on this plan is already running' };
     this.running.add(planId);
+    // The last plan read, so a thrown error can still write its NO_LOOK row.
+    const seen: { plan: TradePlanRow | null } = { plan: null };
     try {
-      return await this.lookOnce(planId, why, now, 0);
+      return await this.lookOnce(planId, why, now, 0, seen);
     } catch (err) {
       this.logger.error(`[trade-plans] look ${planId} failed: ${errText(err)}`);
+      if (seen.plan) return this.noLook(seen.plan, now, lastClosedBarTs(now), 'INTERNAL', `look failed: ${errText(err)}`, why, null);
       await this.beat(planId, 'ERROR', `look failed: ${errText(err)}`);
       return { status: 'NO_LOOK', detail: `INTERNAL: ${errText(err)}` };
     } finally {
@@ -170,13 +172,15 @@ export class PlanLookService {
     }
   }
 
-  private async lookOnce(planId: string, why: LookReason, now: Date, depth: number): Promise<LookResult> {
+  private async lookOnce(planId: string, why: LookReason, now: Date, depth: number, seen: { plan: TradePlanRow | null }): Promise<LookResult> {
     let plan = await this.repo.byId(planId);
     if (!plan) return { status: 'SKIPPED', detail: 'NOT_FOUND' };
     if (isTerminal(plan.status)) return { status: 'SKIPPED', detail: `TERMINAL: ${plan.status}` };
+    seen.plan = plan;
 
     const ref = await this.resolveRef(plan, now);
     plan = ref.plan;
+    seen.plan = plan;
     if (!ref.ref) return this.noLook(plan, now, lastClosedBarTs(now), 'NO_UNDERLYING_REF', `no priced line for ${plan.underlying}`, why, null);
 
     const bars = await this.repo.closed15mBars(ref.ref.exchange, ref.ref.token, new Date(now.getTime() - BAR_HISTORY_MS), now);
@@ -242,7 +246,7 @@ export class PlanLookService {
       const id = await this.record(r, reply, meta, now, false, note([`NOT_APPLIED ${why2}`, ...warnText(warnings), ...retryNotes]), res.latencyMs);
       if (applied.reason === 'VERSION_CONFLICT' && depth === 0) {
         // The plan moved under us: never resubmit — re-decide once on a fresh look.
-        return this.lookOnce(planId, why, now, depth + 1);
+        return this.lookOnce(planId, why, now, depth + 1, seen);
       }
       await this.beat(r.plan.id, 'OK', null);
       return { status: 'INVALID', decisionId: id, detail: why2 };
@@ -291,7 +295,7 @@ export class PlanLookService {
     const sessionOpen = this.safe(() => this.market?.isOpen(venue, now) ?? false, false);
     const c = plan.body?.contract;
     const capDistance = c ? capDistanceUnderlying(this.cfg.riskRupees, c.lotSize, delta, contractValueFactor(c.exchange, c.tradingsymbol)) : null;
-    const continuation = plan.status === 'WATCHING' ? await this.continuation(plan, ref, events, now) : null;
+    const continuation = plan.status === 'WATCHING' ? await this.continuation(plan, ref, now) : null;
     return {
       plan,
       ref,
@@ -319,7 +323,7 @@ export class PlanLookService {
    * the legacy candles table, via chooseBars), its option venue's session clock, its 6-day history. Unreadable → a
    * WAIT verdict with the reason (never a trigger).
    */
-  private async continuation(plan: TradePlanRow, ref: DeskRef, events: PlanEventRow[], now: Date): Promise<ContinuationRead | null> {
+  private async continuation(plan: TradePlanRow, ref: DeskRef, now: Date): Promise<ContinuationRead | null> {
     const optionExchange = segmentFor({ underlying: plan.underlying, instrumentKind: 'CE' });
     const noData = (why: string): ContinuationRead => ({
       verdict: { action: 'WAIT', direction: null, enter: null, category: 'no-data', move: null, reasons: [`no data: ${why}`] },
@@ -337,7 +341,12 @@ export class PlanLookService {
       const chosen = chooseBars(hub as Bar1m[], table as Bar1m[], sessionStartOf(optionExchange, now), now);
       const sessionOpen = this.safe(() => this.market?.isOpen(optionExchange, now) ?? false, false);
       const minutesToClose = this.safe(() => this.market?.minutesToClose(optionExchange, now) ?? null, null);
-      return legacyContinuation({ plan, bars1m: chosen.bars, optionExchange, exitAt: lastExitAt(events), sessionOpen, minutesToClose, reentriesPerPlan: this.cfg.reentriesPerPlan, now });
+      // The last exit is a dedicated query (never the packet's recent-events slice).
+      const exitAt = await this.repo.lastExitAt(plan.id);
+      const read = legacyContinuation({ plan, bars1m: chosen.bars, optionExchange, exitAt, sessionOpen, minutesToClose, reentriesPerPlan: this.cfg.reentriesPerPlan, now });
+      // One code fire per exit: a continuation row (applied or refused) since this exit means no second fire.
+      if (read.trigger && exitAt && (await this.repo.continuationFiredSince(plan.id, exitAt))) return { ...read, trigger: false, fired: true };
+      return read;
     } catch (err) {
       return noData(`bars unreadable (${errText(err)})`);
     }
@@ -435,6 +444,14 @@ export class PlanLookService {
       cancelWait: r.plan.body?.waitFor ? `continuation SIGNAL on the ${istHm(r.barTs)} bar` : null,
     };
     const meta = { why, source: 'LEGACY_CONTINUATION', continuation: r.continuation, mtfTrend: r.mtfTrend, underlyingNowSource: r.underlyingNowSource };
+    // No path, or a code-held limit already hit: a NON-applied row (it also marks this exit as fired), no plan change,
+    // no Telegram. The limits are read here too, not only by the re-entry service (Task 22).
+    const refuse = await this.fireRefusal(r.plan, now);
+    if (refuse) {
+      const id = await this.record(r, reply, meta, now, false, note([refuse, ...retryNotes]), null);
+      await this.beat(r.plan.id, 'OK', null);
+      return { status: 'INVALID', decisionId: id, detail: refuse };
+    }
     const applied = await this.store.apply(r.plan.id, reply, { actor: 'code', now, barTs: r.barTs });
     if (!applied.ok) {
       const detail = `${applied.reason}${applied.problems?.length ? `: ${applied.problems.join(', ')}` : ''}`;
@@ -448,6 +465,22 @@ export class PlanLookService {
     await this.amendNote(decisionId, note([...retryNotes, ...acted]));
     await this.afterApplied(applied.plan, reply, decisionId, r, now);
     return { status: 'APPLIED', decisionId, detail: note(['RE_ENTER (continuation)', ...acted]) ?? 'RE_ENTER' };
+  }
+
+  /** Why the code may not fire a continuation re-entry now, or null. Unknown facts fail closed. */
+  private async fireRefusal(plan: TradePlanRow, now: Date): Promise<string | null> {
+    if (this.cfg.reentry === 'off') return 'REENTRY_OFF: TRADE_PLAN_REENTRY is off';
+    if (!this.reentry) return 'REENTRY_OFF: PLAN_REENTRY is not wired';
+    let f: Awaited<ReturnType<TradePlanRepository['facts']>> = null;
+    try {
+      f = await this.repo.facts(plan.id, plan.userId, now);
+    } catch (err) {
+      return `REENTRY_FACTS_UNKNOWN: ${errText(err)}`;
+    }
+    if (!f || f.reentryLossesToday === null || f.reentriesToday === null) return 'REENTRY_FACTS_UNKNOWN: re-entry counts unreadable';
+    if (f.reentryLossesToday >= this.cfg.reentryLossStop) return `RE_ENTRY_LOSS_STOP: ${f.reentryLossesToday} losing re-entries today (stop at ${this.cfg.reentryLossStop})`;
+    if (f.reentriesToday >= this.cfg.reentriesPerDay) return `RE_ENTRY_DAY_CAP: ${f.reentriesToday} re-entries today (max ${this.cfg.reentriesPerDay})`;
+    return null;
   }
 
   // ---- effects ----
@@ -543,7 +576,9 @@ export class PlanLookService {
     const live = this.cfg.mode === 'on' && plan.mode === 'live' && !!plan.trackerId && !isPaperTracker(plan.trackerId);
     if (!live) return out;
 
-    const lastExit = r.events.map((e) => actuationOf(e)).find((a) => a !== null && a.effect === 'EXIT') ?? null;
+    // EXIT retry: the newest EXIT actuation (dedicated query), only while the plan is IN_TRADE (review ruling).
+    const lastExitRow = plan.status === 'IN_TRADE' ? await this.repo.lastActuation(plan.id, 'EXIT').catch(() => null) : null;
+    const lastExit = lastExitRow ? actuationOf(lastExitRow) : null;
     if (lastExit && lastExit.retry && lastExit.status === 'FAILED') {
       const a = await this.actuator.act(plan, { kind: 'EXIT' }, { now, reason: 'retry: the last exit was not handed over', decisionId: lastExit.decisionId ?? `retry:${plan.id}:${r.barTs}` });
       out.push(`retry EXIT: ${a.status} ${a.detail}`.slice(0, 400));
@@ -552,7 +587,16 @@ export class PlanLookService {
     }
 
     const sl = plan.currentSl;
-    if (plan.status === 'IN_TRADE' && fin(sl) && sl > 0 && this.prisma) {
+    if (plan.status !== 'IN_TRADE' || !fin(sl) || !(sl > 0)) return out;
+    if (ownerBlocks('MOVE_SL', r.ownerRestingOrder)) {
+      out.push(`retry ARM_SL ${sl}: skipped — owner order ${r.ownerRestingOrder === null ? 'unknown' : 'resting'} (owner wins)`);
+      return out;
+    }
+    if (!this.prisma) {
+      out.push(`retry ARM_SL ${sl}: skipped — the armed-trigger reader is not wired`);
+      return out;
+    }
+    {
       let covered = false;
       try {
         const armed = await this.prisma.sentinelExitTrigger.findFirst({

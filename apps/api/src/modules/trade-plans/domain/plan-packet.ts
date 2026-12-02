@@ -130,6 +130,8 @@ export interface ContinuationRead {
   /** The legacy trend reading the rule used (lean + summary). */
   trend: { lean: ComponentLean; summary: string };
   noise: { n: number; method: string } | null;
+  /** Set by the look: the code already fired a continuation re-entry for this exit (one fire per exit). */
+  fired?: boolean;
 }
 
 /**

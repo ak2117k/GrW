@@ -10,6 +10,7 @@ import { PlanStore } from './plan-store.service';
 const BAR = Date.UTC(2026, 11, 1, 7, 15); // 12:45 IST bar open
 const NOW = new Date(BAR + BAR_MS + 20_000); // 13:00:20 IST
 const SHADOW = parseTradePlansConfig({ TRADE_PLANS: 'shadow' });
+const SHADOW_REENTRY = parseTradePlansConfig({ TRADE_PLANS: 'shadow', TRADE_PLAN_REENTRY: 'paper' });
 const CONTRACT = { exchange: 'NFO', token: '45678', tradingsymbol: 'NIFTY02DEC2625900CE', lotSize: 75, tick: 0.05, kind: 'CE' as const, expiry: '2026-12-02' };
 
 const body = (over: Partial<PlanBody> = {}): PlanBody => ({
@@ -89,7 +90,18 @@ function fakeRepo(start: TradePlanRow, events: PlanEventRow[] = []) {
       events.unshift({ ...e, id: `e${++n}` } as PlanEventRow);
       return `e${n}`;
     }),
-    events: jest.fn(async () => [...events]),
+    // the packet's slice: the newest 12 only (dedicated queries below read the whole ledger)
+    events: jest.fn(async () => events.slice(0, 12)),
+    lastExitAt: jest.fn(async () => {
+      const e = events.filter((x) => x.kind === 'STATUS' && (x.payload as { to?: string }).to === 'WATCHING').sort((a, b) => b.at.getTime() - a.at.getTime())[0];
+      return e ? e.at : null;
+    }),
+    lastActuation: jest.fn(async (_id: string, effect: string) => events.find((x) => x.kind === 'REPORT' && (x.payload as { actuation?: { effect?: string } }).actuation?.effect === effect) ?? null),
+    continuationFiredSince: jest.fn(async (_id: string, since: Date) =>
+      decisions.some((d) => d.action === 'RE_ENTER' && d.at.getTime() >= since.getTime() && (d.payload as { meta?: { source?: string } }).meta?.source === 'LEGACY_CONTINUATION'),
+    ),
+    factsOver: {} as Record<string, unknown>,
+    facts: jest.fn(async (): Promise<Record<string, unknown>> => ({ reentriesToday: 0, reentryLossesToday: 0, ...repo.factsOver })),
     openLegs: jest.fn(async () => []),
     closed15mBars: jest.fn(async () => BARS),
     nearestFuture: jest.fn(async () => ({ exchange: 'NFO', token: 'F1', symbol: 'NIFTY29DEC26FUT' })),
@@ -134,7 +146,8 @@ function make(o: {
   events?: PlanEventRow[];
   cfg?: TradePlansConfig;
   llm?: PlanAgentResult;
-  reentry?: boolean;
+  reentry?: boolean | 'REFUSED';
+  resting?: boolean | null;
   add?: boolean;
   indicators?: unknown;
   prisma?: unknown;
@@ -146,9 +159,9 @@ function make(o: {
   const store = new PlanStore(repo as unknown as TradePlanRepository, cfg);
   const actuator = { act: jest.fn(async () => ({ status: 'RECORDED', detail: 'shadow: not armed' })) };
   const llm = { decide: jest.fn(async () => o.llm ?? ok({ action: 'HOLD' })) };
-  const reentry = o.reentry ? { reenter: jest.fn(async () => ({ status: 'DONE', detail: 'paper leg' })) } : null;
+  const reentry = o.reentry ? { reenter: jest.fn(async () => (o.reentry === 'REFUSED' ? { status: 'REFUSED', detail: 'gate: LAST_30_MIN' } : { status: 'DONE', detail: 'paper leg' })) } : null;
   const add = o.add ? { add: jest.fn(async () => ({ status: 'DONE', detail: 'paper leg' })) } : null;
-  const owner = { restingOn: jest.fn(async () => false) };
+  const owner = { restingOn: jest.fn(async () => (o.resting === undefined ? false : o.resting)) };
   const market = {
     underlyingRef: jest.fn(async () => ({ exchange: 'NSE', token: '26000', symbol: 'NIFTY' })),
     ltps: jest.fn(async () => o.ltps ?? new Map([['NSE:26000', 25935]])),
@@ -241,10 +254,64 @@ describe('PlanLookService.look', () => {
     // exited at 12:05 IST; the bar closed at the exit (11:45) closed 25890; now 25930 = +2 N15
     const exited = (): PlanEventRow[] => [{ id: 'x1', planId: 'p1', at: new Date(BAR - 40 * 60_000), actor: 'code', kind: 'STATUS', payload: { from: 'IN_TRADE', to: 'WATCHING' }, barTs: null, version: 2 }];
     const watching = () => seed({ status: 'WATCHING', lotsOpen: 0 });
+    const UP = minuteBars(['2026-11-26', '2026-11-27', '2026-12-01'], NOW, 0.5);
+    const NEXT = new Date(NOW.getTime() + BAR_MS);
+
+    it('TRADE_PLAN_REENTRY off → a non-applied REENTRY_OFF row, no apply, no Telegram, no port call', async () => {
+      const t = make({ cfg: SHADOW, plan: watching(), events: exited(), reentry: true, indicators: BULL, bars1m: UP });
+      const r = await t.svc.look('p1', 'BAR_CLOSE', NOW);
+      expect(r.status).toBe('INVALID');
+      expect(t.repo.decisions[0]).toEqual(expect.objectContaining({ action: 'RE_ENTER', applied: false, applyNote: expect.stringContaining('REENTRY_OFF') }));
+      expect(t.repo.state()).toEqual(expect.objectContaining({ status: 'WATCHING', version: 3 }));
+      expect(t.reentry!.reenter).not.toHaveBeenCalled();
+      expect(t.alert).not.toHaveBeenCalled();
+      expect(t.llm.decide).not.toHaveBeenCalled();
+    });
+
+    it('PLAN_REENTRY unwired → REENTRY_OFF row, no apply', async () => {
+      const t = make({ cfg: SHADOW_REENTRY, plan: watching(), events: exited(), indicators: BULL, bars1m: UP });
+      await t.svc.look('p1', 'BAR_CLOSE', NOW);
+      expect(t.repo.decisions[0].applyNote).toContain('REENTRY_OFF');
+      expect(t.repo.state().status).toBe('WATCHING');
+    });
+
+    it('the port refuses → the next bar does not re-fire (one code fire per exit); the model looks instead', async () => {
+      const t = make({ cfg: SHADOW_REENTRY, plan: watching(), events: exited(), reentry: 'REFUSED', indicators: BULL, bars1m: UP });
+      await t.svc.look('p1', 'BAR_CLOSE', NOW);
+      expect(t.reentry!.reenter).toHaveBeenCalledTimes(1);
+      // Task 22 puts a refused re-entry back to WATCHING
+      Object.assign(t.repo.state(), { status: 'WATCHING' });
+      await t.svc.look('p1', 'BAR_CLOSE', NEXT);
+      expect(t.reentry!.reenter).toHaveBeenCalledTimes(1);
+      expect(t.llm.decide).toHaveBeenCalledTimes(1);
+    });
+
+    it('losing re-entries today >= 3 → RE_ENTRY_LOSS_STOP row, no apply; re-entries today >= 6 → RE_ENTRY_DAY_CAP', async () => {
+      const a = make({ cfg: SHADOW_REENTRY, plan: watching(), events: exited(), reentry: true, indicators: BULL, bars1m: UP });
+      a.repo.factsOver = { reentryLossesToday: 3 };
+      await a.svc.look('p1', 'BAR_CLOSE', NOW);
+      expect(a.repo.decisions[0]).toEqual(expect.objectContaining({ applied: false, applyNote: expect.stringContaining('RE_ENTRY_LOSS_STOP') }));
+      expect(a.reentry!.reenter).not.toHaveBeenCalled();
+      expect(a.repo.state().status).toBe('WATCHING');
+      const b = make({ cfg: SHADOW_REENTRY, plan: watching(), events: exited(), reentry: true, indicators: BULL, bars1m: UP });
+      b.repo.factsOver = { reentriesToday: 6 };
+      await b.svc.look('p1', 'BAR_CLOSE', NOW);
+      expect(b.repo.decisions[0].applyNote).toContain('RE_ENTRY_DAY_CAP');
+      expect(b.alert).not.toHaveBeenCalled();
+    });
+
+    it('30 REPORT events after the exit → the continuation still sees the exit (dedicated query)', async () => {
+      const ev = exited();
+      for (let k = 0; k < 30; k++) ev.unshift({ id: `r${k}`, planId: 'p1', at: new Date(BAR - 30 * 60_000 + k * 1000), actor: 'trade-agent', kind: 'REPORT', payload: { text: `r${k}` }, barTs: null, version: 3 });
+      const t = make({ cfg: SHADOW_REENTRY, plan: watching(), events: ev, reentry: true, indicators: BULL, bars1m: UP });
+      const r = await t.svc.look('p1', 'BAR_CLOSE', NOW);
+      expect(r.status).toBe('APPLIED');
+      expect(t.reentry!.reenter).toHaveBeenCalledWith('p1', NOW, 'WAIT_MET');
+    });
 
     it('continuation SAME SIGNAL → code RE_ENTER, PLAN_REENTRY.reenter called, no model call', async () => {
       // legacy rule's input: 1m raw store, uptrend through 12:59 IST (exit 12:05 IST)
-      const t = make({ plan: watching(), events: exited(), reentry: true, indicators: BULL, bars1m: minuteBars(['2026-11-26', '2026-11-27', '2026-12-01'], NOW, 0.5) });
+      const t = make({ cfg: SHADOW_REENTRY, plan: watching(), events: exited(), reentry: true, indicators: BULL, bars1m: UP });
       const r = await t.svc.look('p1', 'BAR_CLOSE', NOW);
       expect(r.status).toBe('APPLIED');
       expect(t.llm.decide).not.toHaveBeenCalled();
@@ -297,6 +364,15 @@ describe('PlanLookService.look', () => {
     expect(t.alert).not.toHaveBeenCalled();
   });
 
+  it('a thrown error inside the look (closed15mBars rejects) → a NO_LOOK row', async () => {
+    const t = make();
+    t.repo.closed15mBars.mockRejectedValueOnce(new Error('db down'));
+    const r = await t.svc.look('p1', 'BAR_CLOSE', NOW);
+    expect(r.status).toBe('NO_LOOK');
+    expect(t.repo.decisions[0]).toEqual(expect.objectContaining({ action: 'NO_LOOK', applied: false, applyNote: expect.stringContaining('db down') }));
+    expect(t.repo.heartbeat).toHaveBeenCalledWith(PLAN_AGENT_KIND, 'p1', 'NO_LOOK', expect.stringContaining('INTERNAL'));
+  });
+
   it('second look on the same bar → no second Telegram', async () => {
     const t = make({ llm: ok({ action: 'MOVE_SL', underlyingSl: 25880 }) });
     await t.svc.look('p1', 'BAR_CLOSE', NOW);
@@ -336,6 +412,26 @@ describe('PlanLookService.look', () => {
     expect(t.actuator.act).toHaveBeenCalledWith(expect.objectContaining({ id: 'p1' }), { kind: 'ARM_SL', underlying: 25850 }, expect.anything());
     expect(t.repo.eventLog.some((e) => e.kind === 'REPORT' && (e.payload as { actuation?: { effect: string; retry: boolean } }).actuation?.effect === 'ARM_SL')).toBe(true);
     expect(t.repo.decisions[0].applyNote).toContain('retry ARM_SL 25850: REFUSED');
+  });
+
+  it('live plan with an owner order resting → the ARM_SL retry is skipped with a note', async () => {
+    const prisma = { sentinelExitTrigger: { findFirst: jest.fn(async () => null) }, sentinelVerdict: { findFirst: jest.fn(async () => null) }, tradeAlarm: { findMany: jest.fn(async () => []) }, tradePlanDecision: { update: jest.fn(async () => ({})) } };
+    const t = make({ cfg: parseTradePlansConfig({ TRADE_PLANS: 'on' }), plan: seed({ mode: 'live' }), prisma, resting: true });
+    await t.svc.look('p1', 'BAR_CLOSE', NOW);
+    expect(t.actuator.act).not.toHaveBeenCalled();
+    expect(t.repo.decisions[0].applyNote).toContain('retry ARM_SL 25850: skipped — owner order resting');
+  });
+
+  it('a FAILED live EXIT is retried only while the plan is IN_TRADE', async () => {
+    const failed: PlanEventRow = { id: 'a1', planId: 'p1', at: new Date(BAR - BAR_MS), actor: 'code', kind: 'REPORT', payload: { actuation: { effect: 'EXIT', status: 'FAILED', detail: 'x', decisionId: 'd0', retry: true } }, barTs: null, version: 3 };
+    const prisma = { sentinelExitTrigger: { findFirst: jest.fn(async () => ({ op: 'BELOW', price: 25860 })) }, sentinelVerdict: { findFirst: jest.fn(async () => null) }, tradeAlarm: { findMany: jest.fn(async () => []) }, tradePlanDecision: { update: jest.fn(async () => ({})) } };
+    const on = parseTradePlansConfig({ TRADE_PLANS: 'on' });
+    const a = make({ cfg: on, plan: seed({ mode: 'live' }), events: [failed], prisma });
+    await a.svc.look('p1', 'BAR_CLOSE', NOW);
+    expect(a.actuator.act).toHaveBeenCalledWith(expect.anything(), { kind: 'EXIT' }, expect.anything());
+    const b = make({ cfg: on, plan: seed({ mode: 'live', status: 'WATCHING', lotsOpen: 0 }), events: [failed], prisma });
+    await b.svc.look('p1', 'BAR_CLOSE', NOW);
+    expect(b.actuator.act).not.toHaveBeenCalled();
   });
 
   it('live plan whose ARMED trigger is at/tighter than currentSl → no retry', async () => {

@@ -22,14 +22,15 @@ const before = (now: Date, min: number) => new Date(now.getTime() - min * MIN);
 type Rows = Array<Record<string, unknown>>;
 const tagOf = (sql: string) => /\/\*\s*ops:([a-z0-9-]+)\s*\*\//.exec(sql)?.[1] ?? null;
 
-function deps(fixtures: Record<string, Rows | Error>, now: Date = NOW, seen: string[] = []): ProbeDeps {
-  const $queryRaw = jest.fn(async (strings: TemplateStringsArray) => {
+type Fixture = Rows | Error | ((args: unknown[]) => Rows);
+function deps(fixtures: Record<string, Fixture>, now: Date = NOW, seen: string[] = []): ProbeDeps {
+  const $queryRaw = jest.fn(async (strings: TemplateStringsArray, ...args: unknown[]) => {
     const sql = Array.from(strings).join('?');
     seen.push(sql);
     const f = fixtures[tagOf(sql) ?? ''];
     if (f === undefined) throw new Error(`no fixture for ${tagOf(sql)}`);
     if (f instanceof Error) throw f;
-    return f;
+    return typeof f === 'function' ? f(args) : f;
   });
   return { prisma: { $queryRaw } as unknown as ProbeDeps['prisma'], now };
 }
@@ -53,9 +54,11 @@ const plan = (over: Record<string, unknown> = {}) => ({
   underlying: 'NIFTY',
   status: 'WATCHING',
   mode: 'shadow',
-  venue: 'NSE',
+  refExchange: 'NSE',
+  contractExchange: null,
   lastLookAt: before(NOW, 10),
   createdAt: before(NOW, 300),
+  validUntil: null,
   ...over,
 });
 
@@ -116,9 +119,9 @@ describe('PLAN_CONTRACTS registry', () => {
   it('every query is a single tagged read-only SELECT', async () => {
     const fixtures = {
       'plan-silent': [plan()],
-      'plan-waits-met': [{ waitsMet: BigInt(0), plans: BigInt(0), lastMetAt: null, paperLegs: BigInt(0), liveLegs: BigInt(0) }],
+      'plan-waits-met': [{ waitsMet: BigInt(0), plans: BigInt(0), firstMetAt: null, lastMetAt: null, paperLegs: BigInt(0), liveLegs: BigInt(0) }],
       'plan-order-gate-blocks': [{ blocks: BigInt(0), underlyings: BigInt(0), names: null, lastAt: null }],
-      'plan-scheduler-heartbeat': [{ venue: 'NSE', plans: BigInt(1), heartbeatAt: before(NOW, 5) }],
+      'plan-scheduler-heartbeat': [{ underlying: 'NIFTY', refExchange: 'NSE', contractExchange: null, plans: BigInt(1), heartbeatAt: before(NOW, 5) }],
     };
     for (const c of PLAN_CONTRACTS) {
       const seen: string[] = [];
@@ -131,17 +134,31 @@ describe('PLAN_CONTRACTS registry', () => {
     }
   });
 
-  it('a missing relation (tables not migrated yet) reads GREEN "not deployed" on every contract, never throws', async () => {
-    const fixtures = {
-      'plan-silent': missingRelation('trade_plans'),
-      'plan-waits-met': missingRelation('trade_plan_events'),
-      'plan-order-gate-blocks': missingRelation('gate_block_grades'),
-      'plan-scheduler-heartbeat': missingRelation('agent_instances'),
-    };
+  const missing = {
+    'plan-silent': missingRelation('trade_plans'),
+    'plan-waits-met': missingRelation('trade_plan_events'),
+    'plan-order-gate-blocks': missingRelation('gate_block_grades'),
+    'plan-scheduler-heartbeat': missingRelation('agent_instances'),
+  };
+
+  it('flags off: a missing relation (tables not migrated yet) reads GREEN "not deployed" on every contract, never throws', async () => {
+    delete process.env.TRADE_PLANS;
+    delete process.env.TRADE_PLAN_REENTRY;
     for (const c of PLAN_CONTRACTS) {
-      const r = await c.probe(deps(fixtures));
+      const d = deps(missing);
+      const r = await c.probe(d);
       expect({ id: c.id, status: r.status }).toEqual({ id: c.id, status: 'GREEN' });
-      expect(r.note).toContain('not deployed');
+      // the plan contracts do not even query with the flags off; the order-gate one queries and reads "not deployed"
+      if (calls(d) > 0) expect(r.note).toContain('not deployed');
+    }
+  });
+
+  it('TRADE_PLANS on/shadow: a missing relation is a failed migration — the probe throws (PROBE_ERROR), never GREEN', async () => {
+    for (const mode of ['shadow', 'on']) {
+      process.env.TRADE_PLANS = mode;
+      for (const c of PLAN_CONTRACTS) {
+        await expect(c.probe(deps(missing))).rejects.toThrow(/does not exist/);
+      }
     }
   });
 
@@ -194,8 +211,8 @@ describe('trading.plan-silent', () => {
 
   it('MCX plan at 22:00 IST is judged, an NSE plan (venue closed) is skipped', async () => {
     const rows = [
-      plan({ id: 'mcx-1', underlying: 'CRUDEOIL', venue: 'MCX', lastLookAt: before(NIGHT, 45) }),
-      plan({ id: 'nse-1', underlying: 'NIFTY', venue: 'NSE', lastLookAt: ist('2026-12-02T15:15:00') }),
+      plan({ id: 'mcx-1', underlying: 'CRUDEOIL', refExchange: 'MCX', lastLookAt: before(NIGHT, 45) }),
+      plan({ id: 'nse-1', underlying: 'NIFTY', refExchange: 'NSE', lastLookAt: ist('2026-12-02T15:15:00') }),
     ];
     const r = await c().probe(deps({ 'plan-silent': rows }, NIGHT));
     expect(r.status).toBe('RED');
@@ -223,6 +240,27 @@ describe('trading.plan-silent', () => {
     expect(seen[0]).not.toMatch(/'DONE'|'CANCELLED'/);
   });
 
+  it('venue fallback: with no underlyingRef / contract an MCX underlying is judged on the MCX clock', async () => {
+    const r = await c().probe(
+      deps({ 'plan-silent': [plan({ id: 'crude', underlying: 'CRUDEOIL', refExchange: null, contractExchange: null, lastLookAt: before(NIGHT, 45) })] }, NIGHT),
+    );
+    expect(r.status).toBe('RED');
+    expect(r.numbers).toMatchObject({ watched: 1, worstPlan: 'crude' });
+  });
+
+  it("a plan past validUntil is the scheduler's to close, not a silent agent (skipped)", async () => {
+    const r = await c().probe(deps({ 'plan-silent': [plan({ lastLookAt: before(NOW, 60), validUntil: before(NOW, 1) })] }));
+    expect(r.status).toBe('GREEN');
+    expect(r.numbers).toMatchObject({ watched: 0, expired: 1 });
+    expect((await c().probe(deps({ 'plan-silent': [plan({ lastLookAt: before(NOW, 60), validUntil: new Date(NOW.getTime() + MIN) })] }))).status).toBe('RED');
+  });
+
+  it('flags truncated when the row cap is hit', async () => {
+    const many = Array.from({ length: 500 }, (_, i) => plan({ id: `p${i}` }));
+    expect((await c().probe(deps({ 'plan-silent': many }))).numbers).toMatchObject({ truncated: 'yes' });
+    expect((await c().probe(deps({ 'plan-silent': [plan()] }))).numbers).toMatchObject({ truncated: 'no' });
+  });
+
   it('boot grace: GREEN without a query in the first 10 min after process start', async () => {
     BOOT.startedAtMs = NOW.getTime() - 5 * MIN;
     const d = deps({ 'plan-silent': [plan({ lastLookAt: before(NOW, 60) })] });
@@ -235,34 +273,65 @@ describe('trading.plan-silent', () => {
 
 describe('trading.plan-waits-met-no-entries', () => {
   const c = () => byId('trading.plan-waits-met-no-entries');
-  const row = (met: number, paper: number, live: number) => [
-    { waitsMet: BigInt(met), plans: BigInt(Math.min(met, 2)), lastMetAt: before(NOW, 5), paperLegs: BigInt(paper), liveLegs: BigInt(live) },
-  ];
+  /** Mimics the query: WAIT_MET (then RE_ENTER) in [since, now]; REENTRY legs from the first of them to now. */
+  const fx = (events: Date[], legs: Array<{ at: Date; mode: 'PAPER' | 'LIVE' }> = []) => (args: unknown[]) => {
+    const [since, now] = args as Date[];
+    const inW = events.filter((e) => e >= since && e <= now).map((e) => e.getTime());
+    const first = inW.length ? new Date(Math.min(...inW)) : null;
+    const after = first ? legs.filter((l) => l.at >= first && l.at <= now) : [];
+    return [
+      {
+        waitsMet: BigInt(inW.length),
+        plans: BigInt(Math.min(inW.length, 2)),
+        firstMetAt: first,
+        lastMetAt: inW.length ? new Date(Math.max(...inW)) : null,
+        paperLegs: BigInt(after.filter((l) => l.mode === 'PAPER').length),
+        liveLegs: BigInt(after.filter((l) => l.mode === 'LIVE').length),
+      },
+    ];
+  };
+  const three = [ist('2026-12-02T09:45:00'), ist('2026-12-02T09:50:00'), ist('2026-12-02T10:00:00')];
+  const at = (now: Date, events: Date[], legs: Array<{ at: Date; mode: 'PAPER' | 'LIVE' }> = []) =>
+    c().probe(deps({ 'plan-waits-met': fx(events, legs) }, now));
 
-  it('≥ 3 WAIT_MET (then RE_ENTER) and 0 REENTRY legs fires; 2, or any paper / live leg, does not', async () => {
-    const red = await c().probe(deps({ 'plan-waits-met': row(3, 0, 0) }));
+  it('>= 3 WAIT_MET (then RE_ENTER) in the last 90 min and no REENTRY leg since the first of them fires; 2, or any paper / live leg after, does not', async () => {
+    const red = await at(ist('2026-12-02T10:05:00'), three);
     expect(red.status).toBe('RED');
-    expect(red.numbers).toMatchObject({ waitsMet: 3, reentryLegs: 0 });
-    expect((await c().probe(deps({ 'plan-waits-met': row(2, 0, 0) }))).status).toBe('GREEN');
-    expect((await c().probe(deps({ 'plan-waits-met': row(5, 1, 0) }))).status).toBe('GREEN');
-    expect((await c().probe(deps({ 'plan-waits-met': row(5, 0, 1) }))).status).toBe('GREEN');
+    expect(red.numbers).toMatchObject({ waitsMet: 3, reentryLegs: 0, windowMin: 90 });
+    expect((await at(ist('2026-12-02T10:05:00'), three.slice(1))).status).toBe('GREEN');
+    expect((await at(ist('2026-12-02T10:05:00'), three, [{ at: ist('2026-12-02T09:55:00'), mode: 'PAPER' }])).status).toBe('GREEN');
+    expect((await at(ist('2026-12-02T10:05:00'), three, [{ at: ist('2026-12-02T10:01:00'), mode: 'LIVE' }])).status).toBe('GREEN');
     expect((await c().probe(deps({ 'plan-waits-met': [] }))).status).toBe('GREEN');
   });
 
-  it('reads the IST session: WAIT_MET events with then RE_ENTER and REENTRY legs from IST midnight', async () => {
+  it('a leg from BEFORE the waits does not clear them', async () => {
+    expect((await at(ist('2026-12-02T10:05:00'), three, [{ at: ist('2026-12-02T09:30:00'), mode: 'PAPER' }])).status).toBe('RED');
+  });
+
+  it('does not latch all day: tripped at 10:00, quiet after 11:30 → GREEN', async () => {
+    expect((await at(ist('2026-12-02T10:00:00'), three)).status).toBe('RED');
+    expect((await at(ist('2026-12-02T11:31:00'), three)).status).toBe('GREEN');
+  });
+
+  it('reads WAIT_MET events with then RE_ENTER from now − 90 min, and REENTRY legs', async () => {
     const seen: string[] = [];
-    const d = deps({ 'plan-waits-met': row(0, 0, 0) }, NOW, seen);
+    const d = deps({ 'plan-waits-met': fx([]) }, NOW, seen);
     await c().probe(d);
     expect(seen[0]).toMatch(/kind = 'WAIT_MET'/);
     expect(seen[0]).toMatch(/payload->>'then' = 'RE_ENTER'/);
     expect(seen[0]).toMatch(/kind = 'REENTRY'/);
     const args = (d.prisma as unknown as { $queryRaw: jest.Mock }).$queryRaw.mock.calls[0].slice(1);
-    expect(args).toContainEqual(ist('2026-12-02T00:00:00'));
+    expect(args).toContainEqual(before(NOW, 90));
+  });
+
+  it('purpose says late-session hard-limit refusals can trip it', () => {
+    expect(c().purpose).toMatch(/hard limit/i);
+    expect(c().purpose).toMatch(/last 30 min/i);
   });
 
   it('TRADE_PLAN_REENTRY=off → GREEN without a query (no re-entry legs are expected)', async () => {
     process.env.TRADE_PLAN_REENTRY = 'off';
-    const d = deps({ 'plan-waits-met': row(9, 0, 0) });
+    const d = deps({ 'plan-waits-met': fx(three) });
     const r = await c().probe(d);
     expect(r.status).toBe('GREEN');
     expect(calls(d)).toBe(0);
@@ -271,23 +340,35 @@ describe('trading.plan-waits-met-no-entries', () => {
 
 describe('trading.order-gate-blocks-high', () => {
   const c = () => byId('trading.order-gate-blocks-high');
-  const row = (n: number) => [{ blocks: BigInt(n), underlyings: BigInt(2), names: 'NIFTY,GOLD', lastAt: before(NOW, 3) }];
+  /** Mimics the query: enforced order-gate rows in [since, now]. */
+  const fx = (blocks: Date[]) => (args: unknown[]) => {
+    const [since, now] = args as Date[];
+    const n = blocks.filter((b) => b >= since && b <= now);
+    return [{ blocks: BigInt(n.length), underlyings: BigInt(n.length ? 2 : 0), names: n.length ? 'NIFTY,GOLD' : null, lastAt: n.length ? n[n.length - 1] : null }];
+  };
+  const burst = (n: number) => Array.from({ length: n }, (_, i) => new Date(ist('2026-12-02T09:50:00').getTime() + i * 2 * MIN));
 
-  it('> 5 order-gate rows in the session fires; 5 does not', async () => {
-    const red = await c().probe(deps({ 'plan-order-gate-blocks': row(6) }));
+  it('> 5 order-gate rows in the last 90 min fires; 5 does not', async () => {
+    const red = await c().probe(deps({ 'plan-order-gate-blocks': fx(burst(6)) }, ist('2026-12-02T10:05:00')));
     expect(red.status).toBe('RED');
-    expect(red.numbers).toMatchObject({ blocks: 6, maxPerSession: 5 });
-    expect((await c().probe(deps({ 'plan-order-gate-blocks': row(5) }))).status).toBe('GREEN');
+    expect(red.numbers).toMatchObject({ blocks: 6, maxPerWindow: 5, windowMin: 90 });
+    expect((await c().probe(deps({ 'plan-order-gate-blocks': fx(burst(5)) }, ist('2026-12-02T10:05:00')))).status).toBe('GREEN');
   });
 
-  it("counts only source 'order-gate' (enforced) rows of the IST session", async () => {
+  it('does not latch all day: tripped at 10:00, quiet after 11:30 → GREEN', async () => {
+    const blocks = burst(6); // 09:50 … 10:00
+    expect((await c().probe(deps({ 'plan-order-gate-blocks': fx(blocks) }, ist('2026-12-02T10:00:00')))).status).toBe('RED');
+    expect((await c().probe(deps({ 'plan-order-gate-blocks': fx(blocks) }, ist('2026-12-02T11:31:00')))).status).toBe('GREEN');
+  });
+
+  it("counts only source 'order-gate' (enforced) rows from now − 90 min", async () => {
     const seen: string[] = [];
-    const d = deps({ 'plan-order-gate-blocks': row(0) }, NOW, seen);
+    const d = deps({ 'plan-order-gate-blocks': fx([]) }, NOW, seen);
     await c().probe(d);
     expect(seen[0]).toMatch(/source = 'order-gate'/);
     expect(seen[0]).not.toMatch(/observe/);
     const args = (d.prisma as unknown as { $queryRaw: jest.Mock }).$queryRaw.mock.calls[0].slice(1);
-    expect(args).toContainEqual(ist('2026-12-02T00:00:00'));
+    expect(args).toContainEqual(before(NOW, 90));
   });
 });
 
@@ -301,22 +382,27 @@ describe('trading.plan-scheduler-heartbeat', () => {
   });
 
   it('heartbeat 36 min old during MCX hours with an MCX plan fires; 20 min does not', async () => {
-    const red = await c().probe(deps({ 'plan-scheduler-heartbeat': [{ venue: 'MCX', plans: BigInt(1), heartbeatAt: before(NIGHT, 36) }] }, NIGHT));
+    const red = await c().probe(deps({ 'plan-scheduler-heartbeat': [{ underlying: 'CRUDEOIL', refExchange: 'MCX', contractExchange: null, plans: BigInt(1), heartbeatAt: before(NIGHT, 36) }] }, NIGHT));
     expect(red.status).toBe('RED');
     expect(red.numbers).toMatchObject({ gapMin: 36, maxMin: 35, plansInOpenVenue: 1 });
-    const ok = await c().probe(deps({ 'plan-scheduler-heartbeat': [{ venue: 'MCX', plans: BigInt(1), heartbeatAt: before(NIGHT, 20) }] }, NIGHT));
+    const ok = await c().probe(deps({ 'plan-scheduler-heartbeat': [{ underlying: 'CRUDEOIL', refExchange: 'MCX', contractExchange: null, plans: BigInt(1), heartbeatAt: before(NIGHT, 20) }] }, NIGHT));
     expect(ok.status).toBe('GREEN');
   });
 
   it('only NSE plans at 22:00 IST (venue closed) → GREEN', async () => {
-    const r = await c().probe(deps({ 'plan-scheduler-heartbeat': [{ venue: 'NSE', plans: BigInt(3), heartbeatAt: before(NIGHT, 300) }] }, NIGHT));
+    const r = await c().probe(deps({ 'plan-scheduler-heartbeat': [{ underlying: 'NIFTY', refExchange: 'NSE', contractExchange: null, plans: BigInt(3), heartbeatAt: before(NIGHT, 300) }] }, NIGHT));
     expect(r.status).toBe('GREEN');
   });
 
   it('never beaten: RED once the venue has been open > 35 min, GREEN just after the open', async () => {
-    const rows = [{ venue: 'NSE', plans: BigInt(2), heartbeatAt: null }];
+    const rows = [{ underlying: 'NIFTY', refExchange: 'NSE', contractExchange: null, plans: BigInt(2), heartbeatAt: null }];
     expect((await c().probe(deps({ 'plan-scheduler-heartbeat': rows }))).status).toBe('RED');
     expect((await c().probe(deps({ 'plan-scheduler-heartbeat': rows }, ist('2026-12-02T09:40:00')))).status).toBe('GREEN');
+  });
+
+  it('venue fallback: an MCX plan with no refs keeps the heartbeat judged at 22:00 IST', async () => {
+    const rows = [{ underlying: 'GOLDM', refExchange: null, contractExchange: null, plans: BigInt(1), heartbeatAt: before(NIGHT, 40) }];
+    expect((await c().probe(deps({ 'plan-scheduler-heartbeat': rows }, NIGHT))).status).toBe('RED');
   });
 
   it('reads agent_instances (plan-scheduler, main) and non-terminal plans only', async () => {

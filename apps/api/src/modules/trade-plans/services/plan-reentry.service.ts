@@ -53,6 +53,7 @@ const r2 = (n: number) => Math.round(n * 100) / 100;
 const up = (v: unknown) => String(v ?? '').trim().toUpperCase();
 const out = (status: ReentryStatus, detail: string): ReentryResult => ({ status, detail: detail.slice(0, 500) });
 const keyOf = (r: Pick<DeskRef, 'exchange' | 'token'>) => `${up(r.exchange)}:${r.token}`;
+const IST_MS = 330 * 60_000;
 /** Open ts of the last CLOSED 15m bar at `now`. */
 const lastClosedBarTs = (now: Date) => Math.floor(now.getTime() / BAR_MS) * BAR_MS - BAR_MS;
 
@@ -98,7 +99,7 @@ interface Ready {
  * by the plan look (code-fired legacy continuation SIGNAL, 'WAIT_MET'; an agent RE_ENTER, 'AGENT'), the actuator and the
  * scheduler — they route straight here, so every check is made again here (defence in depth with the order gate):
  *
- *   TRADE_PLAN_REENTRY off → REFUSED REENTRY_OFF, no read, no write.
+ *   TRADE_PLAN_REENTRY off → REFUSED REENTRY_OFF (TRADE_PLANS off: no read, no write; else an ENTRY_PENDING plan is settled).
  *   plan WATCHING / ENTRY_PENDING only (else REFUSED WRONG_STATUS, no write).
  *   caps: re-entries per plan (min(body.reentry.max, cfg)), per day, stop after N losing re-entries (repo facts; unknown
  *   refuses); lots: open legs + in-flight plan orders + filled-but-unbound orders must be 0 (one whole lot, ≤ lot cap).
@@ -147,8 +148,23 @@ export class PlanReentryService implements PlanReentryPort {
   }
 
   async reenter(planId: string, now: Date, cause: 'WAIT_MET' | 'AGENT'): Promise<ReentryResult> {
-    // Re-checked here: callers route straight to this port. Off = no read, no write (no state change).
-    if (this.cfg.reentry === 'off') return out('REFUSED', 'REENTRY_OFF: TRADE_PLAN_REENTRY is off');
+    // Re-checked here: callers route straight to this port. TRADE_PLANS off = no read, no write. Plans on with the
+    // re-entry stage off: no leg / order; a plan already ENTRY_PENDING (an agent RE_ENTER applied) goes back to
+    // WATCHING unless a plan order is in flight.
+    if (this.cfg.reentry === 'off') {
+      const detail = 'REENTRY_OFF: TRADE_PLAN_REENTRY is off';
+      if (this.cfg.mode === 'off') return out('REFUSED', detail);
+      try {
+        const plan = await this.repo.byId(planId);
+        if (plan?.status === 'ENTRY_PENDING') {
+          const kept = await this.settle(planId, now, lastClosedBarTs(now), { cause: 'REENTRY_REFUSED', limit: 'REENTRY_OFF', detail: 'TRADE_PLAN_REENTRY is off' });
+          return out('REFUSED', `${detail}${kept}`);
+        }
+      } catch (err) {
+        this.logger.warn(`[trade-plans] ${planId} REENTRY_OFF settle failed: ${errText(err)}`);
+      }
+      return out('REFUSED', detail);
+    }
     if (this.running.has(planId)) return out('REFUSED', 'BUSY: a re-entry on this plan is already running');
     this.running.add(planId);
     try {
@@ -277,7 +293,8 @@ export class PlanReentryService implements PlanReentryPort {
       if ((p.status !== 'WATCHING' && p.status !== 'ENTRY_PENDING') || p.reEntriesUsed !== plan.reEntriesUsed) return null;
       wrote = true;
       return {
-        patch: { status: 'IN_TRADE', lotsOpen: 1, reEntriesUsed: p.reEntriesUsed + 1, body: { ...p.body, contract: c } },
+        // A live plan's old (closed) tracker is unbound: a later live EXIT must never raise a real SUPREME_EXIT on it.
+        patch: { status: 'IN_TRADE', lotsOpen: 1, reEntriesUsed: p.reEntriesUsed + 1, body: { ...p.body, contract: c }, ...(p.mode === 'live' ? { trackerId: null } : {}) },
         events: [
           this.event(now, r.barTs, 'STATUS', { from: p.status, to: 'IN_TRADE', cause: 'REENTRY_PAPER', reentryCause: r.cause, tradingsymbol: c.tradingsymbol }),
           this.event(now, r.barTs, 'LEG', {
@@ -349,6 +366,10 @@ export class PlanReentryService implements PlanReentryPort {
     if (!enf.ok) return refuse('SL_NOT_ENFORCEABLE', enf.detail);
 
     const entry = this.entryPlan(r);
+    const slOnRiskSide = entry.side === 'BUY' ? entry.sl < entry.limitPrice : entry.sl > entry.limitPrice;
+    if (!(entry.sl > 0) || !slOnRiskSide || !(entry.riskRupees > 0)) {
+      return refuse('UNKNOWN_INPUT', `ZERO_RISK_SL: premium SL ${entry.sl} vs LIMIT ${entry.limitPrice} (${entry.side}) — no stop below the entry`);
+    }
     if (entry.riskRupees > this.cfg.riskRupees) {
       return this.standAside(plan, now, r.barTs, 'RISK_OVER_CAP', `order risk ₹${entry.riskRupees} at LIMIT ${entry.limitPrice} / SL ${entry.sl} > ₹${this.cfg.riskRupees} — no lot shrink`, RISK_STAND_ASIDE_MIN);
     }
@@ -377,7 +398,7 @@ export class PlanReentryService implements PlanReentryPort {
       // The order state is not known (it may have been sent): the plan stays ENTRY_PENDING only if a row is in flight.
       const detail = `executor error — order state unknown, check the broker: ${errText(err)}`;
       this.logger.error(`[trade-plans] ${plan.id} ${detail}`);
-      const kept = await this.settle(plan.id, now, r.barTs, { cause: 'REENTRY_ORDER_UNKNOWN', limit: 'UNKNOWN_INPUT', detail: detail.slice(0, 300), decisionId });
+      const kept = await this.settle(plan.id, now, r.barTs, { cause: 'REENTRY_ORDER_UNKNOWN', limit: 'UNKNOWN_INPUT', detail: detail.slice(0, 300), decisionId }, true);
       return out('FAILED', `${detail}${kept}`);
     }
 
@@ -495,7 +516,14 @@ export class PlanReentryService implements PlanReentryPort {
    * WATCHING plan gets the STATUS event only. Kept ENTRY_PENDING while a plan order is in flight or filled-unbound
    * (it may fill; the hand-off binds it). Returns a note for the caller's detail ('' when reverted / recorded).
    */
-  private async settle(planId: string, now: Date, barTs: number, info: { cause: string; limit: string; detail: string } & Record<string, unknown>): Promise<string> {
+  private async settle(
+    planId: string,
+    now: Date,
+    barTs: number,
+    info: { cause: string; limit: string; detail: string } & Record<string, unknown>,
+    /** The order may exist (executor threw): an unreadable order count keeps ENTRY_PENDING too. */
+    keepIfUnknown = false,
+  ): Promise<string> {
     const plan = await this.repo.byId(planId);
     if (!plan) return '';
     let inFlight: number | null = null;
@@ -505,13 +533,13 @@ export class PlanReentryService implements PlanReentryPort {
     } catch {
       inFlight = null;
     }
-    if (inFlight !== null && inFlight > 0) {
+    if ((inFlight !== null && inFlight > 0) || (inFlight === null && keepIfUnknown)) {
       if (plan.status === 'ENTRY_PENDING') {
         await this.repo
           .appendEvent({ ...this.event(now, barTs, 'STATUS', { from: plan.status, to: plan.status, ...info, note: 'a plan order is in flight — left ENTRY_PENDING' }), planId, version: plan.version })
           .catch(() => undefined);
       }
-      return ' (a plan order is in flight: plan left ENTRY_PENDING)';
+      return inFlight === null ? ' (order count unreadable after an unknown send: plan left ENTRY_PENDING)' : ' (a plan order is in flight: plan left ENTRY_PENDING)';
     }
     let reverted = false;
     const w = await landPlanFact(this.repo, planId, (p) => {
@@ -614,13 +642,15 @@ export class PlanReentryService implements PlanReentryPort {
    */
   private async pickContract(plan: TradePlanRow, master: readonly unknown[], spot: number, now: Date): Promise<ContractPick> {
     const kind: 'CE' | 'PE' = plan.direction === 'LONG' ? 'CE' : 'PE';
-    const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+    // Today's IST date (istDayAt = IST midnight); the master's expiry is a calendar date (local y/m/d components).
+    const todayIst = new Date(istDayAt(now, 0).getTime() + IST_MS).toISOString().slice(0, 10);
+    const ymd = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
     const own = plan.body?.contract ?? null;
     if (own && own.exchange && own.token && (own.kind === kind || own.kind === 'FUT')) {
       const row = (master as Row[]).find((r) => r && up(r.exch_seg) === up(own.exchange) && String(r.token ?? '') === own.token);
       const exp = row ? parseMasterExpiry(row.expiry) : null;
       const lot = row ? Number.parseInt(String(row.lotsize ?? ''), 10) : Number.NaN;
-      if (row && exp && exp >= endOfToday) {
+      if (row && exp && ymd(exp) > todayIst) {
         const lotSize = Number.isInteger(lot) && lot >= 1 ? lot : own.lotSize;
         if (fin(lotSize) && lotSize >= 1) return { ok: true, contract: { ...own, lotSize }, note: `plan contract ${own.tradingsymbol} (still listed)` };
       }

@@ -362,6 +362,87 @@ describe('PlanReentryService.reenter', () => {
     expect(r.state.plan.body.contract).toMatchObject({ token: '501' });
   });
 
+  it('TRADE_PLANS=on, reentry=paper, live plan trackerId t0 → after the paper leg trackerId is null', async () => {
+    const r = rig({ cfg: parseTradePlansConfig({ TRADE_PLANS: 'on', TRADE_PLAN_REENTRY: 'paper' }), plan: { mode: 'live', trackerId: 't0' } });
+    const out = await r.svc.reenter('p1', NOW, 'WAIT_MET');
+    expect(out.status).toBe('DONE');
+    expect(r.state.plan).toMatchObject({ status: 'IN_TRADE', trackerId: null });
+  });
+
+  it('a paper-mode plan keeps its trackerId on a paper leg', async () => {
+    const r = rig({ plan: { mode: 'paper', trackerId: 't0' } });
+    await r.svc.reenter('p1', NOW, 'WAIT_MET');
+    expect(r.state.plan.trackerId).toBe('t0');
+  });
+
+  it('TRADE_PLANS=on, reentry=on, plan mode paper → paper leg, no place()', async () => {
+    const r = rig({ cfg: LIVE, plan: { mode: 'paper' } });
+    const out = await r.svc.reenter('p1', NOW, 'WAIT_MET');
+    expect(out.status).toBe('DONE');
+    expect(r.executor.place).not.toHaveBeenCalled();
+    expect(r.repo.addLeg).toHaveBeenCalledWith(expect.objectContaining({ mode: 'PAPER', kind: 'REENTRY' }));
+  });
+
+  it('REENTRY_OFF with the plan already ENTRY_PENDING (plans shadow) → back to WATCHING, no leg', async () => {
+    const r = rig({ cfg: parseTradePlansConfig({ TRADE_PLANS: 'shadow' }) });
+    const out = await r.svc.reenter('p1', NOW, 'AGENT');
+    expect(out.detail).toMatch(/^REENTRY_OFF/);
+    expect(r.state.plan.status).toBe('WATCHING');
+    expect(statusEvents(r)[0].payload).toMatchObject({ limit: 'REENTRY_OFF' });
+    expect(r.repo.addLeg).not.toHaveBeenCalled();
+  });
+
+  it('REENTRY_OFF with an order in flight → left ENTRY_PENDING', async () => {
+    const r = rig({ cfg: parseTradePlansConfig({ TRADE_PLANS: 'shadow' }) });
+    r.prisma.signalOrder.findMany.mockResolvedValue([{ id: 'o1', status: 'PLACED', lots: 1, qty: 75, planIntent: 'REENTRY' }]);
+    await r.svc.reenter('p1', NOW, 'AGENT');
+    expect(r.state.plan.status).toBe('ENTRY_PENDING');
+  });
+
+  it('executor throws, nothing in flight → FAILED, back to WATCHING', async () => {
+    const r = rig({ cfg: LIVE, plan: { mode: 'live' } });
+    r.executor.place.mockRejectedValue(new Error('socket hang up'));
+    const out = await r.svc.reenter('p1', NOW, 'WAIT_MET');
+    expect(out.status).toBe('FAILED');
+    expect(out.detail).toMatch(/order state unknown/);
+    expect(r.state.plan.status).toBe('WATCHING');
+  });
+
+  it('executor throws and the order count is unreadable → FAILED, plan kept ENTRY_PENDING (the order may exist)', async () => {
+    const r = rig({ cfg: LIVE, plan: { mode: 'live' } });
+    r.executor.place.mockRejectedValue(new Error('socket hang up'));
+    r.prisma.signalOrder.findMany.mockResolvedValueOnce([]).mockRejectedValue(new Error('db down'));
+    const out = await r.svc.reenter('p1', NOW, 'WAIT_MET');
+    expect(out.status).toBe('FAILED');
+    expect(r.state.plan.status).toBe('ENTRY_PENDING');
+  });
+
+  it('MCX GOLDM: sized with the ₹10/pt/lot value factor (lotSize 100 × 0.1), order risk ≤ ₹2,000', async () => {
+    const gold = { exchange: 'MCX', token: '901', tradingsymbol: 'GOLDM05JAN27130000CE', lotSize: 100, tick: 0.5, kind: 'CE' as const, expiry: '2027-01-05' };
+    const r = rig({
+      cfg: LIVE,
+      plan: { mode: 'live', underlying: 'GOLDM', currentSl: 129_900, body: body({ contract: gold, underlyingRef: { exchange: 'MCX', token: '800', symbol: 'GOLDM05FEB27FUT' } }) },
+      spot: { 'MCX:800': 130_100 },
+      ltp: { '901': 1500 },
+    });
+    const market = (r.svc as unknown as { market: { master: jest.Mock; underlyingRef: jest.Mock } }).market;
+    // Master row so the plan contract counts as still listed.
+    market.master.mockResolvedValue([
+      ...MASTER,
+      { exch_seg: 'MCX', name: 'GOLDM', instrumenttype: 'OPTFUT', symbol: gold.tradingsymbol, token: '901', expiry: '05JAN2027', strike: '13000000', lotsize: '100', tick_size: '50' },
+    ]);
+    market.underlyingRef.mockResolvedValue({ exchange: 'MCX', token: '800', symbol: 'GOLDM05FEB27FUT' });
+    // 1-lot risk = 200 × 0.5 × 100 × 0.1 + spread 15 × 100 × 0.1 = 1,000 + 150 = ₹1,150 (factor 1 would be ₹11,500).
+    const out = await r.svc.reenter('p1', new Date('2026-12-01T09:30:00.000Z'), 'WAIT_MET');
+    expect(out.status).toBe('DONE');
+    const call = r.executor.place.mock.calls[0][0];
+    expect(call.plan).toMatchObject({ exchange: 'MCX', token: '901', lots: 1, qty: 100 });
+    expect(call.plan.sl).toBeLessThan(call.plan.limitPrice);
+    expect(call.plan.riskRupees).toBeLessThanOrEqual(1150);
+    expect(call.plan.riskRupees).toBeGreaterThan(1000);
+    expect(call.qtyUnit).toBe('lots');
+  });
+
   it('LUPIN stock option accepted (no underlying universe): fresh ATM 2050CE, PAPER leg', async () => {
     const r = rig({ plan: { underlying: 'LUPIN', currentSl: 2044, body: body({ contract: null, underlyingRef: null }) } });
     const out = await r.svc.reenter('p1', NOW, 'WAIT_MET');

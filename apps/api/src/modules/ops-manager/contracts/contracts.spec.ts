@@ -190,6 +190,23 @@ const FIXTURES: Record<string, Record<Scenario, Rows>> = {
     // GOLD's closes identical 10:50–10:59 IST (so the generic stale → RED check covers the MCX query too)
     stale: lineBars('MCX', GOLD_FUT, '2026-12-02T10:30:00', [...moving(20, 131000), ...flat(10, 131250)], 'GOLD'),
   },
+  // M1 Task 26 plan result alarms (TRADE_PLANS=shadow, TRADE_PLAN_REENTRY=paper below); edge cases in plans.spec.ts
+  'plan-silent': {
+    fresh: [{ id: 'plan-1', underlying: 'NIFTY', status: 'WATCHING', mode: 'shadow', venue: 'NSE', lastLookAt: ago(10), createdAt: ago(300) }],
+    stale: [{ id: 'plan-1', underlying: 'NIFTY', status: 'WATCHING', mode: 'shadow', venue: 'NSE', lastLookAt: ago(45), createdAt: ago(300) }],
+  },
+  'plan-waits-met': {
+    fresh: [{ waitsMet: BigInt(3), plans: BigInt(2), lastMetAt: ago(5), paperLegs: BigInt(1), liveLegs: BigInt(0) }],
+    stale: [{ waitsMet: BigInt(3), plans: BigInt(2), lastMetAt: ago(5), paperLegs: BigInt(0), liveLegs: BigInt(0) }],
+  },
+  'plan-order-gate-blocks': {
+    fresh: [{ blocks: BigInt(5), underlyings: BigInt(2), names: 'GOLD,NIFTY', lastAt: ago(3) }],
+    stale: [{ blocks: BigInt(6), underlyings: BigInt(2), names: 'GOLD,NIFTY', lastAt: ago(3) }],
+  },
+  'plan-scheduler-heartbeat': {
+    fresh: [{ venue: 'NSE', plans: BigInt(2), heartbeatAt: ago(10) }],
+    stale: [{ venue: 'NSE', plans: BigInt(2), heartbeatAt: ago(40) }],
+  },
 };
 
 const sqlOf = (strings: TemplateStringsArray | string[]) => Array.from(strings).join('?');
@@ -213,7 +230,7 @@ function deps(scenario: Scenario, seen: string[] = [], now: Date = NOW, override
 
 const calls = (d: ProbeDeps) => (d.prisma as unknown as { $queryRaw: jest.Mock }).$queryRaw.mock.calls.length;
 
-const ENV_KEYS = ['DESK_MANAGER', 'DESK_MANAGER_MAX_CALLS', 'AI_AUTO_EXIT_HOLD', 'HUB_MCX_LATE_CLOSE', 'SENTINEL_LIVE_MAX_GAP_MIN', 'HUB_OWNER_USER_ID', 'OPS_RETIRED_JOBS', 'NEWS_ENGINE'] as const;
+const ENV_KEYS = ['DESK_MANAGER', 'DESK_MANAGER_MAX_CALLS', 'AI_AUTO_EXIT_HOLD', 'HUB_MCX_LATE_CLOSE', 'SENTINEL_LIVE_MAX_GAP_MIN', 'HUB_OWNER_USER_ID', 'OPS_RETIRED_JOBS', 'NEWS_ENGINE', 'TRADE_PLANS', 'TRADE_PLAN_REENTRY'] as const;
 const saved: Record<string, string | undefined> = {};
 beforeAll(() => {
   for (const k of ENV_KEYS) saved[k] = process.env[k];
@@ -221,6 +238,8 @@ beforeAll(() => {
   for (const k of ENV_KEYS.slice(1)) delete process.env[k];
   process.env.HUB_OWNER_USER_ID = 'owner-1';
   process.env.NEWS_ENGINE = 'shadow';
+  process.env.TRADE_PLANS = 'shadow';
+  process.env.TRADE_PLAN_REENTRY = 'paper';
 });
 afterAll(() => {
   for (const k of ENV_KEYS) {

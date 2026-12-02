@@ -3,9 +3,10 @@ import { contractValueFactor } from '@td/shared';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { sendOpsAlert } from '../../../common/utils/ops-alert';
 import { SETUP_WATCH_MARKET } from '../../ai-setups/services/setup-watch.service';
-import { defaultDelta, estimatePremiumLoss, estimateSpread } from '../../desk-manager/domain/premium-risk';
+import { estimatePremiumLoss, estimateSpread } from '../../desk-manager/domain/premium-risk';
 import { DESK_OPTION_DELTA, type DeskMarket, type DeskOptionDelta, type DeskRef } from '../../desk-manager/services/desk-actions.ports';
 import { parseMasterExpiry } from '../../market-data/services/master-contract';
+import { findOrderByTag } from '../../sentinel-executor/domain/exit-order';
 import { OwnerBrokerSessionProvider } from '../../sentinel-executor/services/owner-broker-session.provider';
 import { slEnforceability } from '../../signal-trader/domain/execution';
 import { ceilToTick, floorToTick, marketableLimit, riskValueFactor, type EntryPlan } from '../../signal-trader/domain/gate';
@@ -95,6 +96,7 @@ interface Ready {
  *   an order still working / unbound refuses (the legs are not settled).
  *   the owner's resting order on the contract (or an unreadable book) refuses — in paper too.
  *   profit:risk of the new lot (underlying now → nearest target ahead vs → SL) ≥ body.add.minProfitRisk (no target = refused).
+ *   delta: DESK_OPTION_DELTA's answer, else 1.0 (unknown = the conservative largest per-point loss).
  *   addRisk(): SL on the open lots AT OR BEYOND the average entry on the underlying AND in premium terms; the first lot's
  *   ₹ risk is REAL (its entry order: |fill − SL| × qty × factor ÷ lots) or, for a leg with no order, its original-SL
  *   estimate — unknown → ADD_WORST_CASE_UNKNOWN; new-lot risk + max(0, open-lots loss) ≤ that cap (ADD_WORST_CASE).
@@ -105,7 +107,8 @@ interface Ready {
  *   adoption sweep sets ledger = broker; the PAPER leg holds the lot). A lost plan write closes the leg flat. SL /
  *   targets are never touched.
  *   LIVE (TRADE_PLAN_ADD=on, TRADE_PLANS=on, plan mode live): the order's own risk (spread / buffer included) re-checked
- *   against the cap; the broker's net position on the contract must equal the plan's held lots × lot size with the
+ *   against the cap; the stop ARMED (the tracker's ARMED UNDERLYING trigger at / tighter than currentSl, else
+ *   SL_NOT_ARMED); the broker's net position on the contract must equal the plan's held lots × lot size with the
  *   plan's sign (unreadable → OWNER_POSITION_UNKNOWN); then SignalExecutorService.place({ source 'plan', intent 'ADD',
  *   decisionId 'plan-add:<planId>:<barTs>', 1-lot LIMIT }) — the order gate, desk guard, kill switch and
  *   LIVE_TRADING_ENABLED stay in front of it. The fill lands through the hand-off (ADD leg, lotsOpen + lots, SL / thesis
@@ -236,7 +239,9 @@ export class PlanAddService implements PlanAddPort {
     // ---- the new lot's ₹ risk, the open lots and the first lot's real risk ----
     const vf = contractValueFactor(c.exchange, c.tradingsymbol);
     const side = c.kind === 'FUT' ? 'BUY_FUT' : c.kind === 'CE' ? 'BUY_CE' : 'BUY_PE';
-    const delta = (await this.deltaFor(plan, c, now)) ?? defaultDelta(side, 'ATM');
+    // Final-fix item 4: an unknown delta (DESK_OPTION_DELTA unbound / no answer) is 1.0 for an ADD — the largest per-point
+    // loss a bought option can have — for the ₹ risk, the premium-SL check and the worst case ≤ first lot (conservative).
+    const delta = (await this.deltaFor(plan, c, now)) ?? 1;
     const risk = estimatePremiumLoss({ side, strikePolicy: 'ATM', underlyingEntry: spot, underlyingStop: sl, lotQty: c.lotSize, valueFactor: vf, delta, spread: estimateSpread(premium, c.tick) });
     const realFirst = await this.firstLotOrderRisk(legs[0], c);
     if (realFirst === 'UNKNOWN') return refuse('ADD_WORST_CASE_UNKNOWN', `the first lot's entry order ${legs[0].signalOrderId} has no readable ₹ risk`);
@@ -398,6 +403,11 @@ export class PlanAddService implements PlanAddPort {
     const worst = r2(entry.riskRupees + openLoss);
     if (worst > r.first) return refuse('ADD_WORST_CASE', `order risk ₹${entry.riskRupees} + open lots ₹${r2(openLoss)} = ₹${worst} > the first lot's risk ₹${r.first}`);
 
+    // Final-fix item 3: the SL on the open lots must be ARMED before a live ADD — the tracker's newest ARMED UNDERLYING
+    // trigger at or tighter than plan.currentSl (plan-look's armed-trigger read). None / looser / unreadable → refused.
+    const armed = await this.slArmed(plan, r.sl);
+    if (armed !== true) return refuse('SL_NOT_ARMED', `${plan.direction} SL ${r.sl}: ${armed}`);
+
     // The broker's net position on the contract must be exactly the plan's held lots (an owner trade on it → no add).
     const want = (premiumSideOf(plan.direction, c.kind) ?? 1) * r.held * c.lotSize;
     const net = await this.brokerNet(plan.userId, c);
@@ -545,25 +555,32 @@ export class PlanAddService implements PlanAddPort {
     }
   }
 
-  /** The broker's signed net quantity on the contract (sum of rows); null = unreadable / no session. */
-  private async brokerNet(userId: string, c: PlanContract): Promise<number | null> {
-    if (!this.sessions) return null;
+  /**
+   * Is the plan's stop ARMED at or tighter than `sl`? The tracker's newest ARMED UNDERLYING sentinel_exit_triggers row:
+   * LONG → op BELOW at price ≥ sl; SHORT → op ABOVE at price ≤ sl. true, or the reason it is not (fail closed).
+   */
+  private async slArmed(plan: TradePlanRow, sl: number): Promise<true | string> {
+    if (!plan.trackerId) return 'no tracker — the stop cannot be armed';
+    const db = this.prisma as unknown as { sentinelExitTrigger?: { findFirst: (a: unknown) => Promise<{ op: string; price: number } | null> } };
+    if (!db.sentinelExitTrigger) return 'the armed-trigger reader is not wired';
     try {
-      const rows = await this.sessions.withOwnerSession(userId, async (s) => answeredPositions(await s.getPositionsEnvelope()));
-      if (rows === null) return null;
-      let net = 0;
-      for (const r of rows as Array<Record<string, unknown>>) {
-        if (up(r?.exchange) === up(c.exchange) && String(r?.symboltoken ?? '').trim() === c.token) {
-          const q = Number(r?.netqty);
-          if (!Number.isFinite(q)) return null;
-          net += q;
-        }
-      }
-      return net;
+      const a = await db.sentinelExitTrigger.findFirst({
+        where: { trackerId: plan.trackerId, status: 'ARMED', instrument: 'UNDERLYING' },
+        orderBy: { createdAt: 'desc' },
+        select: { op: true, price: true },
+      });
+      if (!a) return `no ARMED UNDERLYING trigger on tracker ${plan.trackerId}`;
+      const p = a.price;
+      const covered = fin(p) && (plan.direction === 'LONG' ? a.op === 'BELOW' && p >= sl : plan.direction === 'SHORT' ? a.op === 'ABOVE' && p <= sl : false);
+      return covered ? true : `armed ${a.op} ${p} is not at or tighter than the plan SL`;
     } catch (err) {
-      this.logger.warn(`[trade-plans] positions unreadable for ${c.tradingsymbol}: ${errText(err)}`);
-      return null;
+      return `armed trigger unreadable (${errText(err)})`;
     }
+  }
+
+  /** The broker's signed net quantity on the contract (brokerNetOn); null = unreadable / no session. */
+  private async brokerNet(userId: string, c: PlanContract): Promise<number | null> {
+    return brokerNetOn(this.sessions, userId, c, (m) => this.logger.warn(m));
   }
 
   /** The option's expiry as an IST calendar date 'YYYY-MM-DD': the plan contract's, else the instrument master's. */
@@ -632,6 +649,38 @@ export class PlanAddService implements PlanAddPort {
   }
 }
 
+// ---- the broker's net position on a contract (live ADD and live RE-ENTRY) ----
+
+/**
+ * The owner's signed broker net quantity on the contract (sum of its position rows; 0 = flat / no row), read on the
+ * owner's BORROWED session (never a second login). null = no session wired / unanswered / unreadable / a non-numeric
+ * netqty (callers refuse OWNER_POSITION_UNKNOWN).
+ */
+export async function brokerNetOn(
+  sessions: Pick<OwnerBrokerSessionProvider, 'withOwnerSession'> | null | undefined,
+  userId: string,
+  c: Pick<PlanContract, 'exchange' | 'token' | 'tradingsymbol'>,
+  warn: (msg: string) => void = () => undefined,
+): Promise<number | null> {
+  if (!sessions) return null;
+  try {
+    const rows = await sessions.withOwnerSession(userId, async (s) => answeredPositions(await s.getPositionsEnvelope()));
+    if (rows === null || rows === undefined) return null;
+    let net = 0;
+    for (const r of rows as Array<Record<string, unknown>>) {
+      if (up(r?.exchange) === up(c.exchange) && String(r?.symboltoken ?? '').trim() === c.token) {
+        const q = Number(r?.netqty);
+        if (!Number.isFinite(q)) return null;
+        net += q;
+      }
+    }
+    return net;
+  } catch (err) {
+    warn(`[trade-plans] positions unreadable for ${c.tradingsymbol}: ${errText(err)}`);
+    return null;
+  }
+}
+
 // ---- the pending-ADD sweep (scheduler pass + boot recovery) ----
 
 export interface PendingAddSweepDeps {
@@ -642,6 +691,13 @@ export interface PendingAddSweepDeps {
   };
   /** The executor's fill wait (s): an ADD with no order after 1 bar + this is dead. */
   fillWaitSec: number;
+  /**
+   * Final-fix item 7: the owner's broker order book rows (null = unreadable) for the CLAIMED-orphan sweep run at the
+   * start of every pass. Not wired → the orphan sweep is skipped with one log line (see sweepClaimOrphans).
+   */
+  orderBook?: (userId: string) => Promise<unknown[] | null>;
+  /** "Log once" keys for the orphan sweep (default: process-wide). */
+  logged?: Set<string>;
   /** Ops alert (key, text) — one per UNCERTAIN order; `alerted` dedupes across passes. */
   alert?: (key: string, text: string) => Promise<unknown>;
   alerted?: Set<string>;
@@ -669,6 +725,15 @@ export interface PendingAddSweepResult {
 export async function sweepPendingAdds(deps: PendingAddSweepDeps, plans: readonly TradePlanRow[], now: Date): Promise<PendingAddSweepResult> {
   const res: PendingAddSweepResult = { released: 0, filled: 0, kept: 0 };
   const log = deps.log ?? (() => undefined);
+  // Final-fix item 7: a plan order claimed but never sent (a crash between the claim and the send) is FAILED first, so
+  // it neither holds the pending ADD nor counts as an in-flight lot forever. Never throws.
+  const orphanDb = deps.prisma.signalOrder as Partial<ClaimOrphanDeps['prisma']['signalOrder']>;
+  if (typeof orphanDb.updateMany === 'function') {
+    await sweepClaimOrphans(
+      { prisma: { signalOrder: orphanDb as ClaimOrphanDeps['prisma']['signalOrder'] }, orderBook: deps.orderBook, logged: deps.logged, log },
+      now,
+    ).catch((err: unknown) => log(`[trade-plans] CLAIMED-orphan sweep failed: ${errText(err)}`));
+  }
   const resolve = async (p: TradePlanRow, outcome: 'FILLED' | 'REJECTED', detail: string) => {
     const r = await deps.store.resolvePendingAdd(p.id, outcome, now, 'code', detail.slice(0, 300));
     if (r.ok) {
@@ -725,6 +790,96 @@ export async function sweepPendingAdds(deps: PendingAddSweepDeps, plans: readonl
     }
   }
   return res;
+}
+
+// ---- the CLAIMED-orphan sweep (final-fix item 7) ----
+
+/** A plan order still CLAIMED after this long was never sent (the executor sends within seconds of the claim). */
+export const CLAIM_ORPHAN_AGE_MS = 10 * 60_000;
+const PROCESS_ORPHAN_LOGGED = new Set<string>();
+
+export interface ClaimOrphanDeps {
+  prisma: {
+    signalOrder: {
+      findMany: (args: unknown) => Promise<unknown>;
+      updateMany: (args: unknown) => Promise<{ count: number }>;
+    };
+  };
+  /** The owner's broker order book rows; null = unreadable. Absent = not wired (skipped, logged once). */
+  orderBook?: (userId: string) => Promise<unknown[] | null>;
+  logged?: Set<string>;
+  log?: (msg: string) => void;
+}
+
+/**
+ * A plan signal_orders row in CLAIMED older than 10 minutes whose ordertag is NOT in the owner's broker order book was
+ * never sent: → FAILED, status_reason CLAIM_ORPHAN (guarded: only while still CLAIMED). Its tag IN the book → left (the
+ * order exists; the executor's follow-up / resume settles it). An unreadable book (or no reader) → left, logged once.
+ * The book only carries today: an older orphan is not in it either, and is failed the same way (it can no longer fill).
+ */
+export async function sweepClaimOrphans(deps: ClaimOrphanDeps, now: Date): Promise<{ failed: number; kept: number }> {
+  const res = { failed: 0, kept: 0 };
+  const log = deps.log ?? (() => undefined);
+  const logged = deps.logged ?? PROCESS_ORPHAN_LOGGED;
+  const once = (key: string, msg: string) => {
+    if (logged.has(key)) return;
+    logged.add(key);
+    log(msg);
+  };
+  if (!deps.orderBook) {
+    once('no-reader', '[trade-plans] CLAIMED-orphan sweep skipped: no broker order-book reader wired');
+    return res;
+  }
+  const cutoff = new Date(now.getTime() - CLAIM_ORPHAN_AGE_MS);
+  const rows = ((await deps.prisma.signalOrder.findMany({
+    where: { planId: { not: null }, status: 'CLAIMED', createdAt: { lt: cutoff } },
+    select: { id: true, userId: true, orderTag: true, planId: true, status: true, createdAt: true },
+  })) ?? []) as Array<{ id: string; userId: string; orderTag: string; planId: string | null; status: string; createdAt: Date }>;
+  const books = new Map<string, unknown[] | null>();
+  for (const o of rows) {
+    // Re-checked here: a widened query can never fail a young or non-CLAIMED row.
+    if (o.status !== 'CLAIMED' || !o.planId || !(o.createdAt instanceof Date) || o.createdAt.getTime() >= cutoff.getTime()) {
+      res.kept++;
+      continue;
+    }
+    if (!books.has(o.userId)) {
+      let book: unknown[] | null = null;
+      try {
+        book = await deps.orderBook(o.userId);
+      } catch {
+        book = null;
+      }
+      books.set(o.userId, Array.isArray(book) ? book : null);
+    }
+    const book = books.get(o.userId) ?? null;
+    if (book === null) {
+      once(`book:${o.userId}`, `[trade-plans] CLAIMED-orphan sweep: order book unreadable for user ${o.userId} — CLAIMED rows left`);
+      res.kept++;
+      continue;
+    }
+    if (findOrderByTag(book, o.orderTag)) {
+      res.kept++;
+      continue;
+    }
+    const r = await deps.prisma.signalOrder.updateMany({
+      where: { id: o.id, status: 'CLAIMED' },
+      data: { status: 'FAILED', statusReason: `CLAIM_ORPHAN: claimed ${o.createdAt.toISOString()}, never sent (tag ${o.orderTag} not in the broker order book)`.slice(0, 300) },
+    });
+    if (r.count > 0) {
+      res.failed++;
+      log(`[trade-plans] plan ${o.planId} order ${o.id} CLAIMED → FAILED CLAIM_ORPHAN (tag ${o.orderTag} not in the book)`);
+    } else res.kept++;
+  }
+  return res;
+}
+
+/** The owner's order book rows on their borrowed session, for sweepClaimOrphans; null = unreadable / no session. */
+export function ownerOrderBookReader(sessions: Pick<OwnerBrokerSessionProvider, 'withOwnerSession'> | null | undefined) {
+  return async (userId: string): Promise<unknown[] | null> => {
+    if (!sessions) return null;
+    const rows = await sessions.withOwnerSession(userId, async (s) => answeredPositions(await s.getOrderBookEnvelope()));
+    return Array.isArray(rows) ? rows : null;
+  };
 }
 
 /** Default ops alert for the sweep (Telegram ops channel; cooldown per key). */

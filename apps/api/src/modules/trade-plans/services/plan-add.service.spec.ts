@@ -1,7 +1,7 @@
 import { BAR_MS, type NewPlanEvent, type PlanBody, type PlanGateFacts, type PlanPatch, type TradePlanRow } from '../domain/plan.types';
 import type { PlanLegRow } from '../repositories/trade-plan.repository';
 import { parseTradePlansConfig, type TradePlansConfig } from '../trade-plans.config';
-import { PlanAddService, sweepPendingAdds } from './plan-add.service';
+import { PlanAddService, sweepClaimOrphans, sweepPendingAdds } from './plan-add.service';
 
 jest.mock('../../../common/utils/ops-alert', () => ({ sendOpsAlert: jest.fn(async () => true) }));
 
@@ -116,7 +116,7 @@ interface Rig {
   events: NewPlanEvent[];
   repo: Record<string, jest.Mock>;
   store: { resolvePendingAdd: jest.Mock };
-  prisma: { signalOrder: { findMany: jest.Mock; findUnique: jest.Mock }; tradePlanLeg: { findMany: jest.Mock } };
+  prisma: { signalOrder: { findMany: jest.Mock; findUnique: jest.Mock }; tradePlanLeg: { findMany: jest.Mock }; sentinelExitTrigger: { findFirst: jest.Mock } };
   executor: { place: jest.Mock };
   owner: { restingOn: jest.Mock };
   sessions: { withOwnerSession: jest.Mock };
@@ -139,6 +139,10 @@ function rig(
     positions?: Array<Record<string, unknown>> | null;
     master?: unknown[];
     bound?: Array<{ signalOrderId: string }>;
+    /** The newest ARMED UNDERLYING trigger of the tracker; default a LONG stop BELOW at the plan's SL. Error = unreadable. */
+    armed?: { op: string; price: number } | null | Error;
+    /** DESK_OPTION_DELTA: default a provider answering 0.5; null = unbound. */
+    delta?: number | null;
   } = {},
 ): Rig {
   const state = { plan: planRow(o.plan) };
@@ -170,7 +174,14 @@ function rig(
   const prisma = {
     signalOrder: { findMany: jest.fn(async () => o.orders ?? []), findUnique: jest.fn(async () => (o.entryOrder === undefined ? null : o.entryOrder)) },
     tradePlanLeg: { findMany: jest.fn(async () => o.bound ?? []) },
+    sentinelExitTrigger: {
+      findFirst: jest.fn(async () => {
+        if (o.armed instanceof Error) throw o.armed;
+        return o.armed === undefined ? { op: 'BELOW', price: state.plan.currentSl } : o.armed;
+      }),
+    },
   };
+  const deltas = o.delta === null ? null : { delta: jest.fn(async () => o.delta ?? 0.5) };
   const executor = { place: o.place ?? jest.fn(async () => ({ kind: 'PLACED', orderRowId: 'o1', brokerOrderId: 'b1' })) };
   const spot = o.spot ?? 25900;
   const positions = o.positions === undefined ? [{ exchange: 'NFO', symboltoken: '501', netqty: '75' }] : o.positions;
@@ -183,7 +194,7 @@ function rig(
   };
   const quotes = { ltp: jest.fn(async () => (o.ltp === undefined ? 140 : o.ltp)) };
   const owner = { restingOn: jest.fn(async () => (o.resting === undefined ? false : o.resting)) };
-  const svc = new PlanAddService(repo as never, store as never, prisma as never, o.cfg ?? PAPER, executor as never, quotes as never, market as never, owner as never, null, ENV, sessions as never);
+  const svc = new PlanAddService(repo as never, store as never, prisma as never, o.cfg ?? PAPER, executor as never, quotes as never, market as never, owner as never, deltas as never, ENV, sessions as never);
   return { svc, state, events, repo, store, prisma, executor, owner, sessions, market };
 }
 
@@ -473,6 +484,96 @@ describe('PlanAddService.add', () => {
     expect(r.store.resolvePendingAdd).toHaveBeenCalledWith('p1', 'REJECTED', expect.any(Date), 'code', expect.stringMatching(/unfilled.*cancelled/));
   });
 
+  // ---- final fix wave ----
+
+  it('item 3: a live ADD needs the SL ARMED — an ARMED UNDERLYING trigger at or tighter than currentSl; else SL_NOT_ARMED', async () => {
+    // none armed / unreadable / looser than the plan's SL / the wrong side → refused, nothing sent
+    for (const armed of [null, new Error('db down'), { op: 'BELOW', price: 25850 }, { op: 'ABOVE', price: 25860 }]) {
+      const r = rig({ cfg: LIVE, plan: { mode: 'live' }, armed });
+      const out = await r.svc.add('p1', NOW, 'AGENT');
+      expect(out.detail).toMatch(/^SL_NOT_ARMED/);
+      expect(r.executor.place).not.toHaveBeenCalled();
+      expect(r.store.resolvePendingAdd).toHaveBeenCalled();
+    }
+    // at the SL / tighter → placed; the read is the tracker's newest ARMED UNDERLYING trigger
+    for (const price of [25860, 25870]) {
+      const r = rig({ cfg: LIVE, plan: { mode: 'live' }, armed: { op: 'BELOW', price } });
+      expect((await r.svc.add('p1', NOW, 'AGENT')).status).toBe('DONE');
+      expect(r.prisma.sentinelExitTrigger.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { trackerId: 't1', status: 'ARMED', instrument: 'UNDERLYING' }, orderBy: { createdAt: 'desc' } }),
+      );
+    }
+    // no tracker → refused
+    const noTracker = rig({ cfg: LIVE, plan: { mode: 'live', trackerId: null } });
+    expect((await noTracker.svc.add('p1', NOW, 'AGENT')).detail).toMatch(/^SL_NOT_ARMED/);
+    // SHORT: ABOVE at/below the SL counts
+    const FUT = { exchange: 'NFO', token: '700', tradingsymbol: 'LUPIN29DEC26FUT', lotSize: 10, tick: 0.05, kind: 'FUT' as const, expiry: '2026-12-29' };
+    const short = (armed: { op: string; price: number }) =>
+      rig({
+        cfg: LIVE,
+        plan: { mode: 'live', direction: 'SHORT', underlying: 'LUPIN', currentSl: 2040, currentTargets: [1800], ...withBody({ contract: FUT, sl: { underlying: 2110, premium: null, rule: 'swing high' } }) },
+        legs: [leg({ token: '700', tradingsymbol: FUT.tradingsymbol, qty: 10, price: 2060, underlyingPrice: 2050, signalOrderId: 'o-entry', mode: 'LIVE' })],
+        entryOrder: { limitPrice: 2060, fillPrice: 2060, sl: 2140, qty: 10, lots: 1, exchange: 'NFO', tradingsymbol: FUT.tradingsymbol },
+        spot: 1990,
+        ltp: 2000,
+        positions: [{ exchange: 'NFO', symboltoken: '700', netqty: '-10' }],
+        armed,
+      });
+    expect((await short({ op: 'ABOVE', price: 2040 }).svc.add('p1', NOW, 'AGENT')).status).toBe('DONE');
+    expect((await short({ op: 'ABOVE', price: 2050 }).svc.add('p1', NOW, 'AGENT')).detail).toMatch(/^SL_NOT_ARMED/);
+  });
+
+  it('item 3: a PAPER add never reads the armed trigger (unaffected)', async () => {
+    const r = rig({ armed: null });
+    expect((await r.svc.add('p1', NOW, 'AGENT')).status).toBe('DONE');
+    expect(r.prisma.sentinelExitTrigger.findFirst).not.toHaveBeenCalled();
+  });
+
+  it('item 4: delta unknown (DESK_OPTION_DELTA unbound) → delta 1.0 for the ₹ risk and the premium-SL check (conservative)', async () => {
+    // LTP 140: 0.5 delta → 140 − 20 = 120 ≥ entry 110 (passes); delta 1 → 140 − 40 = 100 < 110.
+    expect((await rig({ delta: 0.5 }).svc.add('p1', NOW, 'AGENT')).status).toBe('DONE');
+    const unbound = rig({ delta: null });
+    expect((await unbound.svc.add('p1', NOW, 'AGENT')).detail).toMatch(/^ADD_PREMIUM_NOT_AT_ENTRY/);
+    expect(unbound.repo.addLeg).not.toHaveBeenCalled();
+    // LTP 200 clears the premium check; the 1-lot risk at delta 1 is 40 pts × 75 = ₹3,000 > the ₹2,000 cap.
+    const risky = rig({ delta: null, ltp: 200 });
+    expect((await risky.svc.add('p1', NOW, 'AGENT')).detail).toMatch(/^RISK_PER_ORDER/);
+    expect((await rig({ delta: 0.5, ltp: 200 }).svc.add('p1', NOW, 'AGENT')).status).toBe('DONE');
+  });
+
+  it('item 9: placeLive re-checks the REAL order risk + open-lots loss against the first lot → ADD_WORST_CASE, nothing sent', async () => {
+    type Live = { placeLive: (x: unknown, n: Date) => Promise<{ status: string; detail: string }> };
+    const r = rig({ cfg: LIVE, plan: { mode: 'live' } });
+    const ready = {
+      plan: { ...r.state.plan },
+      contract: { ...CONTRACT },
+      premium: 140,
+      spot: 25900,
+      sl: 25860,
+      risk: 1500,
+      risk2: { openLotsLossRupees: -375 },
+      first: 900,
+      held: 1,
+      pr: 2,
+      barTs: BAR_TS,
+      cause: 'AGENT',
+    };
+    const out = await (r.svc as unknown as Live).placeLive(ready, NOW);
+    expect(out.status).toBe('REFUSED');
+    expect(out.detail).toMatch(/^ADD_WORST_CASE: order risk ₹[\d.]+ \+ open lots ₹0 = ₹[\d.]+ > the first lot's risk ₹900/);
+    expect(r.executor.place).not.toHaveBeenCalled();
+    expect(r.sessions.withOwnerSession).not.toHaveBeenCalled();
+    expect(r.store.resolvePendingAdd).toHaveBeenCalledWith('p1', 'REJECTED', NOW, 'code', expect.stringMatching(/^ADD_WORST_CASE/));
+    // An open-lots LOSS at the SL is added on top: a ₹600 order alone fits ₹900, + ₹375 open loss does not.
+    const r2 = rig({ cfg: LIVE, plan: { mode: 'live' } });
+    const out2 = await (r2.svc as unknown as Live).placeLive({ ...ready, risk: 600, risk2: { openLotsLossRupees: 375 } }, NOW);
+    expect(out2.detail).toMatch(/^ADD_WORST_CASE/);
+    expect(r2.executor.place).not.toHaveBeenCalled();
+    // The same order with no open loss fits → it goes on to the broker checks and is placed.
+    const r3 = rig({ cfg: LIVE, plan: { mode: 'live' } });
+    expect((await (r3.svc as unknown as Live).placeLive({ ...ready, risk: 600, risk2: { openLotsLossRupees: -375 } }, NOW)).status).toBe('DONE');
+  });
+
   it('live SHORT future: a SELL ADD on the plan’s own future, sized against the entry order’s real risk', async () => {
     const FUT = { exchange: 'NFO', token: '700', tradingsymbol: 'LUPIN29DEC26FUT', lotSize: 10, tick: 0.05, kind: 'FUT' as const, expiry: '2026-12-29' };
     const r = rig({
@@ -483,6 +584,7 @@ describe('PlanAddService.add', () => {
       spot: 1990,
       ltp: 2000,
       positions: [{ exchange: 'NFO', symboltoken: '700', netqty: '-10' }],
+      armed: { op: 'ABOVE', price: 2040 },
     });
     const out = await r.svc.add('p1', NOW, 'AGENT');
     expect(out.status).toBe('DONE');
@@ -555,5 +657,94 @@ describe('sweepPendingAdds', () => {
     const d = deps([]);
     await sweepPendingAdds(d as never, [planRow({ body: body() }), pendingPlan({ status: 'WATCHING' })], OLD);
     expect(d.prisma.signalOrder.findMany).not.toHaveBeenCalled();
+  });
+});
+
+describe('sweepClaimOrphans (final-fix item 7)', () => {
+  const T = new Date('2026-12-01T06:00:00.000Z');
+  const old = new Date(T.getTime() - 11 * 60_000);
+  const row = (over: Record<string, unknown> = {}) => ({ id: 'o1', userId: OWNER, orderTag: 'sgabc', planId: 'p1', status: 'CLAIMED', createdAt: old, ...over });
+  const deps = (rows: unknown[], book: unknown[] | null | Error | undefined) => ({
+    prisma: {
+      signalOrder: {
+        findMany: jest.fn(async () => rows),
+        updateMany: jest.fn(async () => ({ count: 1 })),
+      },
+    },
+    orderBook:
+      book === undefined
+        ? undefined
+        : jest.fn(async () => {
+            if (book instanceof Error) throw book;
+            return book;
+          }),
+    logged: new Set<string>(),
+    log: jest.fn(),
+  });
+
+  it('a plan CLAIMED row older than 10 min whose ordertag is not in the broker book → FAILED CLAIM_ORPHAN (guarded on CLAIMED)', async () => {
+    const d = deps([row()], [{ ordertag: 'other', orderid: '9', status: 'complete' }]);
+    expect(await sweepClaimOrphans(d as never, T)).toEqual({ failed: 1, kept: 0 });
+    const q = d.prisma.signalOrder.findMany.mock.calls[0][0] as { where: Record<string, unknown> };
+    expect(q.where).toEqual({ planId: { not: null }, status: 'CLAIMED', createdAt: { lt: new Date(T.getTime() - 10 * 60_000) } });
+    expect(d.prisma.signalOrder.updateMany).toHaveBeenCalledWith({
+      where: { id: 'o1', status: 'CLAIMED' },
+      data: { status: 'FAILED', statusReason: expect.stringMatching(/^CLAIM_ORPHAN/) },
+    });
+    expect(d.orderBook).toHaveBeenCalledWith(OWNER);
+  });
+
+  it('the ordertag IS in the book → left (the order exists: the executor / resume settles it)', async () => {
+    const d = deps([row()], [{ ordertag: 'sgabc', orderid: '9', status: 'open' }]);
+    expect(await sweepClaimOrphans(d as never, T)).toEqual({ failed: 0, kept: 1 });
+    expect(d.prisma.signalOrder.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('a young CLAIMED row (JS re-check of the age) is never touched', async () => {
+    const d = deps([row({ createdAt: new Date(T.getTime() - 5 * 60_000) })], []);
+    expect(await sweepClaimOrphans(d as never, T)).toEqual({ failed: 0, kept: 1 });
+    expect(d.prisma.signalOrder.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('unreadable book (null / throws / no reader) → left, logged ONCE across passes', async () => {
+    for (const book of [null, new Error('timeout')]) {
+      const d = deps([row()], book);
+      await sweepClaimOrphans(d as never, T);
+      await sweepClaimOrphans(d as never, T);
+      expect(d.prisma.signalOrder.updateMany).not.toHaveBeenCalled();
+      expect(d.log).toHaveBeenCalledTimes(1);
+      expect(d.log.mock.calls[0][0]).toMatch(/order book unreadable/);
+    }
+    const none = deps([row()], undefined);
+    await sweepClaimOrphans(none as never, T);
+    await sweepClaimOrphans(none as never, T);
+    expect(none.prisma.signalOrder.findMany).not.toHaveBeenCalled();
+    expect(none.log).toHaveBeenCalledTimes(1);
+  });
+
+  it('sweepPendingAdds runs the orphan sweep first when a book reader is wired: the freed ADD is then released', async () => {
+    const B = BAR_TS;
+    const plan = planRow({ body: { ...body(), pendingAdd: { barTs: B, version: 2 } } as PlanBody });
+    const later = new Date(B + 2 * BAR_MS + 61_000);
+    const orders = [{ id: 'o1', userId: OWNER, orderTag: 'sgabc', planId: 'p1', status: 'CLAIMED', createdAt: new Date(later.getTime() - 11 * 60_000), fillQty: null, filledAt: null }];
+    const d = {
+      store: { resolvePendingAdd: jest.fn(async () => ({ ok: true })) },
+      prisma: {
+        signalOrder: {
+          findMany: jest.fn(async (a: { where: { status?: unknown } }) => (a.where.status === 'CLAIMED' ? orders : orders.map((o) => ({ ...o })))),
+          updateMany: jest.fn(async () => {
+            orders[0].status = 'FAILED';
+            return { count: 1 };
+          }),
+        },
+        tradePlanLeg: { findMany: jest.fn(async () => []) },
+      },
+      fillWaitSec: 60,
+      orderBook: jest.fn(async () => []),
+      logged: new Set<string>(),
+    };
+    await sweepPendingAdds(d as never, [plan], later);
+    expect(d.prisma.signalOrder.updateMany).toHaveBeenCalledTimes(1);
+    expect(d.store.resolvePendingAdd).toHaveBeenCalledWith('p1', 'REJECTED', later, 'code', expect.stringMatching(/^ADD_ORDER_DEAD/));
   });
 });

@@ -220,28 +220,33 @@ describe('GlobalLimiter', () => {
       expect(typeof (await l.acquire('sentinel.judge', true, 0))).toBe('function');
     });
 
-    it('exitReserve clamped to tradingReserve − 1 (one plan look can always run), with a warning', () => {
+    it('tradingReserve <= exitReserve: the exit reserve wins and plan looks get 0 slots; warned only when AGENTS_EXIT_RESERVE is set', async () => {
       const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
       try {
         const l = new GlobalLimiter({ total: 16, tradingReserve: 3, exitReserve: 5 });
-        expect(l.exitReserve).toBe(2);
+        expect(l.exitReserve).toBe(5);
+        await expect(l.acquire('trade.plan', true, 0)).rejects.toBeInstanceOf(AgentBusyError);
+        expect(typeof (await l.acquire('sentinel.judge', true, 0))).toBe('function');
         expect(warn).toHaveBeenCalledTimes(1);
         expect(String(warn.mock.calls[0][0])).toMatch(/AGENTS_EXIT_RESERVE/);
         warn.mockClear();
         new GlobalLimiter({ total: 16, tradingReserve: 6 });
-        new GlobalLimiter({ total: 1, tradingReserve: 0 }); // default not asked for: clamped silently
+        new GlobalLimiter({ total: 1, tradingReserve: 0 }); // exit reserve not asked for: silent
+        globalLimiterFrom({ AGENTS_TRADING_RESERVE: '1' }); // AGENTS_EXIT_RESERVE unset: silent even though plan looks get 0
         expect(warn).not.toHaveBeenCalled();
+        globalLimiterFrom({ AGENTS_TRADING_RESERVE: '1', AGENTS_EXIT_RESERVE: '2' });
+        expect(warn).toHaveBeenCalledTimes(1);
       } finally {
         warn.mockRestore();
       }
     });
 
-    it('AGENTS_EXIT_RESERVE unset -> 2; override honoured; clamped below the trading reserve', () => {
+    it('AGENTS_EXIT_RESERVE unset -> 2; override honoured; capped at total (never cut below the trading reserve)', () => {
       const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
       expect(DEFAULT_EXIT_RESERVE).toBe(2);
       expect(globalLimiterFrom({}).exitReserve).toBe(2);
       expect(globalLimiterFrom({ AGENTS_EXIT_RESERVE: '4' }).exitReserve).toBe(4);
-      expect(globalLimiterFrom({ AGENTS_GLOBAL_CONCURRENCY: '3', AGENTS_EXIT_RESERVE: '9' }).exitReserve).toBe(1);
+      expect(globalLimiterFrom({ AGENTS_GLOBAL_CONCURRENCY: '3', AGENTS_EXIT_RESERVE: '9' }).exitReserve).toBe(3);
       warn.mockRestore();
       expect(new GlobalLimiter({ total: 16, tradingReserve: 6 }).exitReserve).toBe(2);
       expect(PLAN_LOOK_JOBS.has('trade.plan')).toBe(true);

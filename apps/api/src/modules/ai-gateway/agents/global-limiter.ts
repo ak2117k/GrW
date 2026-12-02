@@ -23,8 +23,9 @@ import { emitAgentEvent } from './agent-events';
  *   every other trading waiter. Non-trading calls are capped at `total − tradingReserve`, so plan looks +
  *   non-trading together hold at most `total − exitReserve`: at least `exitReserve` slots always stay
  *   for exit / other trading looks, even while queued plan looks hold slots waiting on the container's
- *   per-job semaphore. `exitReserve` is clamped to `tradingReserve − 1` (warned when a requested value
- *   is cut) so at least one plan look can ever run (none when `tradingReserve` is 0).
+ *   per-job semaphore. The exit reserve WINS: when `tradingReserve ≤ exitReserve` plan looks get 0 slots
+ *   (exit looks are never cut to make room for a plan look); `exitReserve` is only capped at `total`. That case
+ *   is warned once at construction, and only when `AGENTS_EXIT_RESERVE` was set explicitly.
  *   With no `trade.plan` call (TRADE_PLANS unset) the limiter behaves exactly as before.
  */
 export const DEFAULT_GLOBAL_CONCURRENCY = 16;
@@ -55,7 +56,7 @@ function isNonTradingTier(tier: Tier): boolean {
 export interface GlobalLimiterOptions {
   total: number;
   tradingReserve: number;
-  /** Slots plan looks leave for exit looks (`AGENTS_EXIT_RESERVE`, default `DEFAULT_EXIT_RESERVE`). */
+  /** Slots plan looks leave for exit looks (`AGENTS_EXIT_RESERVE`, default `DEFAULT_EXIT_RESERVE`; undefined = not set). */
   exitReserve?: number;
   backoffMs?: number;
   now?: () => number;
@@ -86,10 +87,11 @@ export class GlobalLimiter {
     this.total = Math.max(1, Math.floor(opts.total));
     this.tradingReserve = Math.min(Math.max(0, Math.floor(opts.tradingReserve)), this.total - 1);
     const asked = Math.max(0, Math.floor(opts.exitReserve ?? DEFAULT_EXIT_RESERVE));
-    this.exitReserve = Math.min(asked, Math.max(0, this.tradingReserve - 1));
-    if (opts.exitReserve !== undefined && this.exitReserve !== asked) {
+    // The exit reserve wins over plan looks (never the other way): only capped at total.
+    this.exitReserve = Math.min(asked, this.total);
+    if (opts.exitReserve !== undefined && this.tradingReserve <= this.exitReserve) {
       console.warn(
-        `ai-agents: AGENTS_EXIT_RESERVE ${asked} clamped to ${this.exitReserve} (must be below the trading reserve ${this.tradingReserve} so a plan look can run)`,
+        `ai-agents: AGENTS_EXIT_RESERVE ${this.exitReserve} >= the trading reserve ${this.tradingReserve}: plan looks (trade.plan) get 0 slots; exit looks keep their reserve`,
       );
     }
     this.backoffMs = opts.backoffMs ?? QUOTA_BACKOFF_MS;
@@ -202,7 +204,8 @@ export function globalLimiterFrom(env: NodeJS.ProcessEnv): GlobalLimiter {
   return new GlobalLimiter({
     total: intEnv(env.AGENTS_GLOBAL_CONCURRENCY, DEFAULT_GLOBAL_CONCURRENCY),
     tradingReserve: intEnv(env.AGENTS_TRADING_RESERVE, DEFAULT_TRADING_RESERVE),
-    exitReserve: intEnv(env.AGENTS_EXIT_RESERVE, DEFAULT_EXIT_RESERVE),
+    // Unset → undefined (the default, never warned); set → the asked value (warned when plan looks get 0).
+    exitReserve: String(env.AGENTS_EXIT_RESERVE ?? '').trim() ? intEnv(env.AGENTS_EXIT_RESERVE, DEFAULT_EXIT_RESERVE) : undefined,
   });
 }
 

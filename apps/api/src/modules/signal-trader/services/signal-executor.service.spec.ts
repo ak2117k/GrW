@@ -216,7 +216,7 @@ describe('SignalExecutorService', () => {
     function gateWith(o: { facts?: PlanGateFacts; tradePlans?: string } = {}) {
       const blocks = { record: jest.fn(async () => undefined) };
       const reader = { facts: jest.fn(async () => o.facts ?? facts) };
-      const gate = new OrderGateService(parseTradePlansConfig({ TRADE_PLANS: o.tradePlans ?? 'on' }), reader, blocks as never, undefined);
+      const gate = new OrderGateService(parseTradePlansConfig({ TRADE_PLANS: o.tradePlans ?? 'on', TRADE_PLAN_ADD: 'on', TRADE_PLAN_REENTRY: 'on' }), reader, blocks as never, undefined);
       return { gate, blocks, reader };
     }
     const at = (d: Date) =>

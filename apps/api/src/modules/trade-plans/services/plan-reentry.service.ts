@@ -19,6 +19,7 @@ import { SIGNAL_QUOTES, type QuotesLike } from '../../signal-trader/services/sig
 import { minutesToClose } from '../../trade-sentinel/market-sessions';
 import { ownerBlocks } from '../domain/owner-rules';
 import { BAR_MS, type NewPlanEvent, type PlanActor, type PlanContract, type PlanGateFacts, type PlanPatch, type PlanReply, type TradePlanRow } from '../domain/plan.types';
+import { countCommittedLots, type CommittedLots } from '../repositories/committed-lots';
 import { TradePlanRepository } from '../repositories/trade-plan.repository';
 import { parseTradePlansConfig, type TradePlansConfig } from '../trade-plans.config';
 import { OWNER_ORDERS, TRADE_PLANS_CONFIG, type OwnerOrdersPort, type PlanReentryPort } from '../trade-plans.tokens';
@@ -31,12 +32,6 @@ export const PLAN_REENTRY_ENV = Symbol('PLAN_REENTRY_ENV');
 export const PLAN_REENTRY_CHANNEL = 'trade-plan';
 /** A RISK_OVER_CAP stand-aside lasts one 15m bar (the risk is re-read on the next look). */
 const RISK_STAND_ASIDE_MIN = 15;
-
-/** signal_orders statuses that are still working (UNCERTAIN counts: it may have filled — fail closed). */
-const IN_FLIGHT_ORDER_STATUSES = ['CLAIMED', 'PLACED', 'PARTIAL', 'UNCERTAIN'];
-const FILLED_ORDER_STATUS = 'FILLED';
-/** Order intents that add lots to a plan (null = a legacy row on the plan). */
-const LOT_ADDING_INTENTS = ['ENTRY', 'ADD', 'REENTRY'];
 
 export type ReentryStatus = 'DONE' | 'REFUSED' | 'STAND_ASIDE' | 'BLOCKED' | 'DUPLICATE' | 'UNCERTAIN' | 'REJECTED' | 'FAILED';
 export interface ReentryResult {
@@ -68,15 +63,7 @@ export function blockedLimitOf(reason: string): string {
   return 'BLOCKED';
 }
 
-interface Lots {
-  /** Lots the plan holds (open legs / lotsOpen). */
-  held: number;
-  /** Lots of plan orders still working. */
-  inFlight: number;
-  /** Lots of FILLED plan orders whose leg is not bound yet. */
-  unbound: number;
-  note: string;
-}
+type Lots = CommittedLots;
 
 type ContractPick = { ok: true; contract: PlanContract; note: string } | { ok: false; reason: string };
 
@@ -563,32 +550,10 @@ export class PlanReentryService implements PlanReentryPort {
 
   // ---- reads ----
 
-  /** Lots the plan holds or has in flight (the actuator's count). null = could not count (callers refuse). */
+  /** Lots the plan holds or has in flight (the shared countCommittedLots rule). null = could not count (callers refuse). */
   private async committedLots(plan: TradePlanRow): Promise<Lots | null> {
     try {
-      const legs = await this.repo.openLegs(plan.id);
-      const legLots = legs.reduce((s, l) => s + (fin(l.lots) && l.lots > 0 ? l.lots : 1), 0);
-      const orders = (await this.prisma.signalOrder.findMany({
-        where: { planId: plan.id, status: { in: [...IN_FLIGHT_ORDER_STATUSES, FILLED_ORDER_STATUS] } },
-        select: { id: true, status: true, lots: true, qty: true, planIntent: true },
-      })) as Array<{ id: string; status: string; lots: number | null; qty: number; planIntent: string | null }>;
-      const adding = orders.filter((o) => o.planIntent === null || LOT_ADDING_INTENTS.includes(up(o.planIntent)));
-      const filled = adding.filter((o) => o.status === FILLED_ORDER_STATUS);
-      const bound = filled.length
-        ? new Set(
-            ((await this.prisma.tradePlanLeg.findMany({
-              where: { planId: plan.id, signalOrderId: { in: filled.map((o) => o.id) } },
-              select: { signalOrderId: true },
-            })) as Array<{ signalOrderId: string | null }>).map((l) => l.signalOrderId),
-          )
-        : new Set<string | null>();
-      const lotSize = plan.body?.contract?.lotSize;
-      const lotsOf = (o: { lots: number | null; qty: number }) =>
-        fin(o.lots) && o.lots > 0 ? o.lots : fin(lotSize) && lotSize > 0 && fin(o.qty) ? Math.max(1, Math.ceil(o.qty / lotSize)) : 1;
-      const inFlight = adding.filter((o) => IN_FLIGHT_ORDER_STATUSES.includes(o.status)).reduce((s, o) => s + lotsOf(o), 0);
-      const unbound = filled.filter((o) => !bound.has(o.id)).reduce((s, o) => s + lotsOf(o), 0);
-      const held = Math.max(fin(plan.lotsOpen) ? plan.lotsOpen : 0, legLots);
-      return { held, inFlight, unbound, note: `held ${held}, in flight ${inFlight}, filled unbound ${unbound}` };
+      return await countCommittedLots(this.prisma, plan, await this.repo.openLegs(plan.id));
     } catch (err) {
       this.logger.warn(`[trade-plans] ${plan.id} lot count failed: ${errText(err)}`);
       return null;

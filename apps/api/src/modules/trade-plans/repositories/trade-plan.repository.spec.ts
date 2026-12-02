@@ -322,6 +322,42 @@ describe('TradePlanRepository', () => {
       expect(w).not.toHaveProperty('id');
     });
 
+    it('lotsOpen counts in-flight + filled-unbound plan orders on top of the held lots, the gated row excluded (item 2)', async () => {
+      const p = prismaMock();
+      p.tradePlan.findUnique.mockResolvedValueOnce(dbPlan({ lotsOpen: 1 }));
+      p.signalOrder.findMany
+        // REENTRY day count
+        .mockResolvedValueOnce([])
+        // the plan's own lot-adding orders (committed lots)
+        .mockResolvedValueOnce([
+          { id: 'own', status: 'CLAIMED', lots: 1, qty: 75, planIntent: 'ADD', filledAt: null, fillQty: null },
+          { id: 'w1', status: 'PLACED', lots: 1, qty: 75, planIntent: 'ADD', filledAt: null, fillQty: null },
+          { id: 'f1', status: 'FILLED', lots: 1, qty: 75, planIntent: 'ENTRY', filledAt: IST('2026-12-01T10:00:00'), fillQty: 75 },
+          { id: 'f2', status: 'FILLED', lots: 1, qty: 75, planIntent: 'REENTRY', filledAt: IST('2026-12-01T10:10:00'), fillQty: 75 },
+          { id: 'x', status: 'PLACED', lots: 1, qty: 75, planIntent: 'EXIT', filledAt: null, fillQty: null },
+        ]);
+      p.tradePlanLeg.findMany
+        .mockResolvedValueOnce([]) // REENTRY legs today
+        .mockResolvedValueOnce([{ id: 'e1', kind: 'ENTRY', lots: 1, underlyingPrice: 24600, closedAt: null }]) // open legs
+        .mockResolvedValueOnce([{ signalOrderId: 'f1' }]); // f1 bound to a leg, f2 not
+      const f = await new TradePlanRepository(p as never).facts('p1', 'owner', now, 'own');
+      // held 1 + in flight 1 (w1; 'own' excluded) + filled unbound 1 (f2) = 3
+      expect(f!.lotsOpen).toBe(3);
+      const w = (p.signalOrder.findMany.mock.calls[1] as unknown as [{ where: Record<string, unknown> }])[0].where;
+      expect(w).toMatchObject({ planId: 'p1', id: { not: 'own' } });
+    });
+
+    it('lotsOpen: no plan orders → the held lots (plan.lotsOpen / open legs)', async () => {
+      const p = prismaMock();
+      p.tradePlan.findUnique.mockResolvedValueOnce(dbPlan({ lotsOpen: 1 }));
+      p.tradePlanLeg.findMany.mockResolvedValueOnce([]).mockResolvedValueOnce([
+        { id: 'e1', kind: 'ENTRY', lots: 1, underlyingPrice: 24600, closedAt: null },
+        { id: 'a1', kind: 'ADD', lots: 1, underlyingPrice: 24700, closedAt: null },
+      ]);
+      const f = await new TradePlanRepository(p as never).facts('p1', 'owner', now);
+      expect(f!.lotsOpen).toBe(2);
+    });
+
     it('another user’s plan or a missing plan → null', async () => {
       const p = prismaMock();
       p.tradePlan.findUnique.mockResolvedValueOnce(dbPlan({ userId: 'someone' }));

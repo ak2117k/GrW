@@ -113,7 +113,11 @@ export class OrderGateService {
           verdict = pre;
         } else {
           facts = await this.planFacts(i, now, orderRowId);
-          verdict = this.evaluate(i, source, guard, now, facts);
+          // Final-fix item 1: only a LIVE plan sends a real order (a paper / shadow plan's orders are paper legs).
+          verdict =
+            facts && facts.mode !== 'live'
+              ? { ok: false, limit: 'PLAN_NOT_LIVE', detail: `plan ${facts.planId} is ${facts.mode}: no live order` }
+              : this.evaluate(i, source, guard, now, facts);
         }
       } else {
         verdict = this.evaluate(i, source, guard, now, null);
@@ -136,6 +140,10 @@ export class OrderGateService {
   private planPrecondition(i: PlaceInput): { ok: false; limit: OrderGateLimit; detail: string } | null {
     if (!this.cfg) return { ok: false, limit: 'PLAN_MISSING', detail: 'TRADE_PLANS config not wired' };
     if (this.cfg.mode !== 'on') return { ok: false, limit: 'PLAN_MISSING', detail: `TRADE_PLANS=${this.cfg.mode}: no live plan orders` };
+    // Final-fix item 1: an ADD / REENTRY order also needs its own stage flag ON (paper = paper legs only, never an order).
+    const intent: OrderIntent = i.intent ?? 'ENTRY';
+    if (intent === 'ADD' && this.cfg.add !== 'on') return { ok: false, limit: 'PLAN_STAGE_OFF', detail: `TRADE_PLAN_ADD=${this.cfg.add}: no live ADD order` };
+    if (intent === 'REENTRY' && this.cfg.reentry !== 'on') return { ok: false, limit: 'PLAN_STAGE_OFF', detail: `TRADE_PLAN_REENTRY=${this.cfg.reentry}: no live REENTRY order` };
     if (!(typeof i.planId === 'string' && i.planId !== '')) return { ok: false, limit: 'PLAN_MISSING', detail: 'plan order without a planId' };
     if (!this.plans) return { ok: false, limit: 'PLAN_MISSING', detail: 'plan reader not wired' };
     return null;

@@ -27,6 +27,7 @@ import {
   type TradePlanRow,
 } from '../domain/plan.types';
 import type { PlanGateReader } from '../trade-plans.tokens';
+import { countCommittedLots } from './committed-lots';
 
 /** Stored `trade_plan_events` row. `barTs` is epoch ms (the column is TIMESTAMPTZ). */
 export interface PlanEventRow {
@@ -525,12 +526,17 @@ export class TradePlanRepository implements PlanGateReader {
       avgEntryUnderlying = open.reduce((s, l) => s + l.lots * (l.underlyingPrice as number), 0) / lots;
     }
 
+    // Final-fix item 2: the gate's lot cap counts every committed lot — held + plan orders in flight + filled-unbound —
+    // the gated order's own row excluded (the same rule as the ADD executor: countCommittedLots). A read failure throws
+    // (the gate fails closed: PLAN_MISSING).
+    const committed = await countCommittedLots(this.prisma, plan, open, excludeOrderId);
+
     return {
       planId: plan.id,
       status: plan.status,
       direction: plan.direction,
       mode: plan.mode,
-      lotsOpen: plan.lotsOpen,
+      lotsOpen: committed.held + committed.inFlight + committed.unbound,
       lotsMax: plan.lotsMax,
       reEntriesUsed: plan.reEntriesUsed,
       reentriesToday: liveReentries + paperReentries,

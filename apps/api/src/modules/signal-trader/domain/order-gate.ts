@@ -27,6 +27,10 @@ export type OrderGateLimit =
   | 'DAY_GUARD'
   | 'RISK_PER_ORDER'
   | 'PLAN_MISSING'
+  /** The plan is not mode 'live' (OrderGateService, before the pure evaluator). */
+  | 'PLAN_NOT_LIVE'
+  /** The intent's stage flag (TRADE_PLAN_ADD / TRADE_PLAN_REENTRY) is not 'on' (OrderGateService precondition). */
+  | 'PLAN_STAGE_OFF'
   | 'REENTRY_PER_PLAN'
   | 'REENTRY_PER_DAY'
   | 'REENTRY_LOSS_STOP'

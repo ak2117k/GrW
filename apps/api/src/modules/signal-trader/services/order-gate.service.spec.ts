@@ -24,8 +24,8 @@ const facts: PlanGateFacts = {
 };
 const allow = { blocked: false, reasons: [], path: {} as never, pausedUntil: null, pauseScope: null };
 
-function make(o: { mode?: string; facts?: PlanGateFacts | null | Error; book?: unknown[] | null | Error; noBlocks?: boolean; recordThrows?: boolean } = {}) {
-  const cfg = parseTradePlansConfig({ TRADE_PLANS: o.mode ?? 'on' });
+function make(o: { mode?: string; add?: string; reentry?: string; facts?: PlanGateFacts | null | Error; book?: unknown[] | null | Error; noBlocks?: boolean; recordThrows?: boolean } = {}) {
+  const cfg = parseTradePlansConfig({ TRADE_PLANS: o.mode ?? 'on', TRADE_PLAN_ADD: o.add ?? 'on', TRADE_PLAN_REENTRY: o.reentry ?? 'on' });
   const reader = {
     facts: jest.fn(async () => {
       if (o.facts instanceof Error) throw o.facts;
@@ -149,6 +149,41 @@ describe('OrderGateService.check', () => {
     expect(await unwired.check({ ...base, planId: 'p1' }, allow, AT_1100, 'o1')).toMatchObject({ ok: false, limit: 'PLAN_MISSING', enforced: true });
   });
 
+  describe('plan mode + stage flag (final-fix item 1)', () => {
+    const one = { ...plan, lots: 1, qty: 75 };
+    it('REENTRY with TRADE_PLAN_REENTRY off / paper → PLAN_STAGE_OFF, facts never read', async () => {
+      for (const reentry of ['', 'paper']) {
+        const t = make({ reentry });
+        const v = await t.svc.check({ ...base, plan: one, planId: 'p1', intent: 'REENTRY' }, allow, AT_1100, 'o1');
+        expect(v).toMatchObject({ ok: false, limit: 'PLAN_STAGE_OFF', enforced: true });
+        expect(t.reader.facts).not.toHaveBeenCalled();
+      }
+    });
+
+    it('ADD with TRADE_PLAN_ADD off / paper → PLAN_STAGE_OFF (the REENTRY flag does not open an ADD)', async () => {
+      for (const add of ['', 'paper']) {
+        const t = make({ add, reentry: 'on' });
+        const v = await t.svc.check({ ...base, plan: one, planId: 'p1', intent: 'ADD' }, allow, AT_1100, 'o1');
+        expect(v).toMatchObject({ ok: false, limit: 'PLAN_STAGE_OFF' });
+        expect(t.reader.facts).not.toHaveBeenCalled();
+      }
+    });
+
+    it('ENTRY needs TRADE_PLANS=on only (stage flags off → still ok)', async () => {
+      const t = make({ add: '', reentry: '' });
+      expect(await t.svc.check({ ...base, source: 'plan', planId: 'p1', intent: 'ENTRY' }, allow, AT_1100, 'o1')).toEqual({ ok: true });
+    });
+
+    it('a paper / shadow plan never sends a live order → PLAN_NOT_LIVE', async () => {
+      for (const mode of ['paper', 'shadow'] as const) {
+        const t = make({ facts: { ...facts, mode } });
+        expect(await t.svc.check({ ...base, source: 'plan', planId: 'p1', intent: 'ENTRY' }, allow, AT_1100, 'o1')).toMatchObject({ ok: false, limit: 'PLAN_NOT_LIVE', enforced: true });
+        const r = make({ facts: { ...facts, mode } });
+        expect(await r.svc.check({ ...base, plan: one, planId: 'p1', intent: 'REENTRY' }, allow, AT_1100, 'o1')).toMatchObject({ ok: false, limit: 'PLAN_NOT_LIVE' });
+      }
+    });
+  });
+
   it('plan ENTRY inside every limit → ok', async () => {
     const t = make();
     expect(await t.svc.check({ ...base, source: 'plan', planId: 'p1', intent: 'ENTRY' }, allow, AT_1100, 'o1')).toEqual({ ok: true });
@@ -190,7 +225,7 @@ describe('OrderGateService.check', () => {
         const t = make({ facts: inTrade, book });
         expect(await t.svc.check(add, allow, AT_1100, 'o1')).toMatchObject({ ok: false, limit: 'OWNER_RESTING_ORDER', detail: 'resting order unknown' });
       }
-      const noSessions = new OrderGateService(parseTradePlansConfig({ TRADE_PLANS: 'on' }), { facts: async () => inTrade }, undefined, undefined);
+      const noSessions = new OrderGateService(parseTradePlansConfig({ TRADE_PLANS: 'on', TRADE_PLAN_ADD: 'on' }), { facts: async () => inTrade }, undefined, undefined);
       expect(await noSessions.check(add, allow, AT_1100, 'o1')).toMatchObject({ ok: false, limit: 'OWNER_RESTING_ORDER' });
     });
 

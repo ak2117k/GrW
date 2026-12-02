@@ -21,6 +21,7 @@ import { PLAN_ADD_LOTS_CAP } from '../domain/plan-agent-validate';
 import { pendingAddOf } from '../domain/plan-transitions';
 import { BAR_MS, type NewPlanEvent, type PlanBody, type PlanContract, type PlanGateFacts, type TradePlanRow } from '../domain/plan.types';
 import { profitRisk } from '../domain/structure';
+import { countCommittedLots, hasFill, type CommittedLots } from '../repositories/committed-lots';
 import { TradePlanRepository, type PlanLegRow } from '../repositories/trade-plan.repository';
 import { parseTradePlansConfig, type TradePlansConfig } from '../trade-plans.config';
 import { OWNER_ORDERS, TRADE_PLANS_CONFIG, type OwnerOrdersPort, type PlanAddPort } from '../trade-plans.tokens';
@@ -32,12 +33,6 @@ export const PLAN_ADD_ENV = Symbol('PLAN_ADD_ENV');
 /** signal_orders.channel of a plan ADD order. */
 export const PLAN_ADD_CHANNEL = 'trade-plan';
 
-/** signal_orders statuses that are still working (UNCERTAIN counts: it may have filled — fail closed). */
-const IN_FLIGHT_ORDER_STATUSES = ['CLAIMED', 'PLACED', 'PARTIAL', 'UNCERTAIN'];
-const FILLED_ORDER_STATUS = 'FILLED';
-/** Order intents that add lots to a plan (null = a legacy row on the plan). */
-const LOT_ADDING_INTENTS = ['ENTRY', 'ADD', 'REENTRY'];
-
 export type AddStatus = 'DONE' | 'REFUSED' | 'BLOCKED' | 'DUPLICATE' | 'UNCERTAIN' | 'REJECTED' | 'FAILED';
 export interface AddResult {
   status: AddStatus;
@@ -46,7 +41,6 @@ export interface AddResult {
 
 type Env = Record<string, string | undefined>;
 type AddPendingBody = PlanBody & { pendingAdd?: unknown };
-type OrderRow = { id: string; status: string; lots: number | null; qty: number; planIntent: string | null; filledAt?: Date | null; fillQty?: number | null };
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const fin = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
@@ -59,9 +53,6 @@ const IST_MS = 330 * 60_000;
 const istDate = (ms: number) => new Date(ms + IST_MS).toISOString().slice(0, 10);
 /** Open ts of the last CLOSED 15m bar at `now`. */
 const lastClosedBarTs = (now: Date) => Math.floor(now.getTime() / BAR_MS) * BAR_MS - BAR_MS;
-/** A PARTIAL with a fill time / quantity has filled lots (counted as filled, never as still working). */
-const hasFill = (o: Pick<OrderRow, 'status' | 'filledAt' | 'fillQty'>) =>
-  o.status === FILLED_ORDER_STATUS || (o.status === 'PARTIAL' && (!!o.filledAt || (fin(o.fillQty) && o.fillQty > 0)));
 
 /** +1 = the position is long the contract's price (bought CE / PE, LONG future), −1 = SHORT future; null = mismatch. */
 export function premiumSideOf(direction: TradePlanRow['direction'], kind: PlanContract['kind']): 1 | -1 | null {
@@ -71,12 +62,7 @@ export function premiumSideOf(direction: TradePlanRow['direction'], kind: PlanCo
   return null;
 }
 
-interface Lots {
-  held: number;
-  inFlight: number;
-  unbound: number;
-  note: string;
-}
+type Lots = CommittedLots;
 
 /** Everything the paper leg / the live order needs, read once. */
 interface Ready {
@@ -595,33 +581,10 @@ export class PlanAddService implements PlanAddPort {
     }
   }
 
-  /** Lots the plan holds or has in flight (the actuator / re-entry count). null = could not count (refused). */
+  /** Lots the plan holds or has in flight (the shared countCommittedLots rule). null = could not count (refused). */
   private async committedLots(plan: TradePlanRow): Promise<Lots | null> {
     try {
-      const legs = await this.repo.openLegs(plan.id);
-      const legLots = legs.reduce((s, l) => s + (fin(l.lots) && l.lots > 0 ? l.lots : 1), 0);
-      const orders = (await this.prisma.signalOrder.findMany({
-        where: { planId: plan.id, status: { in: [...IN_FLIGHT_ORDER_STATUSES, FILLED_ORDER_STATUS] } },
-        select: { id: true, status: true, lots: true, qty: true, planIntent: true, filledAt: true, fillQty: true },
-      })) as OrderRow[];
-      const adding = orders.filter((o) => o.planIntent === null || LOT_ADDING_INTENTS.includes(up(o.planIntent)));
-      // A PARTIAL that has filled is counted as filled (bound or not), never as still working.
-      const filled = adding.filter(hasFill);
-      const bound = filled.length
-        ? new Set(
-            ((await this.prisma.tradePlanLeg.findMany({
-              where: { planId: plan.id, signalOrderId: { in: filled.map((o) => o.id) } },
-              select: { signalOrderId: true },
-            })) as Array<{ signalOrderId: string | null }>).map((l) => l.signalOrderId),
-          )
-        : new Set<string | null>();
-      const lotSize = plan.body?.contract?.lotSize;
-      const lotsOf = (o: { lots: number | null; qty: number }) =>
-        fin(o.lots) && o.lots > 0 ? o.lots : fin(lotSize) && lotSize > 0 && fin(o.qty) ? Math.max(1, Math.ceil(o.qty / lotSize)) : 1;
-      const inFlight = adding.filter((o) => IN_FLIGHT_ORDER_STATUSES.includes(o.status) && !hasFill(o)).reduce((s, o) => s + lotsOf(o), 0);
-      const unbound = filled.filter((o) => !bound.has(o.id)).reduce((s, o) => s + lotsOf(o), 0);
-      const held = Math.max(fin(plan.lotsOpen) ? plan.lotsOpen : 0, legLots);
-      return { held, inFlight, unbound, note: `held ${held}, in flight ${inFlight}, filled unbound ${unbound}` };
+      return await countCommittedLots(this.prisma, plan, await this.repo.openLegs(plan.id));
     } catch (err) {
       this.logger.warn(`[trade-plans] ${plan.id} lot count failed: ${errText(err)}`);
       return null;

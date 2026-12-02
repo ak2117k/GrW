@@ -417,8 +417,10 @@ export class PlanGradeCron {
       const setup = String(r.setup) as SetupType;
       const action = String(g.action) as PlanDecisionAction;
       const inTrade = g.kind === 'IN_TRADE' && action !== 'NO_LOOK';
-      const tookPosition = g.kind === 'WAIT' && action === 'RE_ENTER' && g.applied === true;
-      decisions.push({ setup, ymd: istYmdOf(r.at as Date), counts: inTrade || tookPosition });
+      const applied = g.applied === true;
+      const tookPosition = g.kind === 'WAIT' && action === 'RE_ENTER' && applied;
+      // B8: a refused (not applied) decision is reported, never counted toward the 20 or a position's rupees.
+      decisions.push({ setup, ymd: istYmdOf(r.at as Date), counts: inTrade || tookPosition, applied });
       const exit = obj(g.planExit);
       if (g.kind === 'IN_TRADE' && typeof g.positionKey === 'string' && fin(num(g.refBarTs)) && fin(num(exit.ts))) {
         managed.push({
@@ -433,6 +435,7 @@ export class PlanGradeCron {
           side: g.side === 'SHORT' ? 'SHORT' : 'LONG',
           valueFactor: num(g.valueFactor) ?? 1,
           legacyPnl: num(g.legacyPnl),
+          applied,
         });
       }
     }
@@ -549,14 +552,14 @@ function digest(
     ...(stale.n > 0
       ? [`STALE: ${stale.n} decision(s) still ungraded past the ${CATCH_UP_DAYS}-day retry window (oldest ${stale.oldest ? istYmdOf(stale.oldest) : '?'}) — no longer retried`]
       : []),
-    `Per decision in a trade: ${inTrade.length} graded; vs legacy on ${compared.length}: Δ ${rupees(sum(compared, 'deltaVsLegacy'))} (overlapping rides — readiness counts positions)`,
+    `Per decision in a trade: ${inTrade.length} graded (${inTrade.filter((g) => g.applied === true).length} applied, ${inTrade.filter((g) => g.applied !== true).length} refused — graded as proposed, never counted); vs legacy on ${compared.length}: Δ ${rupees(sum(compared, 'deltaVsLegacy'))} (overlapping rides — readiness counts positions)`,
     `Waits / stand-asides / re-entries: ${waits.length} — SAVED ${count(waits, 'SAVED')} / COST ${count(waits, 'COST')} / FLAT ${count(waits, 'FLAT')}`,
     `CAP_INSIDE_NOISE (record-only): ${cap.length} graded — in trade Δ ${rupees(sum(capTrade, 'deltaVsLegacy'))} on ${capTrade.length}; waits SAVED ${count(capWaits, 'SAVED')} / COST ${count(capWaits, 'COST')}`,
     `Paper → live readiness, last ${PROMOTION_LOOKBACK_DAYS} days (needs ${cfg.promoteSessions} sessions AND ${cfg.promoteDecisions} graded position decisions, net > 0, beats legacy — and the owner's OK):`,
     ...(ready.length
       ? ready.map(
           (s) =>
-            `  ${s.setup}: ${s.sessions} session(s), ${s.graded} graded (+${s.waits} waits/no-looks), ${s.positions} position(s), net ${rupees(s.netPnl)}, Δ legacy ${s.deltaVsLegacy === null ? 'n/a' : rupees(s.deltaVsLegacy)} — ${s.ready ? 'READY (awaiting the owner)' : 'not ready'}`,
+            `  ${s.setup}: ${s.sessions} session(s), ${s.graded} graded (+${s.waits} waits/no-looks; ${s.refused} refused, not counted), ${s.positions} position(s), net ${rupees(s.netPnl)}, Δ legacy ${s.deltaVsLegacy === null ? 'n/a' : rupees(s.deltaVsLegacy)} — ${s.ready ? 'READY (awaiting the owner)' : 'not ready'}`,
         )
       : ['  no graded decisions yet']),
     ...(errors.length ? [`FAILURES ${errors.length}: ${errors.join(' | ').slice(0, 600)}`] : []),

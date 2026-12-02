@@ -176,14 +176,15 @@ describe('PlanGradeCron (Task 25): nightly grade of every plan decision, shadow 
     expect(h.repo.setGrade).not.toHaveBeenCalled();
   });
 
-  it('in-trade EXIT graded vs the tracker (legacy exit 160, qty 75) — delta ≈ −3,000; CAP_INSIDE_NOISE + fill convention carried', async () => {
+  it('in-trade EXIT graded vs the tracker (legacy exit 160, qty 75; plan fills at the next bar open 145) — delta ≈ −1,125; CAP_INSIDE_NOISE + fill convention carried', async () => {
     const e = decision({ id: 'e1', action: 'EXIT', warnings: ['CAP_INSIDE_NOISE'] });
     const h = harness({ rows: [e] });
     expect(await h.cron.gradeDay(YMD)).toEqual({ graded: 1, pending: 0 });
     const g = h.grades.get('e1')!;
     expect(g).toMatchObject({ status: 'GRADED', kind: 'IN_TRADE', basis: '15m', netOfCharges: true, capInsideNoise: true, qty: 75, trackerId: 't1', staleRef: false, positionKey: `p1:C1:${T0 - 600_000}` });
     expect(String(g.fillConvention)).toMatch(/gap/);
-    expect(Math.abs((g.deltaVsLegacy as number) + 3000)).toBeLessThan(60);
+    expect(g.planExit).toMatchObject({ price: 145, fill: 'NEXT_OPEN' });
+    expect(Math.abs((g.deltaVsLegacy as number) + 1125)).toBeLessThan(60);
     expect(g.ignoresLaterManagement).toBeUndefined();
   });
 
@@ -244,7 +245,7 @@ describe('PlanGradeCron (Task 25): nightly grade of every plan decision, shadow 
     const [key, text] = h.alert.mock.calls[0] as unknown as [string, string];
     expect(key).toBe(`plan-grade:${YMD}`);
     // HOLD then EXIT on one position: counted once — exit at 130 from the first ref 120 on 75, charges once.
-    expect(text).toMatch(/RANGE: 1 session\(s\), 2 graded \(\+1 waits\/no-looks\), 1 position\(s\), net ₹[67][0-9]{2},/);
+    expect(text).toMatch(/RANGE: 1 session\(s\), 2 graded \(\+1 waits\/no-looks; 0 refused, not counted\), 1 position\(s\), net ₹[67][0-9]{2},/);
     expect(text).toMatch(/not ready/);
     expect(text).toMatch(/no flag changed/i);
   });
@@ -255,6 +256,17 @@ describe('PlanGradeCron (Task 25): nightly grade of every plan decision, shadow 
     const q = h.sqls.find((s) => s.sql.includes('JOIN "trade_plans"'))!;
     expect(q.sql).toMatch(/"mode" IN \('shadow', 'paper'\)/);
     expect(q.values).toContainEqual(new Date(AFTER.getTime() - PROMOTION_LOOKBACK_DAYS * 86_400_000));
+  });
+
+  it('B8: a refused decision is graded as proposed but reported separately and never counted toward the 20 / the rupees', async () => {
+    const h = harness({
+      rows: [decision({ id: 'a1', action: 'HOLD' }), decision({ id: 'r1', action: 'EXIT', applied: false, barTs: T0 + BAR_MS, at: new Date(T0 + 2 * BAR_MS + 20_000) })],
+    });
+    await h.cron.nightly();
+    expect(h.grades.get('r1')).toMatchObject({ status: 'GRADED', applied: false });
+    const [, text] = h.alert.mock.calls[0] as unknown as [string, string];
+    expect(text).toMatch(/Per decision in a trade: 2 graded \(1 applied, 1 refused/);
+    expect(text).toMatch(/RANGE: 1 session\(s\), 1 graded \(\+0 waits\/no-looks; 1 refused, not counted\), 1 position\(s\)/);
   });
 
   it('stale ungraded rows (older than the catch-up window) get their own digest line', async () => {

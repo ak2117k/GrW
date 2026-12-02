@@ -10,7 +10,10 @@ import { BAR_MS, type Bar15, type PlanDecisionAction, type PlanDirection, type S
  * In a trade (gradeInTrade): both paths are measured from the SAME reference — the contract's close on the 15m bar
  * the decider read (d.barTs; an older bar is used and tagged staleRef when that bar is missing) — so the entry
  * charges and the original entry cancel in the delta:
- *   plan   : EXIT / BOOK ALL exit at the reference; BOOK n books n lots there and the rest rides; HOLD / MOVE_* / ADD /
+ *   plan   : EXIT / BOOK ALL exit at the OPEN of the first contract 15m bar opening at or after the decision time d.at
+ *            (NEXT_OPEN: the decision is taken after its read bar closed, so neither that close nor the bar already in
+ *            progress at d.at is a fill it could get; no such bar → the last bar's close); BOOK n books n lots there
+ *            and the rest rides; HOLD / MOVE_* / ADD /
  *            NO_LOOK (as HOLD) ride the SL / nearest target in force on the UNDERLYING's 15m bars after the read bar,
  *            else the plan's own later exit (planExitBarTs), else the venue's analysis close (the last bar).
  *            Fills (FILL_CONVENTION, the replay's): a stop whose underlying bar OPENS beyond it fills at the contract
@@ -29,8 +32,10 @@ import { BAR_MS, type Bar15, type PlanDecisionAction, type PlanDirection, type S
  * when the 60-minute one is missing.
  *
  * Readiness (positionOutcomes + promotionStatus): rupees are counted per POSITION (each once, charges once), not as
- * the sum of per-decision rides that overlap; the 20 counts decisions that took or managed a position (never a wait,
- * stand-aside or NO_LOOK). ready iff sessions ≥ 5 AND graded ≥ 20 AND net > 0 AND beats legacy. It REPORTS only.
+ * the sum of per-decision rides that overlap; the 20 counts APPLIED decisions that took or managed a position (never a
+ * wait, stand-aside or NO_LOOK); a refused (not applied) decision is still graded as proposed but reported separately
+ * and never counts toward the 20 or a position's rupees. ready iff sessions ≥ 5 AND graded ≥ 20 AND net > 0 AND beats
+ * legacy. It REPORTS only.
  */
 
 /** Carried by every stored in-trade grade. */
@@ -38,7 +43,8 @@ export const GRADE_BASIS = Object.freeze({ basis: '15m' as const, netOfCharges: 
 /** Carried by wait grades: M0's moves are 1m raw-store rows rolled to 15m analysis buckets by M0's grader. */
 export const WAIT_GRADE_BASIS = Object.freeze({ basis: '15m-from-1m' as const, netOfCharges: true as const });
 /** Stored on every in-trade grade: how exits were filled. */
-export const FILL_CONVENTION = 'replay: stop = contract open when the underlying gaps beyond it, else the bar worst (low long / high short premium); target, plan exit and close = contract close';
+export const FILL_CONVENTION =
+  'plan EXIT / BOOK = NEXT_OPEN: the contract open of the first 15m bar opening at or after the decision time (else the last close); replay: stop = contract open when the underlying gaps beyond it, else the bar worst (low long / high short premium); target, plan exit and close = contract close';
 /** |move| below this many N15 is FLAT (inside one 15m noise unit: neither saved nor cost). */
 export const WAIT_FLAT_N15 = 1.0;
 /** Share of the ride window's expected 15m buckets a line may miss and still be graded. */
@@ -102,7 +108,7 @@ export interface InTradeInputs {
 }
 
 export type ExitWhy = 'DECISION' | 'STOP' | 'TARGET' | 'PLAN_EXIT' | 'CLOSE' | 'LEGACY_EXIT';
-export type ExitFill = 'REF_CLOSE' | 'GAP_OPEN' | 'BAR_WORST' | 'CLOSE' | 'ACTUAL';
+export type ExitFill = 'REF_CLOSE' | 'NEXT_OPEN' | 'GAP_OPEN' | 'BAR_WORST' | 'CLOSE' | 'ACTUAL';
 
 export interface InTradeGrade {
   planPnl: number;
@@ -177,20 +183,24 @@ export function gradeInTrade(d: GradeDecision, i: InTradeInputs): InTradeGrade {
   const lotSize = fin(i.lotSize) && i.lotSize > 0 ? i.lotSize : null;
 
   // ---- the plan's path ----
-  const atRef: InTradeGrade['planExit'] = { price: ref.close, ts: ref.ts, why: 'DECISION', fill: 'REF_CLOSE' };
+  // B8: the decision's own exit fills at the next contract bar's OPEN after the decision time (NEXT_OPEN).
+  const nextOpen = i.contractBars.find((b) => b.ts >= d.at.getTime());
+  const atRef: InTradeGrade['planExit'] = nextOpen
+    ? { price: nextOpen.open, ts: nextOpen.ts, why: 'DECISION', fill: 'NEXT_OPEN' }
+    : { price: last.close, ts: last.ts, why: 'DECISION', fill: 'CLOSE' };
   let planPnl: number;
   let planExit: InTradeGrade['planExit'];
   const ride = () => rideLevels(d, i, side, ref, after, last, decision, action);
   if (action === 'EXIT' || (action === 'BOOK' && decision.lots === 'ALL')) {
     planExit = atRef;
-    planPnl = net(ref.close, i.qty);
+    planPnl = net(atRef.price, i.qty);
   } else if (action === 'BOOK') {
     const lots = Number(decision.lots);
     if (!lotSize) throw new PlanGradeError('NO_LOT_SIZE', 'BOOK n needs the lot size');
     const booked = Math.min(i.qty, Math.max(0, lots) * lotSize);
     const rest = i.qty - booked;
     planExit = rest > 0 ? ride() : atRef;
-    planPnl = (booked > 0 ? net(ref.close, booked) : 0) + (rest > 0 ? net(planExit.price, rest) : 0);
+    planPnl = (booked > 0 ? net(atRef.price, booked) : 0) + (rest > 0 ? net(planExit.price, rest) : 0);
   } else if (action === 'ADD') {
     if (!lotSize) throw new PlanGradeError('NO_LOT_SIZE', 'ADD needs the lot size');
     planExit = ride();
@@ -296,6 +306,8 @@ export interface PositionGradeRow {
   side: 'LONG' | 'SHORT';
   valueFactor: number;
   legacyPnl: number | null;
+  /** Was the decision applied to the plan? A refused one never moves the position's rupees. */
+  applied: boolean;
 }
 
 export interface PositionOutcome {
@@ -316,7 +328,7 @@ export interface PositionOutcome {
  */
 export function positionOutcomes(rows: readonly PositionGradeRow[]): PositionOutcome[] {
   const by = new Map<string, PositionGradeRow[]>();
-  for (const r of rows) if (r.action !== 'NO_LOOK') by.set(r.positionKey, [...(by.get(r.positionKey) ?? []), r]);
+  for (const r of rows) if (r.action !== 'NO_LOOK' && r.applied) by.set(r.positionKey, [...(by.get(r.positionKey) ?? []), r]);
   const out: PositionOutcome[] = [];
   for (const [positionKey, list] of [...by].sort(([a], [b]) => a.localeCompare(b))) {
     const chain = [...list].sort((a, b) => a.refBarTs - b.refBarTs);
@@ -342,8 +354,11 @@ export function positionOutcomes(rows: readonly PositionGradeRow[]): PositionOut
 }
 
 export interface PromotionInput {
-  /** Every graded decision; `counts` = it took or managed a position (never a wait / stand-aside / NO_LOOK). */
-  decisions: Array<{ setup: SetupType; ymd: string; counts: boolean }>;
+  /**
+   * Every graded decision; `counts` = it took or managed a position (never a wait / stand-aside / NO_LOOK);
+   * `applied` = the plan applied it (a refused one is reported, never counted).
+   */
+  decisions: Array<{ setup: SetupType; ymd: string; counts: boolean; applied: boolean }>;
   positions: Array<{ setup: SetupType; netPnl: number; deltaVsLegacy: number | null }>;
 }
 
@@ -351,8 +366,10 @@ export interface PromotionStatus {
   setup: SetupType;
   sessions: number;
   graded: number;
-  /** Graded decisions that do not count toward the 20 (waits / stand-asides / NO_LOOK), reported separately. */
+  /** Applied graded decisions that do not count toward the 20 (waits / stand-asides / NO_LOOK), reported separately. */
   waits: number;
+  /** Graded decisions the plan REFUSED (not applied): graded as proposed, never counted toward the 20 or the rupees. */
+  refused: number;
   /** Positions whose rupees make up netPnl (each counted once). */
   positions: number;
   netPnl: number;
@@ -366,7 +383,8 @@ export interface PromotionStatus {
 export function promotionStatus(input: PromotionInput, cfg: { promoteSessions: number; promoteDecisions: number }): PromotionStatus[] {
   const setups = new Set<SetupType>([...input.decisions.map((d) => d.setup), ...input.positions.map((p) => p.setup)]);
   return [...setups].sort().map((setup) => {
-    const mine = input.decisions.filter((d) => d.setup === setup);
+    const all = input.decisions.filter((d) => d.setup === setup);
+    const mine = all.filter((d) => d.applied);
     const counted = mine.filter((d) => d.counts);
     const sessions = new Set(counted.map((d) => d.ymd)).size;
     const positions = input.positions.filter((p) => p.setup === setup);
@@ -375,6 +393,6 @@ export function promotionStatus(input: PromotionInput, cfg: { promoteSessions: n
     const delta = deltas.length ? round2(deltas.reduce((s, v) => s + v, 0)) : null;
     const beatsLegacy = delta !== null && delta > 0;
     const ready = sessions >= cfg.promoteSessions && counted.length >= cfg.promoteDecisions && netPnl > 0 && beatsLegacy;
-    return { setup, sessions, graded: counted.length, waits: mine.length - counted.length, positions: positions.length, netPnl, deltaVsLegacy: delta, beatsLegacy, ready };
+    return { setup, sessions, graded: counted.length, waits: mine.length - counted.length, refused: all.length - mine.length, positions: positions.length, netPnl, deltaVsLegacy: delta, beatsLegacy, ready };
   });
 }

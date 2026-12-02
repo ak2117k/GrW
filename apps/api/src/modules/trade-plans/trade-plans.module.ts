@@ -23,6 +23,7 @@ import { OwnerOrdersAdapter } from './adapters/owner-orders.adapter';
 import { PlanCoreModule } from './plan-core.module';
 import { TradePlanRepository } from './repositories/trade-plan.repository';
 import { PlanActuator } from './services/plan-actuator.service';
+import { PlanAddService } from './services/plan-add.service';
 import { PlanAdoptionService } from './services/plan-adoption.service';
 import { PlanAgentLlmService } from './services/plan-agent-llm.service';
 import { PLAN_GRADE_ALERT, PLAN_GRADE_NOW, PlanGradeCron } from './services/plan-grade.cron';
@@ -106,9 +107,10 @@ export const planGradeProvider: Provider = {
  *
  * Flags: TRADE_PLANS=off|shadow|on, TRADE_PLAN_ADD=off|paper|on, TRADE_PLAN_REENTRY=off|paper|on — all default off.
  * Off: the four background jobs are not instantiated (see above) and every other provider is inert (each re-checks the
- * flag before any read or write). PLAN_ADD stays unbound until Task 30 (consumers treat it as absent: ADD refused).
- * The plan re-entry's live order goes through SignalExecutorService.place() — desk guard, the one order gate, kill switch
- * and LIVE_TRADING_ENABLED all stay in front of it.
+ * flag before any read or write). PLAN_ADD (Task 30) → PlanAddService: TRADE_PLAN_ADD unset/off → every add is
+ * REFUSED ADD_OFF (with TRADE_PLANS off too: no read, no write).
+ * The plan re-entry's and the plan ADD's live orders go through SignalExecutorService.place() — desk guard, the one order
+ * gate, kill switch and LIVE_TRADING_ENABLED all stay in front of them.
  */
 @Module({
   imports: [
@@ -142,6 +144,9 @@ export const planGradeProvider: Provider = {
     PlanLookService,
     PlanReentryService,
     { provide: PLAN_REENTRY, useExisting: PlanReentryService },
+    // M1 Task 30: adding a lot to a winning plan (TRADE_PLAN_ADD=off|paper|on, default off).
+    PlanAddService,
+    { provide: PLAN_ADD, useExisting: PlanAddService },
     planAdoptionProvider,
     planRecoveryProvider,
     planSchedulerProvider,

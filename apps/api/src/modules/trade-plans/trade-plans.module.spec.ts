@@ -22,6 +22,7 @@ import { OwnerOrdersAdapter } from './adapters/owner-orders.adapter';
 import { PlanCoreModule } from './plan-core.module';
 import { TradePlanRepository } from './repositories/trade-plan.repository';
 import { PlanActuator } from './services/plan-actuator.service';
+import { PlanAddService } from './services/plan-add.service';
 import { PlanAdoptionService } from './services/plan-adoption.service';
 import { PlanAgentLlmService } from './services/plan-agent-llm.service';
 import { PlanDeskProvider } from './services/plan-desk.provider';
@@ -264,12 +265,13 @@ describe('TradePlansModule wiring — all flags unset (the real AppModule)', () 
     expect(b.calls.filter((c) => PLAN_MODELS.test(c))).toEqual([]);
   });
 
-  it('the plan-agent side resolves too (OWNER_ORDERS, PLAN_REENTRY, actuator ports); PLAN_ADD unbound until Task 30', () => {
+  it('the plan-agent side resolves too (OWNER_ORDERS, PLAN_REENTRY, PLAN_ADD, actuator ports)', () => {
     const owner = b.ref.get(OwnerOrdersAdapter, { strict: false });
     const reentry = b.ref.get(PlanReentryService, { strict: false });
     expect(b.ref.get(OWNER_ORDERS, { strict: false })).toBe(owner);
     expect(b.ref.get(PLAN_REENTRY, { strict: false })).toBe(reentry);
-    expect(() => b.ref.get(PLAN_ADD, { strict: false })).toThrow();
+    const add = b.ref.get(PlanAddService, { strict: false });
+    expect(b.ref.get(PLAN_ADD, { strict: false })).toBe(add);
     expect(field(owner, 'sessions')).toBeTruthy();
     const act = b.ref.get(PlanActuator, { strict: false });
     // PlanStore is a Pick<> parameter: without the factory it would be undefined (Object metadata).
@@ -277,7 +279,7 @@ describe('TradePlansModule wiring — all flags unset (the real AppModule)', () 
     expect(field(act, 'reentry')).toBe(reentry);
     expect(field(act, 'owner')).toBe(owner);
     for (const k of ['alarms', 'authority', 'quotes']) expect(field(act, k)).toBeTruthy();
-    expect(field(act, 'add') ?? null).toBeNull();
+    expect(field(act, 'add')).toBe(add);
     const look = b.ref.get(PlanLookService, { strict: false });
     expect(field(look, 'actuator')).toBe(act);
     expect(field(look, 'llm')).toBeInstanceOf(PlanAgentLlmService);
@@ -332,7 +334,7 @@ describe('TradePlansModule wiring — TRADE_PLANS=shadow (the real AppModule)', 
     expect(field(sched, 'looks')).toBe(look);
     expect(field(sched, 'actuator')).toBe(act);
     expect(field(sched, 'reentry')).toBe(b.ref.get(PLAN_REENTRY, { strict: false }));
-    expect(field(sched, 'add') ?? null).toBeNull();
+    expect(field(sched, 'add')).toBe(b.ref.get(PLAN_ADD, { strict: false }));
     for (const k of ['lease', 'prisma']) expect(field(sched, k)).toBeTruthy();
     const rec = b.ref.get(PlanRecoveryService, { strict: false });
     expect(field(rec, 'looks')).toBe(look);
@@ -368,5 +370,43 @@ describe('TradePlansModule wiring — BOOT_JOBS=false process (one-shot scripts)
     for (const cls of [PlanAdoptionService, PlanRecoveryService, PlanSchedulerService, PlanGradeCron]) expect(b.ref.get(cls as never, { strict: false })).toBeNull();
     expect(b.ref.get(PLAN_HANDOFF, { strict: false })).toBeInstanceOf(PlanHandoffService);
     expect(b.ref.get(PLAN_DESK, { strict: false })).toBeInstanceOf(PlanDeskProvider);
+  });
+});
+
+describe('TradePlansModule wiring — TRADE_PLAN_ADD unset: the add path is inert (Task 30)', () => {
+  let b: Booted;
+  beforeAll(async () => {
+    b = await boot({});
+  });
+  afterAll(async () => {
+    await shutdown(b?.ref);
+    jest.restoreAllMocks();
+    restoreEnv();
+  });
+
+  it('PLAN_ADD is the one PlanAddService (look, actuator and the add port share it), fully wired', () => {
+    const add = b.ref.get(PLAN_ADD, { strict: false });
+    expect(add).toBeInstanceOf(PlanAddService);
+    expect(b.ref.get(PlanAddService as never, { strict: false, each: true }) as unknown[]).toHaveLength(1);
+    expect(field(b.ref.get(PlanLookService, { strict: false }), 'add')).toBe(add);
+    expect(field(b.ref.get(PlanActuator, { strict: false }), 'add')).toBe(add);
+    expect(field(add, 'store')).toBe(b.ref.get(PlanStore, { strict: false }));
+    expect(field(add, 'executor')).toBeInstanceOf(SignalExecutorService);
+    expect(field(add, 'owner')).toBe(b.ref.get(OWNER_ORDERS, { strict: false }));
+    for (const k of ['repo', 'prisma', 'quotes', 'market']) expect(field(add, k)).toBeTruthy();
+    expect(field<TradePlansConfig>(add, 'cfg')).toMatchObject({ mode: 'off', add: 'off' });
+  });
+
+  it('add() → REFUSED ADD_OFF with no DB read or write, no order and no log line', async () => {
+    const add = b.ref.get(PlanAddService, { strict: false });
+    const place = jest.spyOn(SignalExecutorService.prototype, 'place');
+    const calls = b.calls.length;
+    const logs = b.logs.length;
+    await expect(add.add('any-plan', new Date(), 'AGENT')).resolves.toEqual({ status: 'REFUSED', detail: 'ADD_OFF: TRADE_PLAN_ADD is off' });
+    await expect(add.add('any-plan', new Date(), 'WAIT_MET')).resolves.toMatchObject({ status: 'REFUSED' });
+    expect(b.calls.slice(calls)).toEqual([]);
+    expect(b.logs.slice(logs)).toEqual([]);
+    expect(place).not.toHaveBeenCalled();
+    place.mockRestore();
   });
 });

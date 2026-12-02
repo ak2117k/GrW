@@ -2,6 +2,7 @@ import { Inject, Injectable, Logger, OnApplicationBootstrap, OnModuleDestroy, Op
 import { contractValueFactor } from '@td/shared';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { sendOpsAlert } from '../../../common/utils/ops-alert';
+import { MANUAL_VERDICT_PREFIX } from '../../sentinel-executor/domain/manual-exit';
 import { estimateCharges, segmentFor } from '../../trade-sentinel/charges';
 import { isExchangeOpen, sessionFor } from '../../trade-sentinel/market-sessions';
 import { isPaperTracker } from '../../trade-sentinel/paper/paper-tracker';
@@ -49,6 +50,10 @@ const APP_EXIT_STATUSES = ['CLAIMED', 'PLACED', 'FILLED'];
 const FAILED_UNKNOWN_FATE = (e: { status: string; reason?: string | null; brokerOrderId?: string | null }) =>
   e.status === 'FAILED' && (!!e.brokerOrderId || String(e.reason ?? '').startsWith('ORDER_UNCERTAIN') || String(e.reason ?? '').startsWith('CANCEL_UNCERTAIN'));
 const SILENT_MARK = 'SILENT';
+/** B7: the scheduler's heartbeat in ERROR on more than this many distinct passes in a row → one ops alarm per streak. */
+export const SCHEDULER_ERROR_PASSES = 2;
+/** ai_exit_executions written by the owner's Exit button (ManualExitService) carry verdictId 'man_…'. */
+const isOwnerManualExit = (verdictId: string | null | undefined) => typeof verdictId === 'string' && verdictId.startsWith(MANUAL_VERDICT_PREFIX);
 const IST_MS = 330 * 60_000;
 
 /** Optional owner/ops alert override (specs); default sendOpsAlert (30 min cooldown per key, telegram_outbox audit). */
@@ -102,8 +107,8 @@ function sessionOpenAt(exchange: string, now: Date): number {
  *
  * recover(now) — on boot (onApplicationBootstrap, in the background), TRADE_PLANS shadow|on. Per non-terminal plan:
  *  - agent_instances('trade-plan', planId) → RUNNING;
- *  - IN_TRADE whose (non-paper) tracker is CLOSED → APP_EXIT when a live app exit on it exists since the position's
- *    legs opened, else OWNER_EXIT (ownerChange), applied through PlanStore.applyOwner (applyOwnerEvent: WATCHING for a
+ *  - IN_TRADE whose (non-paper) tracker is CLOSED → APP_EXIT when a live app exit on it (any ai_exit_executions row
+ *    but the owner's Exit button, verdictId man_…) exists since the position's legs opened, else OWNER_EXIT (ownerChange), applied through PlanStore.applyOwner (applyOwnerEvent: WATCHING for a
  *    re-entry, or DONE); the open LIVE/OWNER legs are closed at the tracker's exit price, an OWNER EXIT leg is booked
  *    for an owner exit (no real exit price → legs left open, no owner leg: never a fake P&L). OPEN / missing /
  *    unreadable tracker → nothing (never act on unknown data);
@@ -118,7 +123,8 @@ function sessionOpenAt(exchange: string, now: Date): number {
  *    the same version-locked write (no later pass can fire it at the stale price), and a WAIT_MET_STALE look on fresh
  *    bars (the only immediate look at boot). A wait already marked WAIT_MET (the scheduler acted before the restart) is
  *    left alone;
- *  - nextLookAt = the next 15m close (IN_TRADE stops are re-armed by the scheduler's next look, not at boot).
+ *  - nextLookAt = the next 15m close via touchSchedule, no version bump (IN_TRADE stops are re-armed by the
+ *    scheduler's next look, not at boot).
  *  Exit retry (any status, terminal included): a live plan whose newest EXIT actuation is FAILED (retry) while its
  *  tracker is still OPEN is handed to PlanActuator again (a SUPREME_EXIT alarm, never a raw order) when its venue is
  *  open, and the outcome is reported on the plan (DONE ends the retry). Bounded: failures of the venue's current session
@@ -133,7 +139,8 @@ function sessionOpenAt(exchange: string, now: Date): number {
  *    agent_instances row marks the streak, so a restart does not re-alert it; the helper's 30 min cooldown on top),
  *    agent_instances FAILED with a SILENT last_error, one STATUS event (cause SILENT_AGENT, no `to`);
  *  - the scheduler heartbeat (agent_instances plan-scheduler/main) older than 35 min while a venue is open and a plan
- *    lives in it → sendOpsAlert('plan-scheduler-silent').
+ *    lives in it → sendOpsAlert('plan-scheduler-silent'); a heartbeat in status ERROR on more than 2 passes in a row →
+ *    sendOpsAlert('plan-scheduler-error') once per streak (B7).
  *
  * TRADE_PLANS=off (or no config wired) → no timer, no recovery, no DB read. Never throws.
  * SINGLE PROCESS: the module wiring (Task 27) must run this in exactly one container (AI_AGENTS runs 3).
@@ -150,6 +157,9 @@ export class PlanRecoveryService implements OnApplicationBootstrap, OnModuleDest
   /** planId → silence reference (ms) already alerted in this process. */
   private readonly alerted = new Map<string, number>();
   private schedulerAlertedRef: number | null = null;
+  /** B7: heartbeat instants (ms) of the current run of ERROR scheduler passes; cleared on a non-ERROR beat. */
+  private readonly schedulerErrorBeats = new Set<number>();
+  private schedulerErrorAlerted = false;
 
   constructor(
     private readonly repo: TradePlanRepository,
@@ -255,7 +265,7 @@ export class PlanRecoveryService implements OnApplicationBootstrap, OnModuleDest
     const events = needsBars ? await this.repo.events(plan.id, EVENTS_READ).catch(() => [] as PlanEventRow[]) : [];
 
     if (plan.status === 'STOOD_ASIDE' && plan.body?.standAside) {
-      const next = await this.releaseStandAside(plan, bars, events, now);
+      const next = await this.releaseStandAside(plan, bars, now);
       if (next) {
         out.reconciled++;
         plan = next;
@@ -274,16 +284,15 @@ export class PlanRecoveryService implements OnApplicationBootstrap, OnModuleDest
     if (await this.rearm(plan, now)) out.rearmed++;
   }
 
-  /** nextLookAt = the next 15m close (version-locked; one re-read on a conflict). */
+  /** nextLookAt = the next 15m close, as bookkeeping WITHOUT a version bump (repo.touchSchedule, like the scheduler). */
   private async rearm(plan: TradePlanRow, now: Date): Promise<boolean> {
-    const at = nextClose(now);
-    let p: TradePlanRow | null = plan;
-    for (let i = 0; i < 2 && p && !isTerminal(p.status); i++) {
-      if (await this.repo.update(p.id, p.version, { nextLookAt: at })) return true;
-      p = await this.repo.byId(plan.id);
+    if (isTerminal(plan.status)) return false;
+    try {
+      return await this.repo.touchSchedule(plan.id, { nextLookAt: nextClose(now) });
+    } catch (err) {
+      this.logger.warn(`[trade-plans] recovery: ${plan.id} nextLookAt not written: ${errText(err)}`);
+      return false;
     }
-    if (p && !isTerminal(p.status)) this.logger.warn(`[trade-plans] recovery: ${plan.id} nextLookAt not written (version races)`);
-    return false;
   }
 
   /**
@@ -310,10 +319,17 @@ export class PlanRecoveryService implements OnApplicationBootstrap, OnModuleDest
     const openedAt = open.length ? Math.min(...open.map((l) => new Date(l.at).getTime())) : t.entryTime ? new Date(t.entryTime).getTime() : 0;
     const exits = (await this.prisma.aiExitExecution.findMany({
       where: { trackerId: plan.trackerId!, mode: 'live', status: { in: [...APP_EXIT_STATUSES, 'FAILED'] } },
-      select: { trackerId: true, status: true, mode: true, reason: true, brokerOrderId: true, createdAt: true },
-    })) as Array<{ trackerId: string; status: string; mode: string; reason: string | null; brokerOrderId: string | null; createdAt: Date }>;
+      select: { trackerId: true, status: true, mode: true, reason: true, brokerOrderId: true, createdAt: true, verdictId: true },
+    })) as Array<{ trackerId: string; status: string; mode: string; reason: string | null; brokerOrderId: string | null; createdAt: Date; verdictId?: string | null }>;
+    // Who closed it: the owner's Exit button (verdictId man_…) is the OWNER's exit; every other app execution
+    // (AI / sentinel / trigger / the legacy hard-loss and floor exits) is the app's → APP_EXIT. No row → OWNER_EXIT.
     const appExitInFlight = exits.some(
-      (e) => e.trackerId === plan.trackerId && e.mode === 'live' && (APP_EXIT_STATUSES.includes(e.status) || FAILED_UNKNOWN_FATE(e)) && new Date(e.createdAt).getTime() >= openedAt,
+      (e) =>
+        e.trackerId === plan.trackerId &&
+        e.mode === 'live' &&
+        !isOwnerManualExit(e.verdictId) &&
+        (APP_EXIT_STATUSES.includes(e.status) || FAILED_UNKNOWN_FATE(e)) &&
+        new Date(e.createdAt).getTime() >= openedAt,
     );
     const change = ownerChange({ ledgerQty: 0, brokerQty: null, trackerStatus: 'CLOSED', appOrderInFlight: false, appExitInFlight });
     if (change.kind !== 'APP_EXIT' && change.kind !== 'OWNER_EXIT') return 'UNKNOWN';
@@ -385,7 +401,7 @@ export class PlanRecoveryService implements OnApplicationBootstrap, OnModuleDest
   }
 
   /** STOOD_ASIDE → WATCHING when untilAt passed or the `until` condition was met on a closed bar. */
-  private async releaseStandAside(plan: TradePlanRow, bars: Awaited<ReturnType<TradePlanRepository['closed15mBars']>>, events: PlanEventRow[], now: Date): Promise<TradePlanRow | null> {
+  private async releaseStandAside(plan: TradePlanRow, bars: Awaited<ReturnType<TradePlanRepository['closed15mBars']>>, now: Date): Promise<TradePlanRow | null> {
     const sa = plan.body.standAside!;
     let cause: string | null = null;
     let detail = '';
@@ -394,8 +410,9 @@ export class PlanRecoveryService implements OnApplicationBootstrap, OnModuleDest
       cause = 'STAND_ASIDE_TIME';
       detail = `untilAt ${sa.untilAt} passed`;
     } else if (sa.until && bars.length) {
-      const set = events.find((e) => e.kind === 'STAND_ASIDE' && fin(e.barTs));
-      if (set) {
+      // The newest STAND_ASIDE by its own query (never the 50-event window a busy plan may have scrolled past).
+      const set = await this.repo.lastEventOfKind(plan.id, 'STAND_ASIDE').catch(() => null);
+      if (set && fin(set.barTs)) {
         const r = this.evaluate(sa.until, bars, set.barTs! + BAR_MS, plan, now);
         if (r?.met) {
           cause = 'STAND_ASIDE_CONDITION';
@@ -423,7 +440,8 @@ export class PlanRecoveryService implements OnApplicationBootstrap, OnModuleDest
     const w = plan.body.waitFor!;
     const handled = events.some((e) => (e.kind === 'WAIT_MET' || e.kind === 'WAIT_MET_STALE') && (e.payload as { waitId?: unknown }).waitId === w.id);
     if (handled) return null;
-    const r = this.evaluate(w.condition, bars, waitSinceTs(w), plan, now);
+    // B3: the setter's own bar may already be the break (as the scheduler and the replay read it).
+    const r = this.evaluate(w.condition, bars, waitSinceTs(w), plan, now, w.setBarTs);
     if (!r?.met || !fin(r.metBarTs)) return null;
     const lastClosed = bars[bars.length - 1].ts;
     const boot = this.bootAt ?? now.getTime();
@@ -459,9 +477,9 @@ export class PlanRecoveryService implements OnApplicationBootstrap, OnModuleDest
     return next;
   }
 
-  private evaluate(c: WaitCondition, bars: Awaited<ReturnType<TradePlanRepository['closed15mBars']>>, sinceTs: number, plan: TradePlanRow, now: Date) {
+  private evaluate(c: WaitCondition, bars: Awaited<ReturnType<TradePlanRepository['closed15mBars']>>, sinceTs: number, plan: TradePlanRow, now: Date, breakAtSetTs: number | null = null) {
     try {
-      return evaluateWait(c, bars, sinceTs, { exchange: plan.body?.underlyingRef?.exchange ?? null, nowMs: now.getTime() });
+      return evaluateWait(c, bars, sinceTs, { exchange: plan.body?.underlyingRef?.exchange ?? null, nowMs: now.getTime(), breakAtSetTs });
     } catch (err) {
       this.logger.warn(`[trade-plans] recovery: ${plan.id} condition not evaluable: ${errText(err)}`);
       return null;
@@ -683,6 +701,7 @@ export class PlanRecoveryService implements OnApplicationBootstrap, OnModuleDest
 
   private async checkScheduler(plans: TradePlanRow[], now: Date): Promise<void> {
     const inst = await this.repo.instance(PLAN_SCHEDULER_KIND, PLAN_SCHEDULER_SUBJECT);
+    await this.checkSchedulerErrors(inst, plans.length);
     const opens = [...new Set(plans.map(venueOf))].map((v) => sessionOpenAt(v, now));
     const c = [inst ? new Date(inst.heartbeatAt).getTime() : 0, Math.min(...opens)];
     if (this.bootAt !== null) c.push(this.bootAt);
@@ -696,6 +715,27 @@ export class PlanRecoveryService implements OnApplicationBootstrap, OnModuleDest
       `GrW ALERT: the trade-plan scheduler has not run its 15m pass for over 35 min (last heartbeat ${ago}) while ${plans.length} plan(s) live in an open venue. WAIT_FORs and looks are not being evaluated.`,
     );
     this.logger.error(`[trade-plans] plan scheduler silent (last heartbeat ${ago})`);
+  }
+
+  /**
+   * B7: a scheduler that beats but fails every pass (heartbeat status ERROR) is as blind as a silent one. ERROR on more
+   * than SCHEDULER_ERROR_PASSES distinct passes in a row → one ops alarm per streak (a non-ERROR beat ends it).
+   */
+  private async checkSchedulerErrors(inst: { status: string; heartbeatAt: Date; lastError?: string | null } | null, live: number): Promise<void> {
+    if (!inst || inst.status !== 'ERROR') {
+      this.schedulerErrorBeats.clear();
+      this.schedulerErrorAlerted = false;
+      return;
+    }
+    this.schedulerErrorBeats.add(new Date(inst.heartbeatAt).getTime());
+    if (this.schedulerErrorBeats.size <= SCHEDULER_ERROR_PASSES || this.schedulerErrorAlerted) return;
+    this.schedulerErrorAlerted = true;
+    const err = String(inst.lastError ?? '').slice(0, 200);
+    await this.send(
+      'plan-scheduler-error',
+      `GrW ALERT: the trade-plan scheduler has failed ${this.schedulerErrorBeats.size} passes in a row (heartbeat ERROR: ${err || 'no detail'}) while ${live} plan(s) live in an open venue. WAIT_FORs and looks are not being evaluated.`,
+    );
+    this.logger.error(`[trade-plans] plan scheduler failing every pass (${this.schedulerErrorBeats.size}): ${err}`);
   }
 
   // ---- helpers ----

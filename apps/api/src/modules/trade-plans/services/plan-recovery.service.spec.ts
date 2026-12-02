@@ -109,9 +109,21 @@ class FakeRepo {
     return id;
   }
   /** Newest first (as the real repository). */
-  async events(planId: string, _n: number) {
+  async events(planId: string, n: number) {
     this.calls++;
-    return this.evs.filter((e) => e.planId === planId).slice().reverse().map((e) => ({ ...e }));
+    return this.evs.filter((e) => e.planId === planId).slice().reverse().slice(0, n).map((e) => ({ ...e }));
+  }
+  async lastEventOfKind(planId: string, kind: string) {
+    this.calls++;
+    const e = this.evs.filter((x) => x.planId === planId && x.kind === kind).pop();
+    return e ? ({ ...e } as unknown as PlanEventRow) : null;
+  }
+  async touchSchedule(id: string, f: { lastLookAt?: Date; nextLookAt: Date | null }) {
+    this.calls++;
+    const p = this.plans.get(id);
+    if (!p || p.status === 'DONE' || p.status === 'CANCELLED') return false;
+    this.plans.set(id, { ...p, nextLookAt: f.nextLookAt, ...(f.lastLookAt !== undefined ? { lastLookAt: f.lastLookAt } : {}) });
+    return true;
   }
   async lastActuation(planId: string, effect: string): Promise<PlanEventRow | null> {
     this.calls++;
@@ -724,5 +736,83 @@ describe('PlanRecoveryService.silentCheck', () => {
     w.repo.instances.set(`${PLAN_SCHEDULER_KIND}|${PLAN_SCHEDULER_SUBJECT}`, { kind: PLAN_SCHEDULER_KIND, subjectId: PLAN_SCHEDULER_SUBJECT, status: 'OK', heartbeatAt: new Date(now.getTime() - 30 * 60_000), lastError: null });
     await w.build().silentCheck(now);
     expect(w.alerts).toHaveLength(0);
+  });
+});
+
+describe('PlanRecoveryService — final fix 2 (B3, B7, minors)', () => {
+  it('B3: a RETEST_HOLD whose break is the setter bar is evaluated with breakAtSetTs (met while down → WAIT_MET_STALE)', async () => {
+    const w = world();
+    const rt = wait({ condition: { kind: 'RETEST_HOLD', side: 'ABOVE', level: 25900, withinBars: 4 } });
+    w.repo.add(plan({ body: body({ waitFor: rt }) }));
+    // 12:30 (setter bar) closed 25920 above 25900; 12:45 retests 25895 and closes 25915 above; then it runs away
+    w.repo.bars = [bar('12:30', 25920), bar('12:45', 25915, { low: 25895 }), bar('13:00', 25950), bar('13:15', 25960), bar('13:30', 25970)];
+    const r = await w.build().recover(ist('13:46'));
+    expect(r.stale).toBe(1);
+    expect(w.repo.evs.find((e) => e.kind === 'WAIT_MET_STALE')!.payload).toEqual(expect.objectContaining({ metBarTs: ist('12:45').getTime() }));
+  });
+
+  it('rearm writes nextLookAt with touchSchedule (no version bump: a look in flight never loses its write)', async () => {
+    const w = world();
+    w.repo.add(plan());
+    await w.build().recover(new Date(ist('13:46').getTime() + 10_000));
+    expect(w.repo.plans.get('p1')!.nextLookAt).toEqual(ist('14:00'));
+    expect(w.repo.plans.get('p1')!.version).toBe(3);
+  });
+
+  it('stand-aside release reads the last STAND_ASIDE by a dedicated query (not the 50-event window)', async () => {
+    const w = world();
+    w.repo.add(plan({ status: 'STOOD_ASIDE', body: body({ standAside: { until: { kind: 'CLOSE_BELOW', level: 25800, closes: 1 }, untilAt: null, reason: 'too high' } }) }));
+    w.repo.evs.push({ id: 'e0', planId: 'p1', at: ist('12:46'), actor: 'trade-agent', kind: 'STAND_ASIDE', payload: {}, barTs: ist('12:30').getTime(), version: 2 });
+    for (let i = 0; i < 60; i++) w.repo.evs.push({ id: `r${i}`, planId: 'p1', at: ist('12:50'), actor: 'code', kind: 'REPORT', payload: { text: `r${i}` }, barTs: null, version: 2 });
+    w.repo.bars = [bar('12:30', 25790), bar('12:45', 25850), bar('13:00', 25790)];
+    await w.build().recover(ist('13:46'));
+    expect(w.repo.plans.get('p1')!.status).toBe('WATCHING');
+  });
+
+  it("man_: the owner's Exit button execution (verdictId man_…) is an OWNER_EXIT; a legacy app exit (hard-loss / floor / trigger) is an APP_EXIT", async () => {
+    const manual = world();
+    manual.repo.add(plan({ status: 'IN_TRADE', trackerId: 'tr1', lotsOpen: 1, mode: 'live' }));
+    manual.trackers.set('tr1', { id: 'tr1', status: 'CLOSED', exitPrice: 110, lastLtp: 110, entryPrice: 120, entryTime: ist('10:00'), qty: 75, exchange: 'NFO', token: '43210', symbol: 'X' });
+    manual.exits.push({ trackerId: 'tr1', status: 'FILLED', mode: 'live', reason: null, brokerOrderId: 'b1', createdAt: ist('12:00'), verdictId: 'man_tr1_1' });
+    await manual.build().recover(ist('13:46'));
+    expect(manual.repo.evs.find((e) => e.kind === 'STATUS')!.payload).toEqual(expect.objectContaining({ cause: 'OWNER_EXIT' }));
+
+    const legacy = world();
+    legacy.repo.add(plan({ status: 'IN_TRADE', trackerId: 'tr1', lotsOpen: 1, mode: 'live' }));
+    legacy.trackers.set('tr1', { id: 'tr1', status: 'CLOSED', exitPrice: 110, lastLtp: 110, entryPrice: 120, entryTime: ist('10:00'), qty: 75, exchange: 'NFO', token: '43210', symbol: 'X' });
+    legacy.exits.push({ trackerId: 'tr1', status: 'FILLED', mode: 'live', reason: 'HARD_LOSS', brokerOrderId: 'b2', createdAt: ist('12:00'), verdictId: 'hl_tr1_1' });
+    await legacy.build().recover(ist('13:46'));
+    expect(legacy.repo.evs.find((e) => e.kind === 'STATUS')!.payload).toEqual(expect.objectContaining({ cause: 'APP_EXIT' }));
+    expect(legacy.repo.legs.some((l) => l.kind === 'EXIT')).toBe(false);
+    expect(legacy.prisma.aiExitExecution.findMany).toHaveBeenCalledWith(expect.objectContaining({ select: expect.objectContaining({ verdictId: true }) }));
+  });
+
+  it('B7: a scheduler heartbeat stuck in ERROR for more than 2 passes alarms (once per streak); 2 passes do not', async () => {
+    const w = world();
+    const t0 = ist('11:00');
+    w.repo.add(plan({ lastLookAt: t0 }));
+    const svc = w.build();
+    const beat = (at: Date, status: string) =>
+      w.repo.instances.set(`${PLAN_SCHEDULER_KIND}|${PLAN_SCHEDULER_SUBJECT}`, { kind: PLAN_SCHEDULER_KIND, subjectId: PLAN_SCHEDULER_SUBJECT, status, heartbeatAt: at, lastError: status === 'ERROR' ? 'db down' : null });
+    beat(new Date('2026-12-02T11:00:30+05:30'), 'ERROR');
+    await svc.silentCheck(ist('11:05'));
+    beat(new Date('2026-12-02T11:15:30+05:30'), 'ERROR');
+    await svc.silentCheck(ist('11:20'));
+    await svc.silentCheck(ist('11:25')); // same pass seen again: still 2
+    expect(w.alerts.filter((a) => a.key === 'plan-scheduler-error')).toHaveLength(0);
+    beat(new Date('2026-12-02T11:30:30+05:30'), 'ERROR');
+    await svc.silentCheck(ist('11:35'));
+    expect(w.alerts.filter((a) => a.key === 'plan-scheduler-error')).toHaveLength(1);
+    beat(new Date('2026-12-02T11:45:30+05:30'), 'ERROR');
+    await svc.silentCheck(ist('11:50'));
+    expect(w.alerts.filter((a) => a.key === 'plan-scheduler-error')).toHaveLength(1);
+    // a RUNNING pass ends the streak; a new 3-pass streak alarms again
+    beat(new Date('2026-12-02T12:00:30+05:30'), 'RUNNING');
+    await svc.silentCheck(ist('12:05'));
+    for (const hm of ['12:15:30', '12:30:30', '12:45:30']) {
+      beat(new Date(`2026-12-02T${hm}+05:30`), 'ERROR');
+      await svc.silentCheck(new Date(new Date(`2026-12-02T${hm}+05:30`).getTime() + 4 * 60_000));
+    }
+    expect(w.alerts.filter((a) => a.key === 'plan-scheduler-error')).toHaveLength(2);
   });
 });

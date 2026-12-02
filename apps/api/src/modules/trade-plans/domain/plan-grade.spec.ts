@@ -1,14 +1,17 @@
 import { estimateCharges } from '../../trade-sentinel/charges';
 import {
+  FILL_CONVENTION,
   GRADE_BASIS,
   PlanGradeError,
   WAIT_FLAT_N15,
   gradeInTrade,
   gradeWait,
+  positionOutcomes,
   promotionStatus,
   type ChargeFn,
   type GradeDecision,
-  type PromotionRow,
+  type PositionGradeRow,
+  type PromotionInput,
 } from './plan-grade';
 import { BAR_MS, type Bar15 } from './plan.types';
 
@@ -37,6 +40,9 @@ describe('plan-grade (Task 25): every plan decision graded on 15m bars, net of c
     // Contract (option premium) and underlying 15m bars of the day; decision read bar 0.
     const contract = [bar(0, 120), bar(1, 130), bar(2, 145), bar(3, 160), bar(4, 150)];
     const under = [bar(0, 24000), bar(1, 24040), bar(2, 24080), bar(3, 24120), bar(4, 24100)];
+    /** The analysis session closes at the end of bar 4. */
+    const close5 = T0 + 5 * BAR_MS;
+    const sessionClose = { contract: close5, underlying: close5 };
 
     it('plan EXIT at 120 while legacy held to 160 (qty 75) → deltaVsLegacy ≈ −3,000 net of charges', () => {
       const g = gradeInTrade(dec('EXIT'), {
@@ -45,27 +51,44 @@ describe('plan-grade (Task 25): every plan decision graded on 15m bars, net of c
         legacy: { exitAt: new Date(T0 + 4 * BAR_MS), exitPrice: 160, pnl: 3100 },
         qty: 75,
         charges: optCharges,
+        sessionClose,
       });
       expect(g.planPnl).toBeLessThan(0); // flat at 120 from 120 → only the charges
       expect(g.planPnl).toBeGreaterThan(-200);
       expect(g.legacyPnl).toBeGreaterThan(2_800);
-      expect(g.deltaVsLegacy).not.toBeNull();
       expect(Math.abs((g.deltaVsLegacy as number) + 3_000)).toBeLessThan(60);
+      expect(g.staleRef).toBe(false);
     });
 
-    it('plan MOVE_SL that stopped at 140 vs legacy giving back to 110 → positive delta', () => {
-      const c = [bar(0, 150), bar(1, 155), bar(2, 140), bar(3, 120), bar(4, 110)];
-      const u = [bar(0, 24100), bar(1, 24120), bar(2, 24060, { low: 24040 }), bar(3, 24000), bar(4, 23960)];
+    it('plan MOVE_SL that stopped at 140 vs legacy giving back to 110 → positive delta (stop = the bar worst, replay convention)', () => {
+      const c = [bar(0, 150), bar(1, 155), bar(2, 146, { low: 140, high: 150 }), bar(3, 120), bar(4, 110)];
+      const u = [bar(0, 24100), bar(1, 24120), bar(2, 24060, { open: 24070, low: 24040 }), bar(3, 24000), bar(4, 23960)];
       const g = gradeInTrade(dec('MOVE_SL', { underlyingSl: 24050 }), {
         contractBars: c,
         underlyingBars: u,
         legacy: { exitAt: new Date(T0 + 5 * BAR_MS - 60_000), exitPrice: 110, pnl: -1000 },
         qty: 75,
         charges: optCharges,
+        sessionClose,
       });
-      expect(g.planExit).toMatchObject({ price: 140, why: 'STOP' });
+      expect(g.planExit).toMatchObject({ price: 140, why: 'STOP', fill: 'BAR_WORST' });
       expect(g.deltaVsLegacy as number).toBeGreaterThan(2_000);
       expect(g.deltaVsLegacy as number).toBeCloseTo((140 - 110) * 75, -2);
+      expect(FILL_CONVENTION).toMatch(/gap/i);
+    });
+
+    it('the underlying OPENS beyond the stop → the contract open (gap fill)', () => {
+      const c = [bar(0, 150), bar(1, 138, { open: 141, low: 130, high: 142 })];
+      const u = [bar(0, 24100), bar(1, 24030, { open: 24045, low: 24020, high: 24050 })];
+      const g = gradeInTrade(dec('MOVE_SL', { underlyingSl: 24050 }), { contractBars: c, underlyingBars: u, legacy: null, qty: 10, charges: () => 0 });
+      expect(g.planExit).toMatchObject({ price: 141, why: 'STOP', fill: 'GAP_OPEN' });
+    });
+
+    it('a SHORT premium side takes the bar HIGH on a stop', () => {
+      const c = [bar(0, 100), bar(1, 104, { high: 109, low: 99 })];
+      const u = [bar(0, 24100), bar(1, 24060, { open: 24080, low: 24040 })];
+      const g = gradeInTrade(dec('HOLD'), { contractBars: c, underlyingBars: u, legacy: null, qty: 1, side: 'SHORT', charges: () => 0, levels: { sl: 24050, targets: [] } });
+      expect(g.planExit).toMatchObject({ price: 109, fill: 'BAR_WORST' });
     });
 
     it('HOLD rides the SL in force; no stop / target / plan exit → venue close (last bar)', () => {
@@ -76,35 +99,23 @@ describe('plan-grade (Task 25): every plan decision graded on 15m bars, net of c
         qty: 75,
         charges: () => 0,
         levels: { sl: 23900, targets: [] },
+        sessionClose,
       });
-      expect(g.planExit).toMatchObject({ price: 150, why: 'CLOSE' });
+      expect(g.planExit).toMatchObject({ price: 150, why: 'CLOSE', fill: 'CLOSE' });
       expect(g.planPnl).toBe((150 - 120) * 75);
       expect(g.legacyPnl).toBe((150 - 120) * 75); // legacy open through the close → marked at the last bar
       expect(g.deltaVsLegacy).toBe(0);
     });
 
-    it('MOVE_TARGET exits at the first bar that touches the nearest target', () => {
-      const g = gradeInTrade(dec('MOVE_TARGET', { underlyingTargets: [24075, 24200] }), {
-        contractBars: contract,
-        underlyingBars: under,
-        legacy: null,
-        qty: 75,
-        charges: () => 0,
-      });
-      expect(g.planExit).toMatchObject({ price: 145, why: 'TARGET' });
+    it('MOVE_TARGET exits at the close of the first bar that touches the nearest target', () => {
+      const g = gradeInTrade(dec('MOVE_TARGET', { underlyingTargets: [24075, 24200] }), { contractBars: contract, underlyingBars: under, legacy: null, qty: 75, charges: () => 0 });
+      expect(g.planExit).toMatchObject({ price: 145, why: 'TARGET', fill: 'CLOSE' });
       expect(g.legacyPnl).toBeNull();
       expect(g.deltaVsLegacy).toBeNull();
     });
 
     it("the plan's own later exit ends the simulation", () => {
-      const g = gradeInTrade(dec('HOLD'), {
-        contractBars: contract,
-        underlyingBars: under,
-        legacy: null,
-        qty: 10,
-        charges: () => 0,
-        planExitBarTs: T0 + 2 * BAR_MS,
-      });
+      const g = gradeInTrade(dec('HOLD'), { contractBars: contract, underlyingBars: under, legacy: null, qty: 10, charges: () => 0, planExitBarTs: T0 + 2 * BAR_MS });
       expect(g.planExit).toMatchObject({ price: 145, why: 'PLAN_EXIT' });
     });
 
@@ -143,9 +154,34 @@ describe('plan-grade (Task 25): every plan decision graded on 15m bars, net of c
     });
 
     it('no contract bar at/before the decision → NO_REF_BAR (ungradeable, never 0)', () => {
-      expect(() =>
-        gradeInTrade(dec('HOLD'), { contractBars: [bar(1, 130)], underlyingBars: under, legacy: null, qty: 75, charges: () => 0 }),
-      ).toThrow(expect.objectContaining({ code: 'NO_REF_BAR' }));
+      expect(() => gradeInTrade(dec('HOLD'), { contractBars: [bar(1, 130)], underlyingBars: under, legacy: null, qty: 75, charges: () => 0 })).toThrow(
+        expect.objectContaining({ code: 'NO_REF_BAR' }),
+      );
+    });
+
+    it('the ref bar is not the bar the decider read → graded but tagged staleRef', () => {
+      const c = [bar(0, 120), bar(2, 145), bar(3, 160), bar(4, 150)];
+      const g = gradeInTrade(dec('HOLD', {}, 1), { contractBars: c, underlyingBars: under, legacy: null, qty: 1, charges: () => 0 });
+      expect(g.staleRef).toBe(true);
+      expect(g.refBarTs).toBe(T0);
+    });
+
+    describe('BARS_INCOMPLETE: a truncated / gappy feed is pending, never a CLOSE grade', () => {
+      const incomplete = (c: Bar15[], u: Bar15[]) => () =>
+        gradeInTrade(dec('HOLD'), { contractBars: c, underlyingBars: u, legacy: null, qty: 1, charges: () => 0, sessionClose });
+      it('the last contract bar ends before the analysis close', () => {
+        expect(incomplete(contract.slice(0, 4), under)).toThrow(expect.objectContaining({ code: 'BARS_INCOMPLETE' }));
+      });
+      it('the last underlying bar ends before the analysis close', () => {
+        expect(incomplete(contract, under.slice(0, 3))).toThrow(expect.objectContaining({ code: 'BARS_INCOMPLETE' }));
+      });
+      it('gaps in the ride window beyond tolerance (underlying: none allowed in 4 buckets; contract: 25%)', () => {
+        expect(incomplete(contract, [under[0], under[1], under[3], under[4]])).toThrow(expect.objectContaining({ code: 'BARS_INCOMPLETE' }));
+        expect(incomplete([contract[0], contract[1], contract[4]], under)).toThrow(expect.objectContaining({ code: 'BARS_INCOMPLETE' }));
+      });
+      it('an illiquid option missing one bucket in four is still graded', () => {
+        expect(incomplete([contract[0], contract[1], contract[3], contract[4]], under)()).toMatchObject({ planExit: { why: 'CLOSE' } });
+      });
     });
   });
 
@@ -153,45 +189,78 @@ describe('plan-grade (Task 25): every plan decision graded on 15m bars, net of c
     it('WAIT_FOR graded from the M0 row move_60m_n15 1.4 → COST', () => {
       expect(gradeWait({ move60mN15: 1.4, moveCloseN15: 0.2 })).toEqual({ move60mN15: 1.4, moveCloseN15: 0.2, verdict: 'COST' });
     });
-    it('a move against the refused side → SAVED; inside the band → FLAT; 60m missing → the close move decides', () => {
-      expect(gradeWait({ move60mN15: -0.9, moveCloseN15: -2 }).verdict).toBe('SAVED');
-      expect(gradeWait({ move60mN15: WAIT_FLAT_N15 / 2, moveCloseN15: 3 }).verdict).toBe('FLAT');
-      expect(gradeWait({ move60mN15: null, moveCloseN15: 1 }).verdict).toBe('COST');
+    it('FLAT band is 1.0 N15; a move against the refused side → SAVED; 60m missing → the close move decides', () => {
+      expect(WAIT_FLAT_N15).toBe(1);
+      expect(gradeWait({ move60mN15: 0.9, moveCloseN15: 3 }).verdict).toBe('FLAT');
+      expect(gradeWait({ move60mN15: -1, moveCloseN15: -2 }).verdict).toBe('SAVED');
+      expect(gradeWait({ move60mN15: null, moveCloseN15: 1.2 }).verdict).toBe('COST');
     });
     it('no move at all → NO_MOVE error (never FLAT by default)', () => {
       expect(() => gradeWait({ move60mN15: null, moveCloseN15: null })).toThrow(expect.objectContaining({ code: 'NO_MOVE' }));
     });
   });
 
-  describe('promotionStatus: ready iff ≥5 sessions AND ≥20 graded AND net > 0 AND beats legacy (report only)', () => {
-    const rows = (sessions: number, graded: number, net: number, delta: number | null) => {
-      const out: PromotionRow[] = [];
-      for (let i = 0; i < graded; i++) {
-        out.push({ setup: 'RANGE' as const, ymd: `2026-12-0${1 + (i % sessions)}`, graded: true, netPnl: net / graded, deltaVsLegacy: delta === null ? null : delta / graded });
-      }
-      return out;
-    };
-    it('4 sessions / 30 graded → not ready', () => {
-      expect(promotionStatus(rows(4, 30, 4200, 500), cfg)[0]).toMatchObject({ setup: 'RANGE', sessions: 4, graded: 30, ready: false });
+  describe('positionOutcomes: one position counted once (charges once), not Σ overlapping rides', () => {
+    const row = (o: Partial<PositionGradeRow>): PositionGradeRow => ({
+      setup: 'RANGE',
+      positionKey: 'p1:C1:1',
+      action: 'HOLD',
+      refBarTs: T0,
+      refPrice: 100,
+      planExitTs: T0 + 4 * BAR_MS,
+      planPnl: 0,
+      qty: 10,
+      side: 'LONG',
+      valueFactor: 1,
+      legacyPnl: null,
+      ...o,
     });
-    it('5 sessions / 19 graded → not ready', () => {
-      expect(promotionStatus(rows(5, 19, 4200, 500), cfg)[0]).toMatchObject({ sessions: 5, graded: 19, ready: false });
+    it('HOLD → HOLD → EXIT: the plan outcome is the EXIT, measured from the first ref; legacy from the first ref', () => {
+      const out = positionOutcomes([
+        row({ refBarTs: T0, refPrice: 100, planExitTs: T0 + 4 * BAR_MS, planPnl: 380, legacyPnl: 150 }),
+        row({ refBarTs: T0 + BAR_MS, refPrice: 110, planExitTs: T0 + 4 * BAR_MS, planPnl: 280, legacyPnl: 50 }),
+        row({ action: 'EXIT', refBarTs: T0 + 2 * BAR_MS, refPrice: 130, planExitTs: T0 + 2 * BAR_MS, planPnl: -20, legacyPnl: -150 }),
+      ]);
+      expect(out).toEqual([{ setup: 'RANGE', positionKey: 'p1:C1:1', netPnl: -20 + (130 - 100) * 10, deltaVsLegacy: 280 - 150, decisions: 3 }]);
+    });
+    it('a ride that exits before the next look ends the position there; NO_LOOK rows are ignored', () => {
+      const out = positionOutcomes([
+        row({ action: 'NO_LOOK', refBarTs: T0 - BAR_MS, refPrice: 90, planPnl: 999 }),
+        row({ refBarTs: T0, refPrice: 100, planExitTs: T0 + BAR_MS, planPnl: -60 }),
+        row({ refBarTs: T0 + 3 * BAR_MS, refPrice: 80, planPnl: 500 }),
+      ]);
+      expect(out[0]).toMatchObject({ netPnl: -60, deltaVsLegacy: null, decisions: 2 });
+    });
+  });
+
+  describe('promotionStatus: ready iff ≥5 sessions AND ≥20 position-managing graded decisions AND net > 0 AND beats legacy', () => {
+    const input = (sessions: number, graded: number, net: number, delta: number | null, waits = 0): PromotionInput => ({
+      decisions: [
+        ...Array.from({ length: graded }, (_, i) => ({ setup: 'RANGE' as const, ymd: `2026-12-0${1 + (i % sessions)}`, counts: true })),
+        ...Array.from({ length: waits }, () => ({ setup: 'RANGE' as const, ymd: '2026-12-09', counts: false })),
+      ],
+      positions: [{ setup: 'RANGE', netPnl: net, deltaVsLegacy: delta }],
+    });
+    it('4 sessions / 30 graded → not ready', () => {
+      expect(promotionStatus(input(4, 30, 4200, 500), cfg)[0]).toMatchObject({ setup: 'RANGE', sessions: 4, graded: 30, ready: false });
+    });
+    it('5 sessions / 19 graded → not ready, and waits never make up the 20', () => {
+      expect(promotionStatus(input(5, 19, 4200, 500, 10), cfg)[0]).toMatchObject({ sessions: 5, graded: 19, waits: 10, ready: false });
     });
     it('5 / 20, net 4,200, beats legacy → ready', () => {
-      const [s] = promotionStatus(rows(5, 20, 4200, 500), cfg);
-      expect(s).toMatchObject({ setup: 'RANGE', sessions: 5, graded: 20, beatsLegacy: true, ready: true });
-      expect(s.netPnl).toBeCloseTo(4200, 6);
+      expect(promotionStatus(input(5, 20, 4200, 500), cfg)[0]).toMatchObject({ setup: 'RANGE', sessions: 5, graded: 20, netPnl: 4200, beatsLegacy: true, ready: true });
     });
     it('net ≤ 0, legacy not beaten, or no legacy comparison at all → not ready', () => {
-      expect(promotionStatus(rows(5, 20, -10, 500), cfg)[0].ready).toBe(false);
-      expect(promotionStatus(rows(5, 20, 4200, -1), cfg)[0]).toMatchObject({ beatsLegacy: false, ready: false });
-      expect(promotionStatus(rows(5, 20, 4200, null), cfg)[0]).toMatchObject({ beatsLegacy: false, ready: false });
+      expect(promotionStatus(input(5, 20, -10, 500), cfg)[0].ready).toBe(false);
+      expect(promotionStatus(input(5, 20, 4200, -1), cfg)[0]).toMatchObject({ beatsLegacy: false, ready: false });
+      expect(promotionStatus(input(5, 20, 4200, null), cfg)[0]).toMatchObject({ beatsLegacy: false, ready: false });
     });
-    it('ungraded rows count for nothing; setups are reported separately', () => {
-      const r = [...rows(5, 20, 4200, 500), { setup: 'TREND_PULLBACK' as const, ymd: '2026-12-01', graded: false, netPnl: 999, deltaVsLegacy: 999 }];
-      const out = promotionStatus(r, cfg);
+    it('setups are reported separately', () => {
+      const i = input(5, 20, 4200, 500);
+      i.decisions.push({ setup: 'TREND_PULLBACK', ymd: '2026-12-01', counts: false });
+      const out = promotionStatus(i, cfg);
       expect(out.map((s) => s.setup)).toEqual(['RANGE', 'TREND_PULLBACK']);
-      expect(out[1]).toMatchObject({ sessions: 0, graded: 0, netPnl: 0, ready: false });
+      expect(out[1]).toMatchObject({ sessions: 0, graded: 0, waits: 1, netPnl: 0, ready: false });
     });
   });
 });

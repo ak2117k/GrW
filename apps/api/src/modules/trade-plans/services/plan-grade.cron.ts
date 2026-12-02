@@ -6,17 +6,22 @@ import { reportOutput } from '../../../common/job-registry/output-count';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { BOOT_JOBS_DISABLED, bootJobsEnabled } from '../../../common/utils/boot-jobs';
 import { sendOpsAlert } from '../../../common/utils/ops-alert';
+import { analysisSession } from '../../exit-discipline/session-bars';
 import { GateBlockRepository } from '../../gate-grades/gate-block.repository';
 import { estimateCharges, segmentFor } from '../../trade-sentinel/charges';
 import {
+  FILL_CONVENTION,
   GRADE_BASIS,
   PlanGradeError,
+  WAIT_GRADE_BASIS,
   gradeInTrade,
   gradeWait,
+  positionOutcomes,
   promotionStatus,
   type ChargeFn,
   type LegacyOutcome,
-  type PromotionRow,
+  type PositionGradeRow,
+  type PromotionInput,
   type PromotionStatus,
 } from '../domain/plan-grade';
 import type { Bar15, PlanDecisionAction, SetupType, TradePlanRow } from '../domain/plan.types';
@@ -35,6 +40,8 @@ export type PlanGradeAlert = (key: string, text: string) => Promise<boolean>;
 
 /** Days re-tried each night (a wait row's M0 grade lands the night after; a late bar backfill is picked up). */
 export const CATCH_UP_DAYS = 5;
+/** Readiness reads shadow / paper grades of this many days back. */
+export const PROMOTION_LOOKBACK_DAYS = 60;
 const LEASE_TTL_MS = 30 * 60_000;
 const MIN = 60_000;
 const DAY_MS = 86_400_000;
@@ -79,7 +86,7 @@ interface M0Row {
   gradedAt: Date | null;
 }
 
-/** One row of a day's work. `ungraded` reasons are listed in the digest (never written as a grade). */
+/** One day's work. `ungraded` reasons are listed in the digest (never written as a grade). */
 export interface DayResult {
   ymd: string;
   graded: number;
@@ -108,12 +115,14 @@ interface DayCtx {
  * or refused, NO_LOOK included — gets a grade measured in rupees (domain/plan-grade): in a trade, the plan's decision
  * simulated on closed 15m analysis bars (TradePlanRepository.closed15mBars: dated NSE auction cut) net of charges vs
  * what the legacy path really did (the trade_trackers exit); out of a trade, the M0 gate_block_grades row of the
- * decision (SAVED / COST / FLAT). Then the paper → live readiness per setup (5 sessions AND 20 graded, net > 0,
- * beats legacy) goes to the owner in ONE Telegram digest. It never flips a flag.
+ * decision (SAVED / COST / FLAT). Then the paper → live readiness per setup — rupees per POSITION (each once), the 20
+ * counting only decisions that took or managed a position — goes to the owner in ONE Telegram digest. It never
+ * flips a flag.
  *
- * Data honesty: a decision whose bars / plan / position / M0 grade are missing is NOT written (never a 0): it stays
- * ungraded (graded_at NULL), is listed in the digest with its reason and re-tried for CATCH_UP_DAYS nights. A wait
- * row without an M0 row gets one recorded (GateBlockRepository.record) so the 23:58 M0 grader grades it next night.
+ * Data honesty: a decision whose bars (missing, truncated before the analysis close, or gappy) / plan / position /
+ * M0 grade are missing is NOT written (never a 0): it stays ungraded (graded_at NULL), is listed in the digest with
+ * its reason and re-tried for CATCH_UP_DAYS nights; older ungraded rows get their own STALE digest line. A wait row
+ * without an M0 row gets one recorded (GateBlockRepository.record) so the 23:58 M0 grader grades it next night.
  * Failures surface: every row is tried, then the run throws (job_runs FAILED) with the failures; job_runs
  * outputCount = rows graded. Idempotent: rows with graded_at are skipped. TRADE_PLANS=off → nothing runs at all.
  */
@@ -167,17 +176,24 @@ export class PlanGradeCron {
 
     let readiness: PromotionStatus[] = [];
     try {
-      readiness = promotionStatus(await this.promotionRows(), this.cfg);
+      readiness = promotionStatus(await this.promotionInput(now), this.cfg);
     } catch (e) {
       errors.push(`readiness: ${errText(e)}`);
     }
+    let stale: { n: number; oldest: Date | null } = { n: 0, oldest: null };
+    try {
+      stale = await this.staleUngraded(new Date(`${days[0]}T00:00:00+05:30`));
+    } catch (e) {
+      errors.push(`stale count: ${errText(e)}`);
+    }
     const ymd = days[days.length - 1];
     try {
-      await this.alert(`plan-grade:${ymd}`, digest(ymd, results, readiness, errors, this.cfg));
+      const sent = await this.alert(`plan-grade:${ymd}`, digest(ymd, results, readiness, stale, errors, this.cfg));
+      if (!sent) this.logger.warn(`[plan-grade] digest NOT sent for ${ymd} (Telegram unconfigured, cooled down or refused)`);
     } catch (e) {
       errors.push(`digest: ${errText(e)}`);
     }
-    this.logger.log(`[plan-grade] graded ${graded}, pending ${pending}, failures ${errors.length} (${days[0]}..${ymd})`);
+    this.logger.log(`[plan-grade] graded ${graded}, pending ${pending}, stale ${stale.n}, failures ${errors.length} (${days[0]}..${ymd})`);
     if (errors.length) throw new Error(`[plan-grade] ${errors.length} failure(s): ${errors.join(' | ').slice(0, 1500)}`);
     return { graded, pending };
   }
@@ -229,7 +245,6 @@ export class PlanGradeCron {
     const meta = obj(payload.meta);
     const warnings = Array.isArray(meta.warnings) ? (meta.warnings as unknown[]).map(String) : [];
     const base = {
-      ...GRADE_BASIS,
       status: 'GRADED',
       action: row.action,
       applied: row.applied,
@@ -270,15 +285,26 @@ export class PlanGradeCron {
       if (e instanceof PlanGradeError) return { kind: 'pending', reason: e.code };
       throw e;
     }
-    // Out of a trade the rupee P&L is 0 by construction; whether staying out (or going in) was right is the verdict.
-    const goingIn = (row.action === 'RE_ENTER' || row.action === 'ADD') && row.applied;
-    const rightCall = w.verdict === 'FLAT' ? null : goingIn ? w.verdict === 'COST' : w.verdict === 'SAVED';
-    return { kind: 'graded', grade: { ...base, kind: 'WAIT', ...w, rightCall, m0Source: m0.source, planPnl: 0, netPnl: 0, legacyPnl: null, deltaVsLegacy: null } };
+    // Graded as PROPOSED (applied or refused): a RE_ENTER proposed going in, so a move in its favour (COST of staying
+    // out) makes it the right call; a wait / stand-aside / flat look proposed staying out (SAVED = right).
+    const proposedIn = row.action === 'RE_ENTER';
+    const rightCall = w.verdict === 'FLAT' ? null : proposedIn ? w.verdict === 'COST' : w.verdict === 'SAVED';
+    return {
+      kind: 'graded',
+      grade: { ...WAIT_GRADE_BASIS, ...base, kind: 'WAIT', ...w, rightCall, m0Source: m0.source, planPnl: 0, netPnl: 0, legacyPnl: null, deltaVsLegacy: null },
+    };
   }
 
   private async gradeInTradeRow(row: PlanDecisionRow, plan: TradePlanRow, pos: Position, ctx: DayCtx, base: Record<string, unknown>): Promise<Outcome> {
     const ref = plan.body?.underlyingRef;
     if (!ref?.exchange || !ref?.token) return { kind: 'pending', reason: 'NO_UNDERLYING_REF' };
+    const closeOf = (exchange: string): number | null => {
+      const s = analysisSession(exchange, ctx.dayStart.getTime() + 12 * 3_600_000);
+      return s ? ctx.dayStart.getTime() + s.toMin * MIN : null;
+    };
+    const contractClose = closeOf(pos.exchange);
+    const underlyingClose = closeOf(ref.exchange);
+    if (contractClose === null || underlyingClose === null) return { kind: 'pending', reason: 'UNKNOWN_VENUE_SESSION' };
     const [contractBars, underlyingBars] = await Promise.all([this.barsOf(ctx, pos.exchange, pos.token), this.barsOf(ctx, ref.exchange, ref.token)]);
     if (!contractBars.length) return { kind: 'pending', reason: 'NO_CONTRACT_BARS' };
     if (!underlyingBars.length) return { kind: 'pending', reason: 'NO_UNDERLYING_BARS' };
@@ -306,6 +332,7 @@ export class PlanGradeCron {
           levels: levelsAt(events, row.at, plan),
           lotSize,
           planExitBarTs: nextPlanExit(ctx.all, row),
+          sessionClose: { contract: contractClose, underlying: underlyingClose },
         },
       );
     } catch (e) {
@@ -313,17 +340,24 @@ export class PlanGradeCron {
       if (e instanceof PlanGradeError && e.code !== 'NOT_15M') return { kind: 'pending', reason: e.code };
       throw e;
     }
+    const asIf = row.action === 'NO_LOOK' ? 'HOLD' : row.action;
     return {
       kind: 'graded',
       grade: {
+        ...GRADE_BASIS,
         ...base,
         kind: 'IN_TRADE',
-        asIf: row.action === 'NO_LOOK' ? 'HOLD' : row.action,
+        asIf,
         ...g,
+        fillConvention: FILL_CONVENTION,
+        // A HOLD rides the levels in force at the look; later looks' MOVE_SL / MOVE_TARGET are graded on their own rows.
+        ...(asIf === 'HOLD' ? { ignoresLaterManagement: true } : {}),
         netPnl: g.planPnl,
+        positionKey: pos.key,
         contract: { exchange: pos.exchange, token: pos.token, tradingsymbol: pos.tradingsymbol },
         qty: pos.qty,
         side,
+        valueFactor,
         trackerId,
         legacyRealisedPnl: realised,
       },
@@ -368,22 +402,50 @@ export class PlanGradeCron {
     return out;
   }
 
-  /** Every graded decision with its plan's setup (readiness input). */
-  private async promotionRows(): Promise<PromotionRow[]> {
+  /** Readiness input: shadow / paper graded decisions of the last PROMOTION_LOOKBACK_DAYS, with their plan's setup. */
+  private async promotionInput(now: Date): Promise<PromotionInput> {
+    const since = new Date(now.getTime() - PROMOTION_LOOKBACK_DAYS * DAY_MS);
     const rows = await this.prisma.$queryRaw<Array<Record<string, unknown>>>`
-      SELECT d."at", d."grade", p."setup" FROM "trade_plan_decisions" d
+      SELECT d."at", d."grade", p."setup", d."plan_id" FROM "trade_plan_decisions" d
       JOIN "trade_plans" p ON p."id" = d."plan_id"
-      WHERE d."graded_at" IS NOT NULL`;
-    return rows.map((r) => {
+      WHERE d."graded_at" IS NOT NULL AND d."mode" IN ('shadow', 'paper') AND d."at" >= ${since}`;
+    const decisions: PromotionInput['decisions'] = [];
+    const managed: PositionGradeRow[] = [];
+    for (const r of rows) {
       const g = obj(r.grade);
-      return {
-        setup: String(r.setup) as SetupType,
-        ymd: istYmdOf(r.at as Date),
-        graded: g.status === 'GRADED',
-        netPnl: num(g.netPnl) ?? 0,
-        deltaVsLegacy: num(g.deltaVsLegacy),
-      };
-    });
+      if (g.status !== 'GRADED') continue;
+      const setup = String(r.setup) as SetupType;
+      const action = String(g.action) as PlanDecisionAction;
+      const inTrade = g.kind === 'IN_TRADE' && action !== 'NO_LOOK';
+      const tookPosition = g.kind === 'WAIT' && action === 'RE_ENTER' && g.applied === true;
+      decisions.push({ setup, ymd: istYmdOf(r.at as Date), counts: inTrade || tookPosition });
+      const exit = obj(g.planExit);
+      if (g.kind === 'IN_TRADE' && typeof g.positionKey === 'string' && fin(num(g.refBarTs)) && fin(num(exit.ts))) {
+        managed.push({
+          setup,
+          positionKey: g.positionKey,
+          action,
+          refBarTs: num(g.refBarTs) as number,
+          refPrice: num(g.refPrice) ?? 0,
+          planExitTs: num(exit.ts) as number,
+          planPnl: num(g.planPnl) ?? 0,
+          qty: num(g.qty) ?? 0,
+          side: g.side === 'SHORT' ? 'SHORT' : 'LONG',
+          valueFactor: num(g.valueFactor) ?? 1,
+          legacyPnl: num(g.legacyPnl),
+        });
+      }
+    }
+    return { decisions, positions: positionOutcomes(managed) };
+  }
+
+  /** Decisions still ungraded from before the catch-up window (no longer retried). */
+  private async staleUngraded(before: Date): Promise<{ n: number; oldest: Date | null }> {
+    const rows = await this.prisma.$queryRaw<Array<Record<string, unknown>>>`
+      SELECT count(*)::int AS "n", min("at") AS "oldest" FROM "trade_plan_decisions"
+      WHERE "graded_at" IS NULL AND "at" < ${before}`;
+    const r = rows[0] ?? {};
+    return { n: num(r.n) ?? 0, oldest: (r.oldest as Date | null) ?? null };
   }
 
   private now(): Date {
@@ -401,6 +463,8 @@ function cached<T>(m: Map<string, Promise<T>>, key: string, f: () => Promise<T>)
 }
 
 interface Position {
+  /** planId:token:open ms of the oldest open leg. */
+  key: string;
   exchange: string;
   token: string;
   tradingsymbol: string;
@@ -418,6 +482,7 @@ function positionAt(legs: LegRow[], at: Date): Position | null {
   const first = open[0];
   const same = open.filter((l) => l.exchange === first.exchange && l.token === first.token);
   return {
+    key: `${first.planId}:${first.token}:${new Date(first.at).getTime()}`,
     exchange: first.exchange,
     token: first.token,
     tradingsymbol: first.tradingsymbol,
@@ -457,7 +522,14 @@ function nextPlanExit(all: PlanDecisionRow[], row: PlanDecisionRow): number | nu
 }
 
 /** The one owner Telegram of the night. Report only. */
-function digest(ymd: string, days: DayResult[], ready: PromotionStatus[], errors: string[], cfg: TradePlansConfig): string {
+function digest(
+  ymd: string,
+  days: DayResult[],
+  ready: PromotionStatus[],
+  stale: { n: number; oldest: Date | null },
+  errors: string[],
+  cfg: TradePlansConfig,
+): string {
   const written = days.flatMap((d) => d.written);
   const ungraded = days.flatMap((d) => d.ungraded);
   const inTrade = written.filter((g) => g.kind === 'IN_TRADE');
@@ -474,14 +546,17 @@ function digest(ymd: string, days: DayResult[], ready: PromotionStatus[], errors
   const lines = [
     `GrW plan grades — through ${ymd} (closed 15m bars, net of charges)`,
     `Graded ${written.length} · still ungraded ${ungraded.length}${reasons.size ? ` (${[...reasons].map(([r, n]) => `${r} ${n}`).join(', ')})` : ''}`,
-    `In a trade: ${inTrade.length} decision(s), plan ${rupees(sum(inTrade, 'planPnl'))}; vs legacy on ${compared.length}: Δ ${rupees(sum(compared, 'deltaVsLegacy'))}`,
+    ...(stale.n > 0
+      ? [`STALE: ${stale.n} decision(s) still ungraded past the ${CATCH_UP_DAYS}-day retry window (oldest ${stale.oldest ? istYmdOf(stale.oldest) : '?'}) — no longer retried`]
+      : []),
+    `Per decision in a trade: ${inTrade.length} graded; vs legacy on ${compared.length}: Δ ${rupees(sum(compared, 'deltaVsLegacy'))} (overlapping rides — readiness counts positions)`,
     `Waits / stand-asides / re-entries: ${waits.length} — SAVED ${count(waits, 'SAVED')} / COST ${count(waits, 'COST')} / FLAT ${count(waits, 'FLAT')}`,
     `CAP_INSIDE_NOISE (record-only): ${cap.length} graded — in trade Δ ${rupees(sum(capTrade, 'deltaVsLegacy'))} on ${capTrade.length}; waits SAVED ${count(capWaits, 'SAVED')} / COST ${count(capWaits, 'COST')}`,
-    `Paper → live readiness (needs ${cfg.promoteSessions} sessions AND ${cfg.promoteDecisions} graded, net > 0, beats legacy — and the owner's OK):`,
+    `Paper → live readiness, last ${PROMOTION_LOOKBACK_DAYS} days (needs ${cfg.promoteSessions} sessions AND ${cfg.promoteDecisions} graded position decisions, net > 0, beats legacy — and the owner's OK):`,
     ...(ready.length
       ? ready.map(
           (s) =>
-            `  ${s.setup}: ${s.sessions} session(s), ${s.graded} graded, net ${rupees(s.netPnl)}, Δ legacy ${s.deltaVsLegacy === null ? 'n/a' : rupees(s.deltaVsLegacy)} — ${s.ready ? 'READY (awaiting the owner)' : 'not ready'}`,
+            `  ${s.setup}: ${s.sessions} session(s), ${s.graded} graded (+${s.waits} waits/no-looks), ${s.positions} position(s), net ${rupees(s.netPnl)}, Δ legacy ${s.deltaVsLegacy === null ? 'n/a' : rupees(s.deltaVsLegacy)} — ${s.ready ? 'READY (awaiting the owner)' : 'not ready'}`,
         )
       : ['  no graded decisions yet']),
     ...(errors.length ? [`FAILURES ${errors.length}: ${errors.join(' | ').slice(0, 600)}`] : []),

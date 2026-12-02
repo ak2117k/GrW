@@ -8,32 +8,44 @@ import { BAR_MS, type Bar15, type PlanDecisionAction, type PlanDirection, type S
  * shadow question is "had the plan acted, what then"). 15m closed bars only, net of charges.
  *
  * In a trade (gradeInTrade): both paths are measured from the SAME reference — the contract's close on the 15m bar
- * the decider read (d.barTs) — so the entry charges and the original entry cancel in the delta:
+ * the decider read (d.barTs; an older bar is used and tagged staleRef when that bar is missing) — so the entry
+ * charges and the original entry cancel in the delta:
  *   plan   : EXIT / BOOK ALL exit at the reference; BOOK n books n lots there and the rest rides; HOLD / MOVE_* / ADD /
- *            NO_LOOK (as HOLD) ride the SL / nearest target in force on the UNDERLYING's 15m bars after the read bar
- *            (touch: LONG low ≤ SL / high ≥ target; SHORT mirrored; stop first when both touch one bar), exiting at
- *            that bar's contract close; else at the plan's own later exit (planExitBarTs); else at the venue close
- *            (the day's last analysis bar — the dated NSE auction cut comes from the bars' reader).
+ *            NO_LOOK (as HOLD) ride the SL / nearest target in force on the UNDERLYING's 15m bars after the read bar,
+ *            else the plan's own later exit (planExitBarTs), else the venue's analysis close (the last bar).
+ *            Fills (FILL_CONVENTION, the replay's): a stop whose underlying bar OPENS beyond it fills at the contract
+ *            open (GAP_OPEN); else at the bar's pessimistic contract price — low for long premium, high for short
+ *            (BAR_WORST). A target / plan exit / close fills at the contract close. Stop first when both touch a bar.
  *   legacy : what the trade really did — its exit price at its exit time; open through the day → marked at the last
  *            bar's close; already out before the decision → null (no comparison, never 0).
  *   deltaVsLegacy = planPnl − legacyPnl (positive = the plan would have made more).
- * Approximation (stated, not hidden): intrabar order is unknown on 15m bars, so a touched level exits at that bar's
- * contract close, not at the level.
+ * A truncated or gappy feed is BARS_INCOMPLETE (pending), never a CLOSE grade: with `sessionClose` given, the last
+ * contract and underlying bars must reach the venue's analysis close, and the ride window (the expected 15m buckets
+ * after the reference up to the close) may miss at most UNDERLYING_GAP_TOLERANCE / CONTRACT_GAP_TOLERANCE of them
+ * (illiquid options miss some buckets).
  *
  * Out of a trade (gradeWait): the M0 gate_block_grades row of the same decision (move in N15, signed in the refused
- * direction's favour) → SAVED (moved against: staying out saved money) / COST (moved in favour) / FLAT (inside
- * ±WAIT_FLAT_N15). The 60-minute move decides; the close move only when the 60-minute one is missing.
+ * direction's favour) → SAVED / COST / FLAT (inside ±WAIT_FLAT_N15). The 60-minute move decides; the close move only
+ * when the 60-minute one is missing.
  *
- * Promotion (promotionStatus): per setup, ready iff sessions ≥ promoteSessions (5) AND graded ≥ promoteDecisions
- * (20) AND net P&L > 0 AND it beats the legacy path (Σ delta > 0 over at least one comparison). It REPORTS only.
+ * Readiness (positionOutcomes + promotionStatus): rupees are counted per POSITION (each once, charges once), not as
+ * the sum of per-decision rides that overlap; the 20 counts decisions that took or managed a position (never a wait,
+ * stand-aside or NO_LOOK). ready iff sessions ≥ 5 AND graded ≥ 20 AND net > 0 AND beats legacy. It REPORTS only.
  */
 
-/** Carried by every stored grade. */
+/** Carried by every stored in-trade grade. */
 export const GRADE_BASIS = Object.freeze({ basis: '15m' as const, netOfCharges: true as const });
-/** |move| below this many N15 is FLAT (half a 15m noise unit: inside noise, neither saved nor cost). */
-export const WAIT_FLAT_N15 = 0.5;
+/** Carried by wait grades: M0's moves are 1m raw-store rows rolled to 15m analysis buckets by M0's grader. */
+export const WAIT_GRADE_BASIS = Object.freeze({ basis: '15m-from-1m' as const, netOfCharges: true as const });
+/** Stored on every in-trade grade: how exits were filled. */
+export const FILL_CONVENTION = 'replay: stop = contract open when the underlying gaps beyond it, else the bar worst (low long / high short premium); target, plan exit and close = contract close';
+/** |move| below this many N15 is FLAT (inside one 15m noise unit: neither saved nor cost). */
+export const WAIT_FLAT_N15 = 1.0;
+/** Share of the ride window's expected 15m buckets a line may miss and still be graded. */
+export const UNDERLYING_GAP_TOLERANCE = 0.1;
+export const CONTRACT_GAP_TOLERANCE = 0.25;
 
-export type PlanGradeErrorCode = 'NOT_15M' | 'NO_REF_BAR' | 'NO_LOT_SIZE' | 'NO_QTY' | 'NO_MOVE';
+export type PlanGradeErrorCode = 'NOT_15M' | 'NO_REF_BAR' | 'NO_LOT_SIZE' | 'NO_QTY' | 'NO_MOVE' | 'BARS_INCOMPLETE';
 
 /** Data that cannot be graded honestly (never turned into a 0). NOT_15M is a caller bug, not a data gap. */
 export class PlanGradeError extends Error {
@@ -85,9 +97,12 @@ export interface InTradeInputs {
   lotSize?: number | null;
   /** Open ts of the read bar of the plan's own later EXIT (same day), if any. */
   planExitBarTs?: number | null;
+  /** The venues' analysis-session close instants of the day (ms). Given → the feed must be complete to grade. */
+  sessionClose?: { contract: number; underlying: number } | null;
 }
 
 export type ExitWhy = 'DECISION' | 'STOP' | 'TARGET' | 'PLAN_EXIT' | 'CLOSE' | 'LEGACY_EXIT';
+export type ExitFill = 'REF_CLOSE' | 'GAP_OPEN' | 'BAR_WORST' | 'CLOSE' | 'ACTUAL';
 
 export interface InTradeGrade {
   planPnl: number;
@@ -95,8 +110,10 @@ export interface InTradeGrade {
   deltaVsLegacy: number | null;
   refPrice: number;
   refBarTs: number;
-  planExit: { price: number; ts: number; why: ExitWhy };
-  legacyExit: { price: number; ts: number; why: ExitWhy } | null;
+  /** The reference bar is older than the bar the decider read (that bar is missing from the contract's feed). */
+  staleRef: boolean;
+  planExit: { price: number; ts: number; why: ExitWhy; fill: ExitFill };
+  legacyExit: { price: number; ts: number; why: ExitWhy; fill: ExitFill } | null;
   /** Why there is no legacy comparison, when there is none. */
   legacyNote: string | null;
 }
@@ -116,6 +133,27 @@ export function assert15m(bars: readonly Bar15[], label: string): void {
   }
 }
 
+/** BARS_INCOMPLETE unless the line reaches the analysis close and misses ≤ tolerance of the ride window's buckets. */
+function assertComplete(bars: readonly Bar15[], fromTs: number, closeTs: number, tolerance: number, label: string): void {
+  const last = bars[bars.length - 1];
+  if (!last || last.ts + BAR_MS < closeTs) {
+    throw new PlanGradeError(
+      'BARS_INCOMPLETE',
+      `${label} feed ends ${last ? new Date(last.ts + BAR_MS).toISOString() : 'before the decision'}, before the analysis close ${new Date(closeTs).toISOString()}`,
+    );
+  }
+  const have = new Set(bars.map((b) => b.ts));
+  let expected = 0;
+  let missing = 0;
+  for (let t = fromTs + BAR_MS; t < closeTs; t += BAR_MS) {
+    expected++;
+    if (!have.has(t)) missing++;
+  }
+  if (missing > Math.floor(expected * tolerance)) {
+    throw new PlanGradeError('BARS_INCOMPLETE', `${label} misses ${missing} of ${expected} 15m buckets after the decision`);
+  }
+}
+
 /** The plan's decision, simulated on 15m bars against what the legacy path really did. */
 export function gradeInTrade(d: GradeDecision, i: InTradeInputs): InTradeGrade {
   assert15m(i.contractBars, 'contract');
@@ -123,9 +161,14 @@ export function gradeInTrade(d: GradeDecision, i: InTradeInputs): InTradeGrade {
   if (!(i.qty > 0)) throw new PlanGradeError('NO_QTY', `open qty ${i.qty}`);
   const ref = [...i.contractBars].reverse().find((b) => b.ts <= d.barTs);
   if (!ref) throw new PlanGradeError('NO_REF_BAR', `no contract bar at or before ${new Date(d.barTs).toISOString()}`);
+  if (i.sessionClose) {
+    assertComplete(i.contractBars, d.barTs, i.sessionClose.contract, CONTRACT_GAP_TOLERANCE, 'contract');
+    assertComplete(i.underlyingBars, d.barTs, i.sessionClose.underlying, UNDERLYING_GAP_TOLERANCE, 'underlying');
+  }
   const after = i.contractBars.filter((b) => b.ts > ref.ts);
   const last = after.length ? after[after.length - 1] : ref;
-  const sign = (i.side ?? 'LONG') === 'LONG' ? 1 : -1;
+  const side = i.side ?? 'LONG';
+  const sign = side === 'LONG' ? 1 : -1;
   const vf = fin(i.valueFactor) && i.valueFactor > 0 ? i.valueFactor : 1;
   const net = (exit: number, qty: number) => sign * (exit - ref.close) * qty * vf - i.charges({ entryPrice: ref.close, exitPrice: exit, qty });
 
@@ -134,10 +177,10 @@ export function gradeInTrade(d: GradeDecision, i: InTradeInputs): InTradeGrade {
   const lotSize = fin(i.lotSize) && i.lotSize > 0 ? i.lotSize : null;
 
   // ---- the plan's path ----
-  const atRef = { price: ref.close, ts: ref.ts, why: 'DECISION' as ExitWhy };
+  const atRef: InTradeGrade['planExit'] = { price: ref.close, ts: ref.ts, why: 'DECISION', fill: 'REF_CLOSE' };
   let planPnl: number;
   let planExit: InTradeGrade['planExit'];
-  const ride = () => rideLevels(d, i, ref, after, last, decision, action);
+  const ride = () => rideLevels(d, i, side, ref, after, last, decision, action);
   if (action === 'EXIT' || (action === 'BOOK' && decision.lots === 'ALL')) {
     planExit = atRef;
     planPnl = net(ref.close, i.qty);
@@ -167,11 +210,13 @@ export function gradeInTrade(d: GradeDecision, i: InTradeInputs): InTradeGrade {
   } else if (i.legacy.exitAt && i.legacy.exitAt.getTime() <= d.at.getTime()) {
     legacyNote = 'legacy was out before the decision';
   } else if (!i.legacy.exitAt || i.legacy.exitAt.getTime() >= last.ts + BAR_MS) {
-    legacyExit = { price: last.close, ts: last.ts, why: 'CLOSE' };
+    legacyExit = { price: last.close, ts: last.ts, why: 'CLOSE', fill: 'CLOSE' };
   } else {
     const t = i.legacy.exitAt.getTime();
     const inBar = [...i.contractBars].reverse().find((b) => b.ts <= t) ?? ref;
-    legacyExit = { price: fin(i.legacy.exitPrice) ? i.legacy.exitPrice : inBar.close, ts: inBar.ts, why: 'LEGACY_EXIT' };
+    legacyExit = fin(i.legacy.exitPrice)
+      ? { price: i.legacy.exitPrice, ts: inBar.ts, why: 'LEGACY_EXIT', fill: 'ACTUAL' }
+      : { price: inBar.close, ts: inBar.ts, why: 'LEGACY_EXIT', fill: 'CLOSE' };
   }
   if (legacyExit) legacyPnl = net(legacyExit.price, i.qty);
 
@@ -181,6 +226,7 @@ export function gradeInTrade(d: GradeDecision, i: InTradeInputs): InTradeGrade {
     deltaVsLegacy: legacyPnl === null ? null : round2(planPnl - legacyPnl),
     refPrice: ref.close,
     refBarTs: ref.ts,
+    staleRef: ref.ts !== d.barTs,
     planExit,
     legacyExit,
     legacyNote,
@@ -191,6 +237,7 @@ export function gradeInTrade(d: GradeDecision, i: InTradeInputs): InTradeGrade {
 function rideLevels(
   d: GradeDecision,
   i: InTradeInputs,
+  side: 'LONG' | 'SHORT',
   ref: Bar15,
   after: Bar15[],
   last: Bar15,
@@ -207,12 +254,16 @@ function rideLevels(
   for (const b of after) {
     const u = under.get(b.ts);
     if (u) {
-      if (fin(sl) && (long ? u.low <= sl : u.high >= sl)) return { price: b.close, ts: b.ts, why: 'STOP' };
-      if (target !== null && (long ? u.high >= target : u.low <= target)) return { price: b.close, ts: b.ts, why: 'TARGET' };
+      if (fin(sl) && (long ? u.low <= sl : u.high >= sl)) {
+        const gapped = long ? u.open <= sl : u.open >= sl;
+        if (gapped) return { price: b.open, ts: b.ts, why: 'STOP', fill: 'GAP_OPEN' };
+        return { price: side === 'LONG' ? b.low : b.high, ts: b.ts, why: 'STOP', fill: 'BAR_WORST' };
+      }
+      if (target !== null && (long ? u.high >= target : u.low <= target)) return { price: b.close, ts: b.ts, why: 'TARGET', fill: 'CLOSE' };
     }
-    if (fin(i.planExitBarTs) && b.ts >= i.planExitBarTs) return { price: b.close, ts: b.ts, why: 'PLAN_EXIT' };
+    if (fin(i.planExitBarTs) && b.ts >= i.planExitBarTs) return { price: b.close, ts: b.ts, why: 'PLAN_EXIT', fill: 'CLOSE' };
   }
-  return { price: last.close, ts: last.ts, why: 'CLOSE' };
+  return { price: last.close, ts: last.ts, why: 'CLOSE', fill: 'CLOSE' };
 }
 
 export type WaitVerdict = 'SAVED' | 'COST' | 'FLAT';
@@ -231,38 +282,99 @@ export function gradeWait(row: { move60mN15: number | null; moveCloseN15: number
   return { move60mN15: m60, moveCloseN15: mClose, verdict };
 }
 
-export interface PromotionRow {
+/** One graded in-trade decision, as positionOutcomes reads it. */
+export interface PositionGradeRow {
   setup: SetupType;
-  /** IST day of the decision. */
-  ymd: string;
-  graded: boolean;
+  /** planId:token:open-time of the position's oldest open leg. */
+  positionKey: string;
+  action: PlanDecisionAction;
+  refBarTs: number;
+  refPrice: number;
+  planExitTs: number;
+  planPnl: number;
+  qty: number;
+  side: 'LONG' | 'SHORT';
+  valueFactor: number;
+  legacyPnl: number | null;
+}
+
+export interface PositionOutcome {
+  setup: SetupType;
+  positionKey: string;
   netPnl: number;
   deltaVsLegacy: number | null;
+  /** Graded managing decisions on the position (NO_LOOK excluded). */
+  decisions: number;
+}
+
+/**
+ * One rupee outcome per position (charges once). The plan's chain of decisions on a position, oldest first (NO_LOOK
+ * dropped): the position ends at the first decision whose simulated exit falls at or before the next decision's
+ * read bar (the plan was out before the next look), else at the last decision. Its net = that decision's planPnl
+ * (charges once, from its reference) + the move from the FIRST reference to its reference. Legacy = the first
+ * decision's legacy outcome (measured from the same first reference).
+ */
+export function positionOutcomes(rows: readonly PositionGradeRow[]): PositionOutcome[] {
+  const by = new Map<string, PositionGradeRow[]>();
+  for (const r of rows) if (r.action !== 'NO_LOOK') by.set(r.positionKey, [...(by.get(r.positionKey) ?? []), r]);
+  const out: PositionOutcome[] = [];
+  for (const [positionKey, list] of [...by].sort(([a], [b]) => a.localeCompare(b))) {
+    const chain = [...list].sort((a, b) => a.refBarTs - b.refBarTs);
+    let end = chain[chain.length - 1];
+    for (let k = 0; k < chain.length - 1; k++) {
+      if (chain[k].planExitTs <= chain[k + 1].refBarTs) {
+        end = chain[k];
+        break;
+      }
+    }
+    const first = chain[0];
+    const sign = end.side === 'LONG' ? 1 : -1;
+    const netPnl = round2(end.planPnl + sign * (end.refPrice - first.refPrice) * end.qty * (end.valueFactor || 1));
+    out.push({
+      setup: first.setup,
+      positionKey,
+      netPnl,
+      deltaVsLegacy: fin(first.legacyPnl) ? round2(netPnl - first.legacyPnl) : null,
+      decisions: chain.length,
+    });
+  }
+  return out;
+}
+
+export interface PromotionInput {
+  /** Every graded decision; `counts` = it took or managed a position (never a wait / stand-aside / NO_LOOK). */
+  decisions: Array<{ setup: SetupType; ymd: string; counts: boolean }>;
+  positions: Array<{ setup: SetupType; netPnl: number; deltaVsLegacy: number | null }>;
 }
 
 export interface PromotionStatus {
   setup: SetupType;
   sessions: number;
   graded: number;
+  /** Graded decisions that do not count toward the 20 (waits / stand-asides / NO_LOOK), reported separately. */
+  waits: number;
+  /** Positions whose rupees make up netPnl (each counted once). */
+  positions: number;
   netPnl: number;
-  /** Σ delta vs legacy over the comparable graded decisions (null when none). */
+  /** Σ delta vs legacy over the comparable positions (null when none). */
   deltaVsLegacy: number | null;
   beatsLegacy: boolean;
   ready: boolean;
 }
 
 /** Paper → live readiness per setup (5 sessions or 20 graded decisions, whichever later). Never flips a flag. */
-export function promotionStatus(rows: readonly PromotionRow[], cfg: { promoteSessions: number; promoteDecisions: number }): PromotionStatus[] {
-  const by = new Map<SetupType, PromotionRow[]>();
-  for (const r of rows) by.set(r.setup, [...(by.get(r.setup) ?? []), r]);
-  return [...by.keys()].sort().map((setup) => {
-    const graded = (by.get(setup) ?? []).filter((r) => r.graded);
-    const sessions = new Set(graded.map((r) => r.ymd)).size;
-    const netPnl = round2(graded.reduce((s, r) => s + (fin(r.netPnl) ? r.netPnl : 0), 0));
-    const deltas = graded.map((r) => r.deltaVsLegacy).filter(fin);
+export function promotionStatus(input: PromotionInput, cfg: { promoteSessions: number; promoteDecisions: number }): PromotionStatus[] {
+  const setups = new Set<SetupType>([...input.decisions.map((d) => d.setup), ...input.positions.map((p) => p.setup)]);
+  return [...setups].sort().map((setup) => {
+    const mine = input.decisions.filter((d) => d.setup === setup);
+    const counted = mine.filter((d) => d.counts);
+    const sessions = new Set(counted.map((d) => d.ymd)).size;
+    const positions = input.positions.filter((p) => p.setup === setup);
+    const netPnl = round2(positions.reduce((s, p) => s + (fin(p.netPnl) ? p.netPnl : 0), 0));
+    const deltas = positions.map((p) => p.deltaVsLegacy).filter(fin);
     const delta = deltas.length ? round2(deltas.reduce((s, v) => s + v, 0)) : null;
     const beatsLegacy = delta !== null && delta > 0;
-    const ready = sessions >= cfg.promoteSessions && graded.length >= cfg.promoteDecisions && netPnl > 0 && beatsLegacy;
-    return { setup, sessions, graded: graded.length, netPnl, deltaVsLegacy: delta, beatsLegacy, ready };
+    const ready = sessions >= cfg.promoteSessions && counted.length >= cfg.promoteDecisions && netPnl > 0 && beatsLegacy;
+    return { setup, sessions, graded: counted.length, waits: mine.length - counted.length, positions: positions.length, netPnl, deltaVsLegacy: delta, beatsLegacy, ready };
   });
 }

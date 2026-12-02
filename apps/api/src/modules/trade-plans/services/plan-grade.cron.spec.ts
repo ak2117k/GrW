@@ -1,14 +1,22 @@
+import { Logger } from '@nestjs/common';
 import { runInOutputScope, type RunScope } from '../../../common/job-registry/output-count';
+import { analysisSession } from '../../exit-discipline/session-bars';
 import { BAR_MS, type Bar15, type TradePlanRow } from '../domain/plan.types';
 import type { PlanDecisionRow, PlanEventRow } from '../repositories/trade-plan.repository';
 import { parseTradePlansConfig } from '../trade-plans.config';
-import { PLAN_GRADE_CRON, PLAN_GRADE_JOB, PlanGradeCron } from './plan-grade.cron';
+import { CATCH_UP_DAYS, PLAN_GRADE_CRON, PLAN_GRADE_JOB, PROMOTION_LOOKBACK_DAYS, PlanGradeCron } from './plan-grade.cron';
 
 // Decision day 2026-12-01 (Tue). 09:15 IST = 03:45 UTC.
 const YMD = '2026-12-01';
 const T0 = Date.UTC(2026, 11, 1, 3, 45);
 const AFTER = new Date(Date.UTC(2026, 11, 1, 18, 40)); // 00:10 IST on 12-02
 const bar = (i: number, close: number, o: Partial<Bar15> = {}): Bar15 => ({ ts: T0 + i * BAR_MS, open: close, high: close, low: close, close, ...o });
+/** Buckets from 09:15 to the venue's (dated) analysis close. */
+const BUCKETS = (() => {
+  const s = analysisSession('NFO', T0)!;
+  return Math.ceil(((s.toMin - s.fromMin) * 60_000) / BAR_MS);
+})();
+const fullDay = (head: number[], rest: number): Bar15[] => Array.from({ length: BUCKETS }, (_, i) => bar(i, i < head.length ? head[i] : rest));
 
 const plan = (o: Partial<TradePlanRow> = {}): TradePlanRow =>
   ({
@@ -72,13 +80,22 @@ interface M0 {
   graded_at: Date | null;
 }
 
-function harness(opts: { rows: PlanDecisionRow[]; m0?: M0[]; mode?: 'off' | 'shadow' | 'on'; now?: Date; bars?: Record<string, Bar15[]>; setGradeFails?: string }) {
+function harness(opts: {
+  rows: PlanDecisionRow[];
+  m0?: M0[];
+  mode?: 'off' | 'shadow' | 'on';
+  now?: Date;
+  bars?: Record<string, Bar15[]>;
+  setGradeFails?: string;
+  stale?: { n: number; oldest: Date | null };
+  alertResult?: boolean;
+}) {
   const rows = opts.rows;
   const grades = new Map<string, Record<string, unknown>>();
   const m0 = opts.m0 ?? [];
   const bars = opts.bars ?? {
-    'NFO:C1': [bar(0, 120), bar(1, 130), bar(2, 145), bar(3, 160), bar(4, 150)],
-    'NSE:26000': [bar(0, 24000), bar(1, 24040), bar(2, 24080), bar(3, 24120), bar(4, 24100)],
+    'NFO:C1': fullDay([120, 130, 145, 160], 150),
+    'NSE:26000': fullDay([24000, 24040, 24080, 24120], 24100),
   };
   const repo = {
     decisionsOn: jest.fn(async (ymd: string) => (ymd === YMD ? rows.map((r) => ({ ...r })) : [])),
@@ -96,11 +113,14 @@ function harness(opts: { rows: PlanDecisionRow[]; m0?: M0[]; mode?: 'off' | 'sha
   const legs = [
     { id: 'l1', planId: 'p1', kind: 'ENTRY', mode: 'LIVE', trackerId: 't1', exchange: 'NFO', token: 'C1', tradingsymbol: 'NIFTY02DEC2624000CE', lots: 1, qty: 75, price: 110, underlyingPrice: 23990, at: new Date(T0 - 600_000), closedAt: null },
   ];
-  const queryRaw = jest.fn(async (strings: TemplateStringsArray) => {
+  const sqls: Array<{ sql: string; values: unknown[] }> = [];
+  const queryRaw = jest.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
     const sql = strings.join('?');
+    sqls.push({ sql, values });
     if (sql.includes('gate_block_grades')) return m0;
-    if (sql.includes('trade_plans')) {
-      return rows.filter((r) => r.gradedAt).map((r) => ({ at: r.at, grade: r.grade, setup: 'RANGE' }));
+    if (sql.includes('count(')) return [{ n: opts.stale?.n ?? 0, oldest: opts.stale?.oldest ?? null }];
+    if (sql.includes('JOIN "trade_plans"')) {
+      return rows.filter((r) => r.gradedAt).map((r) => ({ at: r.at, grade: r.grade, setup: 'RANGE', plan_id: r.planId }));
     }
     throw new Error(`unexpected SQL ${sql}`);
   });
@@ -110,27 +130,35 @@ function harness(opts: { rows: PlanDecisionRow[]; m0?: M0[]; mode?: 'off' | 'sha
     tradeTracker: { findUnique: jest.fn(async () => ({ id: 't1', exitTime: new Date(T0 + 4 * BAR_MS), exitPrice: 160, pnl: 3750, status: 'CLOSED' })) },
   };
   const gateBlocks = { record: jest.fn(async () => undefined) };
-  const alert = jest.fn(async () => true);
+  const alert = jest.fn(async () => opts.alertResult ?? true);
   const cfg = parseTradePlansConfig({ TRADE_PLANS: opts.mode ?? 'shadow' });
   const cron = new PlanGradeCron(repo as never, prisma as never, cfg, gateBlocks as never, null, () => opts.now ?? AFTER, alert);
-  return { cron, repo, prisma, gateBlocks, alert, grades, rows };
+  return { cron, repo, prisma, gateBlocks, alert, grades, rows, sqls };
 }
 
 describe('PlanGradeCron (Task 25): nightly grade of every plan decision, shadow vs legacy, promotion readiness', () => {
   beforeEach(() => {
     delete process.env.BOOT_JOBS;
   });
+  afterEach(() => jest.restoreAllMocks());
 
   it('runs at 00:10 IST Tue–Sat (after M0 23:58), under a NAME', () => {
     expect(PLAN_GRADE_CRON).toBe('10 0 * * 2-6');
     expect(PLAN_GRADE_JOB).toBe('plan-grade');
   });
 
-  it('WAIT_FOR graded from the M0 row move_60m_n15 1.4 → COST, with the 15m / net-of-charges basis', async () => {
+  it("WAIT_FOR graded from the M0 row move_60m_n15 1.4 → COST, basis '15m-from-1m' (M0 rolls 1m rows to 15m)", async () => {
     const w = decision({ id: 'w1', action: 'WAIT_FOR' });
     const h = harness({ rows: [w], m0: [{ ref_id: 'w1', source: 'plan.wait', move_60m_n15: 1.4, move_close_n15: 0.3, graded_at: new Date() }] });
     expect(await h.cron.gradeDay(YMD)).toEqual({ graded: 1, pending: 0 });
-    expect(h.grades.get('w1')).toMatchObject({ status: 'GRADED', kind: 'WAIT', verdict: 'COST', move60mN15: 1.4, basis: '15m', netOfCharges: true, m0Source: 'plan.wait' });
+    expect(h.grades.get('w1')).toMatchObject({ status: 'GRADED', kind: 'WAIT', verdict: 'COST', rightCall: false, move60mN15: 1.4, basis: '15m-from-1m', netOfCharges: true, m0Source: 'plan.wait' });
+  });
+
+  it('a refused RE_ENTER is graded as proposed: COST (moved in favour) → the proposal was the right call', async () => {
+    const r = decision({ id: 'r9', action: 'RE_ENTER', applied: false });
+    const h = harness({ rows: [r], m0: [{ ref_id: 'r9', source: 'plan.grade.re_enter', move_60m_n15: 2, move_close_n15: 2, graded_at: new Date() }] });
+    await h.cron.gradeDay(YMD);
+    expect(h.grades.get('r9')).toMatchObject({ verdict: 'COST', rightCall: true, applied: false });
   });
 
   it('M0 row not graded → pending, no grade written', async () => {
@@ -148,21 +176,38 @@ describe('PlanGradeCron (Task 25): nightly grade of every plan decision, shadow 
     expect(h.repo.setGrade).not.toHaveBeenCalled();
   });
 
-  it('in-trade EXIT graded vs the tracker (legacy held to 160, qty 75) — delta ≈ −3,000; CAP_INSIDE_NOISE carried', async () => {
+  it('in-trade EXIT graded vs the tracker (legacy exit 160, qty 75) — delta ≈ −3,000; CAP_INSIDE_NOISE + fill convention carried', async () => {
     const e = decision({ id: 'e1', action: 'EXIT', warnings: ['CAP_INSIDE_NOISE'] });
     const h = harness({ rows: [e] });
     expect(await h.cron.gradeDay(YMD)).toEqual({ graded: 1, pending: 0 });
     const g = h.grades.get('e1')!;
-    expect(g).toMatchObject({ status: 'GRADED', kind: 'IN_TRADE', basis: '15m', netOfCharges: true, capInsideNoise: true, qty: 75, trackerId: 't1' });
+    expect(g).toMatchObject({ status: 'GRADED', kind: 'IN_TRADE', basis: '15m', netOfCharges: true, capInsideNoise: true, qty: 75, trackerId: 't1', staleRef: false, positionKey: `p1:C1:${T0 - 600_000}` });
+    expect(String(g.fillConvention)).toMatch(/gap/);
     expect(Math.abs((g.deltaVsLegacy as number) + 3000)).toBeLessThan(60);
-    expect(g.netPnl).toBe(g.planPnl);
+    expect(g.ignoresLaterManagement).toBeUndefined();
+  });
+
+  it('a HOLD grade is marked ignoresLaterManagement (it rides the levels in force, not later looks)', async () => {
+    const h = harness({ rows: [decision({ id: 'h1', action: 'HOLD' })] });
+    await h.cron.gradeDay(YMD);
+    expect(h.grades.get('h1')).toMatchObject({ kind: 'IN_TRADE', ignoresLaterManagement: true });
   });
 
   it('bars missing → stays UNGRADED (pending, never graded as 0)', async () => {
-    const e = decision({ id: 'e2', action: 'HOLD' });
-    const h = harness({ rows: [e], bars: {} });
+    const h = harness({ rows: [decision({ id: 'e2', action: 'HOLD' })], bars: {} });
     expect(await h.cron.gradeDay(YMD)).toEqual({ graded: 0, pending: 1 });
     expect(h.repo.setGrade).not.toHaveBeenCalled();
+  });
+
+  it('a truncated feed (contract stops before the analysis close) → pending BARS_INCOMPLETE, not a CLOSE grade', async () => {
+    const h = harness({
+      rows: [decision({ id: 'tr', action: 'HOLD' })],
+      bars: { 'NFO:C1': fullDay([120, 130], 150).slice(0, 6), 'NSE:26000': fullDay([24000], 24050) },
+    });
+    expect(await h.cron.gradeDay(YMD)).toEqual({ graded: 0, pending: 1 });
+    expect(h.repo.setGrade).not.toHaveBeenCalled();
+    await h.cron.run(AFTER);
+    expect((h.alert.mock.calls[0] as unknown as [string, string])[1]).toMatch(/BARS_INCOMPLETE 1/);
   });
 
   it('gradeDay twice → second run grades 0', async () => {
@@ -182,25 +227,48 @@ describe('PlanGradeCron (Task 25): nightly grade of every plan decision, shadow 
   });
 
   it('a failure is not swallowed: the other rows are graded, then gradeDay throws', async () => {
-    const h = harness({
-      rows: [decision({ id: 'bad', action: 'EXIT' }), decision({ id: 'good', action: 'EXIT' })],
-      setGradeFails: 'bad',
-    });
+    const h = harness({ rows: [decision({ id: 'bad', action: 'EXIT' }), decision({ id: 'good', action: 'EXIT' })], setGradeFails: 'bad' });
     await expect(h.cron.gradeDay(YMD)).rejects.toThrow(/bad.*db down/);
     expect(h.grades.has('good')).toBe(true);
   });
 
-  it('nightly: grades, reports outputCount, sends ONE owner digest with readiness (report only)', async () => {
-    const h = harness({ rows: [decision({ id: 'n1', action: 'EXIT' })] });
+  it('nightly: grades, reports outputCount, sends ONE owner digest with per-position readiness (report only)', async () => {
+    const h = harness({
+      rows: [decision({ id: 'n1', action: 'HOLD' }), decision({ id: 'n2', action: 'EXIT', barTs: T0 + BAR_MS, at: new Date(T0 + 2 * BAR_MS + 20_000) }), decision({ id: 'n3', action: 'WAIT_FOR' })],
+      m0: [{ ref_id: 'n3', source: 'plan.wait', move_60m_n15: 0.2, move_close_n15: 0.1, graded_at: new Date() }],
+    });
     const scope: RunScope = {};
     await runInOutputScope(scope, () => h.cron.nightly());
-    expect(scope.outputCount).toBe(1);
+    expect(scope.outputCount).toBe(3);
     expect(h.alert).toHaveBeenCalledTimes(1);
     const [key, text] = h.alert.mock.calls[0] as unknown as [string, string];
     expect(key).toBe(`plan-grade:${YMD}`);
-    expect(text).toMatch(/RANGE: 1 session/);
+    // HOLD then EXIT on one position: counted once — exit at 130 from the first ref 120 on 75, charges once.
+    expect(text).toMatch(/RANGE: 1 session\(s\), 2 graded \(\+1 waits\/no-looks\), 1 position\(s\), net ₹[67][0-9]{2},/);
     expect(text).toMatch(/not ready/);
     expect(text).toMatch(/no flag changed/i);
+  });
+
+  it('readiness reads only shadow/paper rows of the last PROMOTION_LOOKBACK_DAYS', async () => {
+    const h = harness({ rows: [decision({ id: 'q', action: 'EXIT' })] });
+    await h.cron.run(AFTER);
+    const q = h.sqls.find((s) => s.sql.includes('JOIN "trade_plans"'))!;
+    expect(q.sql).toMatch(/"mode" IN \('shadow', 'paper'\)/);
+    expect(q.values).toContainEqual(new Date(AFTER.getTime() - PROMOTION_LOOKBACK_DAYS * 86_400_000));
+  });
+
+  it('stale ungraded rows (older than the catch-up window) get their own digest line', async () => {
+    const h = harness({ rows: [], stale: { n: 4, oldest: new Date('2026-11-20T05:00:00Z') } });
+    await h.cron.run(AFTER);
+    const [, text] = h.alert.mock.calls[0] as unknown as [string, string];
+    expect(text).toMatch(new RegExp(`STALE: 4 decision\\(s\\) still ungraded past the ${CATCH_UP_DAYS}-day retry window \\(oldest 2026-11-20\\)`));
+  });
+
+  it('a digest Telegram that is not sent is logged as a warning', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const h = harness({ rows: [], alertResult: false });
+    await h.cron.run(AFTER);
+    expect(warn.mock.calls.some(([m]) => /digest NOT sent/.test(String(m)))).toBe(true);
   });
 
   it('nightly surfaces a failure (throws → job_runs FAILED) after the digest', async () => {

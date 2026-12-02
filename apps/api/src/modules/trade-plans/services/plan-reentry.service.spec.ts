@@ -445,6 +445,18 @@ describe('PlanReentryService.reenter', () => {
     expect(paper.sessions.withOwnerSession).not.toHaveBeenCalled();
   });
 
+  it('a failed PAPER re-entry leg goes back to WATCHING with {status}, never `to` (a failed entry is not an exit)', async () => {
+    const r = rig();
+    r.repo.addLeg.mockRejectedValueOnce(new Error('db down'));
+    const out = await r.svc.reenter('p1', NOW, 'WAIT_MET');
+    expect(out.detail).toMatch(/^PAPER_LEG_FAILED/);
+    expect(r.state.plan.status).toBe('WATCHING');
+    const failed = statusEvents(r).filter((e) => e.payload.cause === 'REENTRY_PAPER_LEG_FAILED');
+    expect(failed).toHaveLength(1);
+    expect(failed[0].payload).toMatchObject({ from: 'IN_TRADE', status: 'WATCHING' });
+    expect(failed[0].payload).not.toHaveProperty('to');
+  });
+
   it('item 6: a refused re-entry is NOT an exit — the revert STATUS events carry status WATCHING, never `to`', async () => {
     // ENTRY_PENDING → WATCHING revert
     const r = rig({ facts: { reentriesToday: 6 } });

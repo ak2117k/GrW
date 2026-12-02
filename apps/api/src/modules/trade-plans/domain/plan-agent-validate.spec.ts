@@ -240,6 +240,12 @@ describe('validatePlanDecision', () => {
     expect(validatePlanDecision(r({ action: 'BOOK', lots: 3 }), ctx(plan({ lotsOpen: 2 })))).toEqual(['BOOK_PARTIAL_NEEDS_LOTS']);
   });
 
+  it('B2: HOLD is legal in WATCHING and STOOD_ASIDE; not in ENTRY_PENDING', () => {
+    expect(validatePlanDecision(r({ action: 'HOLD' }), ctx(plan({ status: 'WATCHING' })))).toEqual([]);
+    expect(validatePlanDecision(r({ action: 'HOLD' }), ctx(plan({ status: 'STOOD_ASIDE' })))).toEqual([]);
+    expect(validatePlanDecision(r({ action: 'HOLD' }), ctx(plan({ status: 'ENTRY_PENDING' })))).toEqual(['WRONG_STATUS']);
+  });
+
   it('RE_ENTER on IN_TRADE → WRONG_STATUS; EXIT on WATCHING → WRONG_STATUS', () => {
     expect(validatePlanDecision(r({ action: 'RE_ENTER' }), ctx(plan()))).toEqual(['WRONG_STATUS']);
     expect(validatePlanDecision(r({ action: 'EXIT' }), ctx(plan({ status: 'WATCHING' })))).toEqual(['WRONG_STATUS']);

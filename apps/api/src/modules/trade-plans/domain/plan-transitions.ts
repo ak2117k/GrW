@@ -32,7 +32,7 @@ import {
  *                                  ADD leg's fill or reject (callers MUST resolve every refusal too, e.g. ADD_PATH_OFF).
  *   WAIT_FOR                     → body.waitFor + WAIT_FOR (WAIT_CANCELLED with the reason first when one is replaced)
  *   STAND_ASIDE                  → STOOD_ASIDE, body.standAside + STAND_ASIDE (an active wait is cancelled)
- *   HOLD                         → no patch but lastLookAt
+ *   HOLD (IN_TRADE / WATCHING / STOOD_ASIDE) → no patch but lastLookAt
  * Every decision stamps lastLookAt; every status change also writes a STATUS event. DONE / CANCELLED are final.
  */
 
@@ -83,7 +83,9 @@ export function pendingAddOf(plan: TradePlanRow): PendingAdd | null {
 
 const NOTHING = (): TransitionResult => ({ patch: {}, events: [], effects: [{ kind: 'NONE' }] });
 const fin = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
-const IN_TRADE_ACTIONS: readonly PlanAction[] = ['HOLD', 'MOVE_SL', 'MOVE_TARGET', 'ADD', 'BOOK', 'EXIT'];
+const IN_TRADE_ACTIONS: readonly PlanAction[] = ['MOVE_SL', 'MOVE_TARGET', 'ADD', 'BOOK', 'EXIT'];
+/** HOLD is legal with a position and while watching / standing aside (B2); never with an order in flight. */
+const HOLD_STATUSES: readonly PlanStatus[] = ['IN_TRADE', 'WATCHING', 'STOOD_ASIDE'];
 
 export function isTerminal(status: PlanStatus): boolean {
   return (TERMINAL_PLAN_STATUSES as readonly string[]).includes(status);
@@ -98,6 +100,7 @@ export function transitionProblems(plan: TradePlanRow, d: PlanDecision): Transit
   const out = new Set<TransitionProblem>();
   const s = plan.status;
   if (IN_TRADE_ACTIONS.includes(d.action) && s !== 'IN_TRADE') out.add('WRONG_STATUS');
+  if (d.action === 'HOLD' && !HOLD_STATUSES.includes(s)) out.add('WRONG_STATUS');
   if (d.action === 'RE_ENTER' && s !== 'WATCHING') out.add('WRONG_STATUS');
   // Standing aside with a position or an order in flight would orphan it from the bar-close looks.
   if (d.action === 'STAND_ASIDE' && (s === 'IN_TRADE' || s === 'ENTRY_PENDING')) out.add('WRONG_STATUS');

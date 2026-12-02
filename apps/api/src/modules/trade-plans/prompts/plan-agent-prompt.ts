@@ -2,7 +2,7 @@ import { PLAN_REPLY_SCHEMA, PLAN_REPORT_MAX_CHARS } from '../domain/plan-agent-s
 import type { TradePlansConfig } from '../trade-plans.config';
 
 /** Bump whenever the wording changes; stored with every decision so grades compare like with like. */
-export const PLAN_PROMPT_VERSION = 'trade-plan/3';
+export const PLAN_PROMPT_VERSION = 'trade-plan/4';
 
 /**
  * The plan agent's static system prompt (spec 2026-11-30 §6.3): one trader who owns one plan. Identical for every look of
@@ -26,7 +26,8 @@ export function planAgentSystemPrompt(cfg: Pick<TradePlansConfig, 'maxLots' | 'r
     '',
     'YOUR DECISIONS (exactly one per look)',
     '- In a trade (IN_TRADE): HOLD, MOVE_SL (underlyingSl), MOVE_TARGET (underlyingTargets), ADD (1 lot), BOOK (lots or "ALL"), EXIT.',
-    '- Watching for a re-entry (WATCHING): RE_ENTER.',
+    '- Watching for a re-entry (WATCHING): RE_ENTER or HOLD (keep watching, nothing changes).',
+    '- Standing aside (STOOD_ASIDE): HOLD (stay aside, nothing changes).',
     '- Any status: WAIT_FOR <condition> then RE_ENTER | ADD | EXIT | LOOK, with expiresInBars; STAND_ASIDE until <condition> or for untilMin minutes.',
     '- Conditions (code checks them on each closed 15m bar): CLOSE_ABOVE / CLOSE_BELOW {level, closes 1|2}; RETEST_HOLD {side ABOVE|BELOW, level, withinBars}; CLOSE_IN_ZONE {low, high}. No timeframe field: every condition is on closed 15m bars.',
     '- Every decision has a reason, evidence lines (the bars, levels and numbers you used) and barTs = the open time of the closed 15m bar the packet showed you. A reply on an older bar is stale and is thrown away.',

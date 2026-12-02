@@ -1,5 +1,5 @@
 import { ownerBlocks } from './owner-rules';
-import type { PlanAction, PlanReply, TradePlanRow } from './plan.types';
+import type { PlanAction, PlanReply, PlanStatus, TradePlanRow } from './plan.types';
 import { parseWaitCondition } from './wait-for';
 
 /**
@@ -12,7 +12,8 @@ import { parseWaitCondition } from './wait-for';
  *
  * Problems (codes, in a fixed order):
  *   STALE_BAR               decision.barTs is not the bar the packet showed
- *   WRONG_STATUS            HOLD/MOVE_SL/MOVE_TARGET/ADD/BOOK/EXIT only when IN_TRADE; RE_ENTER only when WATCHING;
+ *   WRONG_STATUS            MOVE_SL/MOVE_TARGET/ADD/BOOK/EXIT only when IN_TRADE; HOLD when IN_TRADE, WATCHING or
+ *                           STOOD_ASIDE (never ENTRY_PENDING); RE_ENTER only when WATCHING;
  *                           a WAIT_FOR whose `then` is ADD/EXIT needs IN_TRADE, `then` RE_ENTER needs WATCHING
  *   NO_PRICE                MOVE_SL / MOVE_TARGET with no finite last close to check the side against
  *   NO_CURRENT_SL           MOVE_SL on an IN_TRADE plan whose current SL is unknown (cannot prove it is not a loosen)
@@ -82,7 +83,9 @@ export interface PlanValidateContext {
   capDistanceUnderlying: number | null;
 }
 
-const IN_TRADE_ACTIONS: readonly PlanAction[] = ['HOLD', 'MOVE_SL', 'MOVE_TARGET', 'ADD', 'BOOK', 'EXIT'];
+const IN_TRADE_ACTIONS: readonly PlanAction[] = ['MOVE_SL', 'MOVE_TARGET', 'ADD', 'BOOK', 'EXIT'];
+/** HOLD is legal with a position and while watching / standing aside (B2); never with an order in flight. */
+const HOLD_STATUSES: readonly PlanStatus[] = ['IN_TRADE', 'WATCHING', 'STOOD_ASIDE'];
 const REPLACES_WAIT: readonly PlanAction[] = ['WAIT_FOR', 'STAND_ASIDE', 'RE_ENTER'];
 const fin = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 
@@ -122,6 +125,7 @@ export function validatePlanDecision(r: PlanReply, ctx: PlanValidateContext): Pl
   if (d.barTs !== ctx.barTs) out.add('STALE_BAR');
 
   if (IN_TRADE_ACTIONS.includes(d.action) && plan.status !== 'IN_TRADE') out.add('WRONG_STATUS');
+  if (d.action === 'HOLD' && !HOLD_STATUSES.includes(plan.status)) out.add('WRONG_STATUS');
   if (d.action === 'RE_ENTER' && plan.status !== 'WATCHING') out.add('WRONG_STATUS');
   if (d.action === 'WAIT_FOR') {
     if ((d.then === 'ADD' || d.then === 'EXIT') && plan.status !== 'IN_TRADE') out.add('WRONG_STATUS');

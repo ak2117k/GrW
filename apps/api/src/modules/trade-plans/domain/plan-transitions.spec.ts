@@ -267,6 +267,16 @@ describe('transitionProblems — checks the store re-runs on every version', () 
     ).toContain('WRONG_STATUS');
   });
 
+  it('B2: HOLD is legal in WATCHING and STOOD_ASIDE (no patch beyond lastLookAt), still WRONG_STATUS in ENTRY_PENDING', () => {
+    for (const status of ['WATCHING', 'STOOD_ASIDE'] as const) {
+      expect(transitionProblems(plan({ status }), dec({ action: 'HOLD' }))).toEqual([]);
+      const r = applyDecision(plan({ status }), dec({ action: 'HOLD' }), ctx());
+      expect(r.patch).toEqual({ lastLookAt: NOW });
+      expect(r.events).toEqual([]);
+    }
+    expect(transitionProblems(plan({ status: 'ENTRY_PENDING' }), dec({ action: 'HOLD' }))).toContain('WRONG_STATUS');
+  });
+
   it('a numeric BOOK needs > 1 open lot and no more than are open', () => {
     expect(transitionProblems(plan({ lotsOpen: 1 }), dec({ action: 'BOOK', lots: 1 }))).toContain('BOOK_PARTIAL_NEEDS_LOTS');
     expect(transitionProblems(plan({ lotsOpen: 2 }), dec({ action: 'BOOK', lots: 3 }))).toContain('BOOK_PARTIAL_NEEDS_LOTS');

@@ -10,7 +10,7 @@ describe('planAgentSystemPrompt', () => {
   });
 
   it('prompt contains PLAN_PROMPT_VERSION', () => {
-    expect(PLAN_PROMPT_VERSION).toBe('trade-plan/3');
+    expect(PLAN_PROMPT_VERSION).toBe('trade-plan/4');
     expect(p).toContain(PLAN_PROMPT_VERSION);
   });
 
@@ -32,6 +32,8 @@ describe('planAgentSystemPrompt', () => {
     expect(p).toMatch(/TREND_PULLBACK/);
     expect(p).toMatch(/only the gate says yes/);
     expect(p).toMatch(/Asking is not getting/);
+    expect(p).toMatch(/WATCHING\): RE_ENTER or HOLD/);
+    expect(p).toMatch(/STOOD_ASIDE\): HOLD/);
   });
 
   it('expiry-day finding 2026-12-01: a ₹ cap whose distance is within one N15 means the stop is inside the noise', () => {

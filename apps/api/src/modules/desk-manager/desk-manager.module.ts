@@ -9,6 +9,7 @@ import { ExitAuthorityModule } from '../exit-authority/exit-authority.module';
 import { SUPREME_CONFIRM } from '../exit-authority/exit-authority.tokens';
 import { NewsDeskProvider } from '../news-engine/desk/news-desk.provider';
 import { NewsEngineModule } from '../news-engine/news-engine.module';
+import { OpsManagerModule } from '../ops-manager/ops-manager.module';
 import { SentinelExecutorModule } from '../sentinel-executor/sentinel-executor.module';
 import { SignalTraderModule } from '../signal-trader/signal-trader.module';
 import { TradeEngineModule } from '../trade-engine/trade-engine.module';
@@ -63,8 +64,12 @@ import { DESK_WAKE as TARGET_WATCH_WAKE, TargetWatchService } from './services/t
     // Trade plans (M1 Task 27): PLAN_DESK (plans block, DISPATCH_PLAN, plan_report wake) and PLAN_OWNERSHIP (target-watch
     // stands down on plan-owned trades) — both PlanDeskProvider from PlanCoreModule, never the plan agent's module.
     // enabled() is false and ownership reads are false with no I/O while TRADE_PLANS is unset: packet, prompt and
-    // every action stay exactly as before. DESK_OPS stays unbound until Task 29.
+    // every action stay exactly as before.
     PlanCoreModule,
+    // Ops manager (M2 Task 29): DESK_OPS → OpsDeskProvider, the open TRADING incidents in health.incidents. enabled()
+    // is false with no read while OPS_MANAGER=off, so the packet has no incidents key. OpsManagerModule imports only
+    // Prisma + AiGateway (feature services are looked up lazily), so this adds no module cycle.
+    OpsManagerModule,
   ],
   controllers: [DeskManagerController],
   providers: [

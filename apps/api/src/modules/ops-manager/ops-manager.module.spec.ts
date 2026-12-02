@@ -16,6 +16,8 @@ import { OPS_TRIGGER_ALLOWLIST, OpsManagerModule } from './ops-manager.module';
 import { OPS_CONTRACTS, OPS_MODE, OPS_REPAIRS } from './ops-manager.tokens';
 import { REPAIR_IDS } from './repairs';
 import { OpsRepository } from './repositories/ops.repository';
+import { DESK_OPS } from '../desk-manager/domain/desk.types';
+import { OpsDeskProvider } from './services/ops-desk.provider';
 import { OpsLoopService } from './services/ops-loop.service';
 import { OpsNotifyService } from './services/ops-notify.service';
 
@@ -117,6 +119,11 @@ describe('OpsManagerModule wiring (boot proof)', () => {
     expect(ref.get(OpsFixTokenGuard)).toBeInstanceOf(OpsFixTokenGuard);
     expect(ref.get(OpsNotifyService)).toBeInstanceOf(OpsNotifyService);
     expect(ref.get(OpsRepository)).toBeInstanceOf(OpsRepository);
+    // DESK_OPS (Task 29) resolves but is off: no packet block and no read.
+    const deskOps = ref.get(DESK_OPS);
+    expect(deskOps).toBeInstanceOf(OpsDeskProvider);
+    expect(deskOps.enabled()).toBe(false);
+    await expect(deskOps.openTradingIncidents(new Date())).resolves.toEqual([]);
     await new Promise((r) => setTimeout(r, 50));
     expect(b.opsCalls()).toBe(0);
     expect(b.p.$queryRaw).not.toHaveBeenCalled();
@@ -126,6 +133,7 @@ describe('OpsManagerModule wiring (boot proof)', () => {
     ref = (await boot('observe')).ref;
     const loop = ref.get(OpsLoopService, { strict: false });
     expect(loop).toBeInstanceOf(OpsLoopService);
+    expect(ref.get(DESK_OPS).enabled()).toBe(true);
     expect(ref.get(SchedulerRegistry).getIntervals()).toHaveLength(1);
     expect(allowSpy).not.toHaveBeenCalled();
   });

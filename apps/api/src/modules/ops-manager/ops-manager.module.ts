@@ -5,6 +5,7 @@ import { PrismaModule } from '../../common/prisma/prisma.module';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { AiGatewayModule } from '../ai-gateway/ai-gateway.module';
 import { DeskMarketAdapter } from '../desk-manager/adapters/desk-market.adapter';
+import { DESK_OPS } from '../desk-manager/domain/desk.types';
 import type { HubExchange } from '../market-hub/hub.types';
 import { MarketHubService } from '../market-hub/market-hub.service';
 import { SelfReviewRunService } from '../self-review/services/self-review-run.service';
@@ -27,6 +28,7 @@ import { OPS_CONTRACTS, OPS_MODE, OPS_REPAIRS } from './ops-manager.tokens';
 import { buildRepairs, type FeedResubscriber, type LevelReseeder, type SelfReviewRerunner, type StuckRowsDb, type TelegramReconnector } from './repairs';
 import { RERUN_JOBS } from './repairs/rerun-job';
 import { OpsRepository } from './repositories/ops.repository';
+import { OpsDeskProvider } from './services/ops-desk.provider';
 import { OpsLoopService } from './services/ops-loop.service';
 import { OpsNotifyService } from './services/ops-notify.service';
 
@@ -136,8 +138,12 @@ export const opsLoopProvider: Provider = {
     },
     ...opsDiagnoserProviders,
     opsLoopProvider,
+    // The Supreme's read port (M2 Task 29): open TRADING incidents for the desk packet's health block. Read-only;
+    // enabled() false and no DB read while OPS_MANAGER=off. DeskManagerModule imports this module for it.
+    OpsDeskProvider,
+    { provide: DESK_OPS, useExisting: OpsDeskProvider },
   ],
-  exports: [OpsRepository],
+  exports: [OpsRepository, DESK_OPS],
 })
 export class OpsManagerModule implements OnModuleInit {
   private readonly logger = new Logger(OpsManagerModule.name);

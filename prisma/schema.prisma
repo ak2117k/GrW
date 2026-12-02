@@ -4601,6 +4601,8 @@ model TradePlanLeg {
 
   @@index([planId, at])
   @@index([mode, closedAt])
+  // Partial unique index "trade_plan_legs_signal_order_key" (signal_order_id WHERE NOT NULL) lives in the migration SQL
+  // (Prisma cannot express a filtered unique index): one leg per app order.
   @@map("trade_plan_legs")
 }
 

@@ -65,12 +65,39 @@ class FakeRepo {
   }
 }
 
+/** Prisma stand-in: the booking transaction's lock is a no-op here (in-process serialisation is what is proven). */
 function fakePrisma(repo: FakeRepo) {
-  return {
+  const tick = () => new Promise<void>((r) => setImmediate(r));
+  const tx = {
+    $executeRaw: jest.fn(async (..._a: unknown[]) => {
+      await tick();
+      return 1;
+    }),
     tradePlanLeg: {
-      findMany: jest.fn(async (args: { where: { signalOrderId: string } }) =>
-        repo.legs.filter((l) => l.signalOrderId === args.where.signalOrderId).map((l) => ({ ...l }))),
+      findFirst: jest.fn(async (args: { where: { signalOrderId: string } }) => {
+        await tick();
+        const l = repo.legs.find((x) => x.signalOrderId === args.where.signalOrderId);
+        return l ? { ...l } : null;
+      }),
+      create: jest.fn(async (args: { data: NewPlanLeg & { id: string } }) => {
+        await tick();
+        repo.writes++;
+        if (args.data.signalOrderId && repo.legs.some((x) => x.signalOrderId === args.data.signalOrderId)) throw new Error('P2002 trade_plan_legs_signal_order_key');
+        repo.legs.push({ ...args.data, closedAt: null });
+        return args.data;
+      }),
+      update: jest.fn(async (args: { where: { id: string }; data: { qty: number; lots: number } }) => {
+        repo.writes++;
+        const l = repo.legs.find((x) => x.id === args.where.id)!;
+        Object.assign(l, args.data);
+        return l;
+      }),
     },
+  };
+  return {
+    tx,
+    $transaction: jest.fn(async (fn: (t: typeof tx) => Promise<unknown>) => fn(tx)),
+    tradePlanLeg: tx.tradePlanLeg,
   };
 }
 
@@ -193,7 +220,7 @@ describe('PlanHandoffService.onEntryFill', () => {
     expect(repo.legs).toEqual([expect.objectContaining({ kind: 'ADD', mode: 'LIVE', signalOrderId: 'soAdd' })]);
   });
 
-  it('PARTIAL then FILLED for the same order → one plan, legs sum to the filled qty, counters bumped once', async () => {
+  it('PARTIAL then FILLED for the same order → one leg grown to the filled qty, counters bumped once', async () => {
     const { repo, svc } = make();
     seedPlan(repo);
     await svc.onEntryFill(fill({ planId: 'p1', intent: 'REENTRY', trackerId: 'tr2', orderRowId: 'so9', qty: 75, lots: 1 }));
@@ -202,8 +229,18 @@ describe('PlanHandoffService.onEntryFill', () => {
     const p = repo.plans.get('p1')!;
     expect(p.reEntriesUsed).toBe(2);
     expect(p.lotsOpen).toBe(2);
-    expect(repo.legs.reduce((s, l) => s + l.qty, 0)).toBe(150);
-    expect(repo.legs).toHaveLength(2);
+    expect(repo.legs).toEqual([expect.objectContaining({ signalOrderId: 'so9', qty: 150, lots: 2, kind: 'REENTRY' })]);
+  });
+
+  it('two concurrent hand-offs of the same fill → exactly one leg (serialised per order row, under the advisory lock)', async () => {
+    const { repo, prisma, svc } = make();
+    await Promise.all([svc.onEntryFill(fill()), svc.onEntryFill(fill())]);
+    expect(repo.legs).toHaveLength(1);
+    expect(repo.plans.size).toBe(1);
+    expect(prisma.tx.$executeRaw).toHaveBeenCalledTimes(2);
+    const [strings, key] = prisma.tx.$executeRaw.mock.calls[0] as [TemplateStringsArray, string];
+    expect(strings.join('?')).toContain('pg_advisory_xact_lock(hashtext(');
+    expect(key).toBe('plan-leg:so1');
   });
 
   it('the same signal fill twice → one plan, one leg', async () => {
@@ -238,7 +275,8 @@ describe('PlanHandoffService.onEntryFill', () => {
     await svc.onEntryFill(fill({ planId: 'p1', intent: 'REENTRY' }));
     expect(repo.writes).toBe(0);
     expect(repo.legs).toHaveLength(0);
-    expect(prisma.tradePlanLeg.findMany).not.toHaveBeenCalled();
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(prisma.tradePlanLeg.findFirst).not.toHaveBeenCalled();
   });
 
   it('no config injected → off (env-less defaults), nothing written', async () => {

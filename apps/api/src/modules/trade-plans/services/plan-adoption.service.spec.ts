@@ -1,6 +1,6 @@
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import type { NewPlan, NewPlanEvent, NewPlanLeg, PlanBody, PlanPatch, TradePlanRow } from '../domain/plan.types';
-import type { TradePlanRepository } from '../repositories/trade-plan.repository';
+import { TradePlanRepository } from '../repositories/trade-plan.repository';
 import { parseTradePlansConfig } from '../trade-plans.config';
 import { PLAN_NUDGE_EVENT } from '../trade-plans.tokens';
 import { PlanAdoptionService } from './plan-adoption.service';
@@ -69,6 +69,10 @@ class FakeRepo {
     this.calls++;
     return this.legs.filter((l) => l.planId === planId && l.closedAt === null && ['ENTRY', 'ADD', 'REENTRY'].includes(l.kind));
   }
+  async closeLeg(id: string, f: { closedAt: Date; exitPrice: number; pnl: number; charges: number }) {
+    this.calls++;
+    Object.assign(this.legs.find((l) => l.id === id)!, f);
+  }
   async addLeg(l: NewPlanLeg) {
     this.calls++;
     const id = `leg${this.legs.length + 1}`;
@@ -83,7 +87,7 @@ type Order = Record<string, unknown>;
 function world() {
   const trackers: Tracker[] = [];
   const orders: Order[] = [];
-  const exits: Array<{ trackerId: string; status: string; mode: string }> = [];
+  const exits: Array<{ trackerId: string; status: string; mode: string; createdAt: Date; reason?: string | null; brokerOrderId?: string | null }> = [];
   const instruments: Array<Record<string, unknown>> = [];
   const theses: Array<Record<string, unknown>> = [];
   const repo = new FakeRepo();
@@ -108,7 +112,22 @@ function world() {
         const ids = typeof w === 'string' ? [w] : w.in;
         return repo.legs.filter((l) => l.signalOrderId !== null && ids.includes(l.signalOrderId)).map((l) => ({ ...l }));
       }),
+      findFirst: jest.fn(async (args: { where: { signalOrderId: string } }) => {
+        const l = repo.legs.find((x) => x.signalOrderId === args.where.signalOrderId);
+        return l ? { ...l } : null;
+      }),
+      create: jest.fn(async (args: { data: NewPlanLeg & { id: string } }) => {
+        repo.legs.push({ ...args.data, closedAt: null });
+        return args.data;
+      }),
+      update: jest.fn(async (args: { where: { id: string }; data: Record<string, unknown> }) => {
+        const l = repo.legs.find((x) => x.id === args.where.id)!;
+        Object.assign(l, args.data);
+        return l;
+      }),
     },
+    $executeRaw: jest.fn(async () => 1),
+    $transaction: jest.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn(prisma)),
     aiExitExecution: {
       findMany: jest.fn(async () => {
         reads.push('aiExitExecution');
@@ -138,8 +157,10 @@ function world() {
     const handoff = new PlanHandoffService(repo as unknown as TradePlanRepository, store, prisma as never, cfg);
     return new PlanAdoptionService(repo as unknown as TradePlanRepository, store, prisma as never, cfg, handoff, trackerSvc as never, sessions as never, events);
   };
+  const handoffOf = (cfg = shadow) =>
+    new PlanHandoffService(repo as unknown as TradePlanRepository, new PlanStore(repo as unknown as TradePlanRepository, cfg, events), prisma as never, cfg);
   return {
-    trackers, orders, exits, instruments, theses, repo, prisma, sessions, trackerSvc, listeners, nudges, reads, build,
+    trackers, orders, exits, instruments, theses, repo, prisma, sessions, trackerSvc, listeners, nudges, reads, build, handoffOf,
     setBook: (b: unknown) => {
       book = b;
     },
@@ -310,7 +331,7 @@ describe('PlanAdoptionService.sweep', () => {
   it('broker flat with an app exit in flight → APP_EXIT (actor code), no owner leg, no nudge', async () => {
     const w = world();
     w.trackers.push(tracker());
-    w.exits.push({ trackerId: 'tr1', status: 'PLACED', mode: 'live' });
+    w.exits.push({ trackerId: 'tr1', status: 'PLACED', mode: 'live', createdAt: new Date(NOW.getTime() - 60_000) });
     seedPlan(w.repo);
     w.setBook({ status: true, data: [] });
     await w.build().sweep('u1', NOW);
@@ -438,4 +459,109 @@ describe('PlanAdoptionService.sweep', () => {
     expect(w.repo.plans.size).toBe(1);
     svc.onModuleDestroy();
   });
+
+  it('an app exit made before this position opened is not its exit → broker flat = OWNER_EXIT', async () => {
+    const w = world();
+    w.trackers.push(tracker());
+    w.exits.push({ trackerId: 'tr1', status: 'FILLED', mode: 'live', createdAt: new Date(NOW.getTime() - 3 * 3_600_000) });
+    seedPlan(w.repo);
+    w.repo.legs.push(leg({ at: new Date(NOW.getTime() - 30 * 60_000) }));
+    w.setBook({ status: true, data: [] });
+    await w.build().sweep('u1', NOW);
+    expect(w.repo.events).toEqual(expect.arrayContaining([expect.objectContaining({ actor: 'owner', payload: expect.objectContaining({ cause: 'OWNER_EXIT' }) })]));
+  });
+
+  it('a FAILED exit whose order may have reached the broker (ORDER_UNCERTAIN) counts as the app exit', async () => {
+    const w = world();
+    w.trackers.push(tracker());
+    w.exits.push({ trackerId: 'tr1', status: 'FAILED', mode: 'live', createdAt: new Date(NOW.getTime() - 60_000), reason: 'ORDER_UNCERTAIN', brokerOrderId: null });
+    seedPlan(w.repo);
+    w.setBook({ status: true, data: [] });
+    await w.build().sweep('u1', NOW);
+    expect(w.repo.events).toEqual(expect.arrayContaining([expect.objectContaining({ actor: 'code', payload: expect.objectContaining({ cause: 'APP_EXIT' }) })]));
+  });
+
+  it('owner exit closes the open legs; after an app re-entry facts().avgEntryUnderlying reflects only the new leg', async () => {
+    const w = world();
+    w.trackers.push(tracker({ status: 'CLOSED', exitPrice: 131 }));
+    seedPlan(w.repo);
+    w.repo.legs.push(leg({ id: 'old', underlyingPrice: 25900 }));
+    w.setBook({ status: true, data: [] });
+    await w.build().sweep('u1', NOW);
+    const old = w.repo.legs.find((l) => l.id === 'old')!;
+    expect(old).toEqual(expect.objectContaining({ closedAt: NOW, exitPrice: 131 }));
+    expect((old as unknown as { pnl: number }).pnl).toBeCloseTo((131 - 120) * 75, 2);
+    expect((old as unknown as { charges: number }).charges).toBeGreaterThan(0);
+    await w.handoffOf().onEntryFill({
+      userId: 'u1', trackerId: 'tr2', orderRowId: 'so9', planId: 'p1', intent: 'REENTRY', source: 'plan', price: 125, qty: 75, lots: 1,
+      at: new Date(NOW.getTime() + 60_000), contract: planBody().contract!, side: 'BUY', sl: 100, targets: [], underlying: 'NIFTY', underlyingPrice: 26000,
+    });
+    const facts = await factsRepo(w).facts('p1', 'u1', new Date(NOW.getTime() + 120_000));
+    expect(facts?.avgEntryUnderlying).toBe(26000);
+    expect(facts?.status).toBe('IN_TRADE');
+  });
+
+  it('a live re-entry closed at a loss (app exit) counts in reentryLossesToday', async () => {
+    const w = world();
+    w.trackers.push(tracker({ status: 'CLOSED', exitPrice: 100 }));
+    w.exits.push({ trackerId: 'tr1', status: 'FILLED', mode: 'live', createdAt: new Date(NOW.getTime() - 60_000) });
+    seedPlan(w.repo, { reEntriesUsed: 1 });
+    w.repo.legs.push(leg({ id: 're', kind: 'REENTRY', signalOrderId: 'so9', price: 120 }));
+    w.setBook({ status: true, data: [] });
+    await w.build().sweep('u1', NOW);
+    expect((w.repo.legs.find((l) => l.id === 're') as unknown as { pnl: number }).pnl).toBeLessThan(0);
+    const facts = await factsRepo(w).facts('p1', 'u1', NOW);
+    expect(facts?.reentryLossesToday).toBe(1);
+  });
+
+  it('owner reduces 2 lots → 1: the oldest leg is closed FIFO for the reduced qty (split when larger)', async () => {
+    const w = world();
+    w.trackers.push(tracker({ qty: 150 }));
+    seedPlan(w.repo, { lotsOpen: 2 });
+    w.repo.legs.push(leg({ id: 'big', qty: 150, lots: 2 }));
+    w.setBook({ status: true, data: [pos('43210', 75, 140)] });
+    await w.build().sweep('u1', NOW);
+    expect(w.repo.plans.get('p1')!.lotsOpen).toBe(1);
+    expect(w.repo.legs.find((l) => l.id === 'big')).toEqual(expect.objectContaining({ qty: 75, lots: 1, closedAt: null }));
+    const closed = w.repo.legs.filter((l) => l.closedAt !== null && ['ENTRY', 'ADD', 'REENTRY'].includes(l.kind));
+    expect(closed).toEqual([expect.objectContaining({ qty: 75, lots: 1, exitPrice: 140, signalOrderId: null })]);
+  });
 });
+
+/** A leg on plan p1 (LIVE ENTRY, 75 @ 120). */
+function leg(over: Partial<NewPlanLeg & { id: string; closedAt: Date | null }> = {}): NewPlanLeg & { id: string; closedAt: Date | null } {
+  return {
+    id: 'l1', planId: 'p1', kind: 'ENTRY', mode: 'LIVE', signalOrderId: 'so0', trackerId: 'tr1', exchange: 'NFO', token: '43210',
+    tradingsymbol: 'NIFTY02DEC2526000CE', lots: 1, qty: 75, price: 120, underlyingPrice: 25900, at: new Date(NOW.getTime() - 30 * 60_000),
+    decidedBy: 'code', closedAt: null, ...over,
+  };
+}
+
+type Where = Record<string, unknown>;
+function matches(row: Record<string, unknown>, where: Where): boolean {
+  return Object.entries(where).every(([k, cond]) => {
+    if (k === 'OR') return (cond as Where[]).some((w) => matches(row, w));
+    const v = row[k];
+    if (cond === null) return v === null || v === undefined;
+    if (cond instanceof Date || typeof cond !== 'object') return v === cond;
+    const c = cond as Record<string, unknown>;
+    if ('in' in c) return (c.in as unknown[]).includes(v);
+    if ('notIn' in c) return !(c.notIn as unknown[]).includes(v);
+    if ('gte' in c) return v instanceof Date && v.getTime() >= (c.gte as Date).getTime();
+    if ('not' in c) return v !== c.not;
+    return true;
+  });
+}
+
+/** The REAL TradePlanRepository.facts over the fake world's rows. */
+function factsRepo(w: ReturnType<typeof world>): TradePlanRepository {
+  const prisma = {
+    tradePlan: {
+      findUnique: async (a: { where: { id: string } }) => w.repo.plans.get(a.where.id) ?? null,
+      findMany: async (a: { where: Where }) => [...w.repo.plans.values()].filter((p) => matches(p as unknown as Record<string, unknown>, a.where)),
+    },
+    tradePlanLeg: { findMany: async (a: { where: Where }) => w.repo.legs.filter((l) => matches(l as unknown as Record<string, unknown>, a.where)) },
+    signalOrder: { findMany: async () => [] },
+  };
+  return new TradePlanRepository(prisma as never);
+}

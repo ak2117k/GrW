@@ -1,15 +1,17 @@
 import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
+import { contractValueFactor } from '@td/shared';
 import { contractByToken } from '../../../common/instruments/contract-by-token';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { underlyingFromSymbol } from '../../desk-manager/domain/packet-blocks';
 import { OwnerBrokerSessionProvider } from '../../sentinel-executor/services/owner-broker-session.provider';
+import { estimateCharges, segmentFor } from '../../trade-sentinel/charges';
 import { isExchangeOpen } from '../../trade-sentinel/market-sessions';
 import { answeredPositions, TradeTrackerService } from '../../trade-tracker/services/trade-tracker.service';
 import { defaultPlanFromTracker } from '../domain/default-plan';
 import { ownerChange } from '../domain/owner-rules';
 import type { LegKind, LegMode, OrderIntent, PlanActor, PlanContract, TradePlanRow } from '../domain/plan.types';
-import { TradePlanRepository } from '../repositories/trade-plan.repository';
+import { TradePlanRepository, type PlanLegRow } from '../repositories/trade-plan.repository';
 import { parseTradePlansConfig, type TradePlansConfig } from '../trade-plans.config';
 import { PLAN_NUDGE_EVENT, TRADE_PLANS_CONFIG, type PlanNudge } from '../trade-plans.tokens';
 import { landPlanFact, PlanHandoffService, venueCloseAt } from './plan-handoff.service';
@@ -56,6 +58,12 @@ const FILLED = ['FILLED', 'PARTIAL'];
 const ENTRY_INTENTS: ReadonlyArray<string | null> = [null, 'ENTRY', 'ADD', 'REENTRY'];
 /** ai_exit_executions statuses meaning the app is exiting (or has exited) this tracker. */
 const APP_EXIT_STATUSES = ['CLAIMED', 'PLACED', 'FILLED'];
+/** A FAILED exit whose order may have reached the broker (fate unknown) still counts as the app's exit. */
+const FAILED_UNKNOWN_FATE = (e: { status: string; reason?: string | null; brokerOrderId?: string | null }) =>
+  e.status === 'FAILED' && (!!e.brokerOrderId || String(e.reason ?? '').startsWith('ORDER_UNCERTAIN') || String(e.reason ?? '').startsWith('CANCEL_UNCERTAIN'));
+/** One warning per (user, reason) every 10 min: a user with no feed session is logged, not spammed every minute. */
+const WARN_EVERY_MS = 10 * 60_000;
+const r2 = (n: number) => Math.round(n * 100) / 100;
 
 const ZERO = Object.freeze({ created: 0, ownerEvents: 0 });
 
@@ -106,7 +114,8 @@ interface SweepCtx {
   broker: Map<string, Position> | null;
   orders: OrderRow[];
   booked: Set<string>;
-  exiting: Set<string>;
+  /** Live app exits on the planned trackers (trackerId, createdAt). */
+  exits: Array<{ trackerId: string; createdAt: Date }>;
   /** Ids of the user's OPEN position trackers (a WATCHING plan still holding one of them is not free to bind). */
   openTrackers: Set<string>;
 }
@@ -137,6 +146,8 @@ export class PlanAdoptionService implements OnModuleInit, OnModuleDestroy {
   private unsubscribe: (() => void) | null = null;
   /** One sweep per user at a time; a trigger during a sweep queues exactly one more. */
   private readonly running = new Map<string, { again: boolean }>();
+  private ticking = false;
+  private readonly warnedAt = new Map<string, number>();
 
   constructor(
     private readonly repo: TradePlanRepository,
@@ -175,6 +186,16 @@ export class PlanAdoptionService implements OnModuleInit, OnModuleDestroy {
   async tick(now: Date): Promise<void> {
     if (this.cfg.mode === 'off') return;
     if (!isExchangeOpen('NSE', now) && !isExchangeOpen('MCX', now)) return;
+    if (this.ticking) return; // the previous pass is still running: skip, never pile up
+    this.ticking = true;
+    try {
+      await this.tickOnce(now);
+    } finally {
+      this.ticking = false;
+    }
+  }
+
+  private async tickOnce(now: Date): Promise<void> {
     const rows = (await this.prisma.tradeTracker.findMany({ where: { status: 'OPEN', kind: 'POSITION' }, select: { userId: true } })) as Array<{ userId: string }>;
     const users = new Set(rows.map((r) => r.userId));
     for (const p of await this.repo.nonTerminal()) if (p.status === 'IN_TRADE') users.add(p.userId);
@@ -198,9 +219,11 @@ export class PlanAdoptionService implements OnModuleInit, OnModuleDestroy {
     this.running.set(userId, me);
     const total = { created: 0, ownerEvents: 0 };
     try {
+      let at = now;
       do {
         me.again = false;
-        const r = await this.sweepOnce(userId, now);
+        const r = await this.sweepOnce(userId, at);
+        at = new Date(); // a queued re-run reads the clock again
         total.created += r.created;
         total.ownerEvents += r.ownerEvents;
       } while (me.again);
@@ -255,17 +278,15 @@ export class PlanAdoptionService implements OnModuleInit, OnModuleDestroy {
     if (others.length) {
       for (const t of (await this.prisma.tradeTracker.findMany({ where: { id: { in: others } } })) as TrackerRow[]) if (t.userId === userId) byId.set(t.id, t);
     }
-    const exiting = new Set(
-      tradeIds.length
-        ? ((await this.prisma.aiExitExecution.findMany({
-            where: { trackerId: { in: tradeIds }, mode: 'live', status: { in: APP_EXIT_STATUSES } },
-            select: { trackerId: true, status: true, mode: true },
-          })) as Array<{ trackerId: string; status: string; mode: string }>)
-            .filter((e) => e.mode === 'live' && APP_EXIT_STATUSES.includes(e.status))
-            .map((e) => e.trackerId)
-        : [],
-    );
-    const ctx: SweepCtx = { userId, now, broker: await this.positions(userId), orders, booked, exiting, openTrackers: new Set(openIds) };
+    const exits = tradeIds.length
+      ? ((await this.prisma.aiExitExecution.findMany({
+          where: { trackerId: { in: tradeIds }, mode: 'live', status: { in: [...APP_EXIT_STATUSES, 'FAILED'] } },
+          select: { trackerId: true, status: true, mode: true, reason: true, brokerOrderId: true, createdAt: true },
+        })) as Array<{ trackerId: string; status: string; mode: string; reason: string | null; brokerOrderId: string | null; createdAt: Date }>)
+          .filter((e) => e.mode === 'live' && (APP_EXIT_STATUSES.includes(e.status) || FAILED_UNKNOWN_FATE(e)))
+          .map((e) => ({ trackerId: e.trackerId, createdAt: new Date(e.createdAt) }))
+      : [];
+    const ctx: SweepCtx = { userId, now, broker: await this.positions(userId), orders, booked, exits, openTrackers: new Set(openIds) };
 
     // 2. Planned trades: the plan's quantity follows the broker; exits end the position.
     for (const plan of inTrade()) {
@@ -293,7 +314,7 @@ export class PlanAdoptionService implements OnModuleInit, OnModuleDestroy {
     try {
       const rows = await this.sessions.withOwnerSession(userId, async (s) => answeredPositions(await s.getPositionsEnvelope()));
       if (rows === null) {
-        this.logger.warn(`[trade-plans] adoption: positions read unanswered for ${userId} — owner changes unknown this pass`);
+        this.warn(userId, 'unanswered', `[trade-plans] adoption: positions read unanswered for ${userId} — owner changes unknown this pass`);
         return null;
       }
       const m = new Map<string, Position>();
@@ -307,9 +328,17 @@ export class PlanAdoptionService implements OnModuleInit, OnModuleDestroy {
       }
       return m;
     } catch (err) {
-      this.logger.warn(`[trade-plans] adoption: positions read failed for ${userId}: ${(err as Error).message} — owner changes unknown this pass`);
+      this.warn(userId, 'error', `[trade-plans] adoption: positions read failed for ${userId}: ${(err as Error).message} — owner changes unknown this pass`);
       return null;
     }
+  }
+
+  private warn(userId: string, why: string, text: string): void {
+    const key = `${userId}:${why}`;
+    const now = Date.now();
+    if (now - (this.warnedAt.get(key) ?? 0) < WARN_EVERY_MS) return;
+    this.warnedAt.set(key, now);
+    this.logger.warn(text);
   }
 
   private sameContract(o: { exchange: string; token: string }, t: { exchange: string; token: string }): boolean {
@@ -379,12 +408,16 @@ export class PlanAdoptionService implements OnModuleInit, OnModuleDestroy {
     const ledgerQty = known ? sign * plan.lotsOpen * lotSize : brokerQty ?? 0;
     const onContract = ctx.orders.filter((o) => this.sameContract(o, t));
     const appOrderInFlight = onContract.some((o) => this.inFlight(o, ctx.now) || this.freshUnbooked(o, ctx.booked, ctx.now));
+    // Only an exit made AFTER this position's legs opened is the app's exit of it (never an older exit on the tracker).
+    const open = (await this.repo.openLegs(plan.id)).filter((l) => l.mode !== 'PAPER');
+    const openedAt = open.length ? Math.min(...open.map((l) => new Date(l.at).getTime())) : new Date(t.entryTime).getTime();
+    const appExitInFlight = ctx.exits.some((e) => e.trackerId === t.id && e.createdAt.getTime() >= openedAt);
     const change = ownerChange({
       ledgerQty,
       brokerQty,
       trackerStatus: t.status === 'OPEN' ? 'OPEN' : 'CLOSED',
       appOrderInFlight,
-      appExitInFlight: ctx.exiting.has(t.id),
+      appExitInFlight,
     });
     if (change.kind === 'NONE') return false;
 
@@ -396,11 +429,14 @@ export class PlanAdoptionService implements OnModuleInit, OnModuleDestroy {
         this.logger.warn(`[trade-plans] adoption: ${change.kind} on ${plan.id} not applied (${r.reason})`);
         return false;
       }
-      if (r.plan.status !== 'DONE') {
+      const price = pos?.ltp ?? t.lastLtp ?? t.entryPrice ?? 0;
+      if (r.plan.status === 'DONE') {
+        await this.closeLegs(plan, open, 'ALL', price, ctx.now); // the planned position is gone (direction flipped)
+      } else {
         const diff = Math.abs(Math.abs(change.brokerQty) - Math.abs(ledgerQty));
         const lots = newLots === null ? 0 : Math.abs(newLots - plan.lotsOpen);
-        const price = pos?.ltp ?? t.lastLtp ?? t.entryPrice ?? 0;
         await this.ownerLeg(plan.id, t, change.kind === 'OWNER_ADD' ? 'ADD' : 'BOOK', diff, lots, price, ctx.now);
+        if (change.kind === 'OWNER_REDUCE') await this.closeLegs(plan, open, diff, price, ctx.now);
       }
       this.nudge(plan.id);
       return true;
@@ -413,12 +449,66 @@ export class PlanAdoptionService implements OnModuleInit, OnModuleDestroy {
       this.logger.warn(`[trade-plans] adoption: ${change.kind} on ${plan.id} not applied (${r.reason})`);
       return false;
     }
+    await this.closeLegs(plan, open, 'ALL', price, ctx.now);
     if (change.kind === 'OWNER_EXIT') {
       const qty = known ? plan.lotsOpen * lotSize : Math.abs(num(t.qty));
       await this.ownerLeg(plan.id, t, 'EXIT', qty, plan.lotsOpen, price, ctx.now);
       this.nudge(plan.id);
     }
     return true;
+  }
+
+  /**
+   * Close the plan's open LIVE / OWNER entry-side legs at `exit` — all of them, or `qty` units oldest first (FIFO; a leg
+   * larger than what is left is split: the open remainder keeps the leg row, the closed part becomes its own closed leg).
+   * P&L and charges by the actuator's formula (contractValueFactor + estimateCharges). PAPER legs are the paper
+   * ledger's, never closed by a broker event. No positive exit price → nothing closed (logged; never a fake ₹0 exit).
+   */
+  private async closeLegs(plan: TradePlanRow, open: PlanLegRow[], qty: number | 'ALL', exit: number, at: Date): Promise<void> {
+    if (!(fin(exit) && exit > 0)) {
+      if (open.length) this.logger.warn(`[trade-plans] adoption: no exit price for ${plan.id} — ${open.length} leg(s) left open`);
+      return;
+    }
+    const side: 'LONG' | 'SHORT' = plan.body?.contract?.kind === 'FUT' && plan.direction === 'SHORT' ? 'SHORT' : 'LONG';
+    let left = qty === 'ALL' ? Number.POSITIVE_INFINITY : Math.abs(qty);
+    const lotSize = plan.body?.contract?.lotSize ?? 0;
+    for (const l of [...open].sort((a, b) => new Date(a.at).getTime() - new Date(b.at).getTime())) {
+      if (left <= 0) break;
+      const take = Math.min(Math.abs(l.qty), left);
+      if (take <= 0) continue;
+      left -= take;
+      const vf = contractValueFactor(l.exchange, l.tradingsymbol);
+      const pnl = r2((side === 'LONG' ? exit - l.price : l.price - exit) * take * vf);
+      const segment = segmentFor({ exchange: l.exchange, symbol: l.tradingsymbol, kind: 'POSITION' });
+      const charges = r2(estimateCharges({ segment, entryPrice: l.price, exitPrice: exit, qty: take, side, valueFactor: vf }));
+      try {
+        if (take >= Math.abs(l.qty)) {
+          await this.repo.closeLeg(l.id, { closedAt: at, exitPrice: exit, pnl, charges });
+          continue;
+        }
+        const partLots = lotSize > 0 ? Math.min(l.lots, Math.round(take / lotSize)) : 0;
+        await this.prisma.tradePlanLeg.update({ where: { id: l.id }, data: { qty: Math.abs(l.qty) - take, lots: Math.max(0, l.lots - partLots) } });
+        const partId = await this.repo.addLeg({
+          planId: l.planId,
+          kind: l.kind,
+          mode: l.mode,
+          signalOrderId: null, // one leg per order: the closed part does not carry the order id
+          trackerId: l.trackerId,
+          exchange: l.exchange,
+          token: l.token,
+          tradingsymbol: l.tradingsymbol,
+          lots: partLots,
+          qty: take,
+          price: l.price,
+          underlyingPrice: l.underlyingPrice,
+          at: l.at,
+          decidedBy: l.decidedBy,
+        });
+        await this.repo.closeLeg(partId, { closedAt: at, exitPrice: exit, pnl, charges });
+      } catch (err) {
+        this.logger.error(`[trade-plans] adoption: closing leg ${l.id} on ${plan.id} failed: ${(err as Error).message}`);
+      }
+    }
   }
 
   private async adopt(t: TrackerRow, plans: TradePlanRow[], bound: Set<string>, ctx: SweepCtx): Promise<{ created: number; ownerEvents: number }> {

@@ -73,6 +73,8 @@ CREATE TABLE "trade_plan_legs" (
 -- CreateIndex
 CREATE INDEX "trade_plan_legs_plan_id_at_idx" ON "trade_plan_legs"("plan_id", "at");
 CREATE INDEX "trade_plan_legs_mode_closed_at_idx" ON "trade_plan_legs"("mode", "closed_at");
+-- One leg per app order (the plan hand-off is idempotent per order row; a PARTIAL then FILLED updates that leg).
+CREATE UNIQUE INDEX "trade_plan_legs_signal_order_key" ON "trade_plan_legs"("signal_order_id") WHERE "signal_order_id" IS NOT NULL;
 
 -- CreateTable: the plan's audit trail (every change, by whom, at which plan version).
 CREATE TABLE "trade_plan_events" (

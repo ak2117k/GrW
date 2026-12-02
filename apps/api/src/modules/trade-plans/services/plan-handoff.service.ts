@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { underlyingFromSymbol } from '../../desk-manager/domain/packet-blocks';
@@ -20,16 +21,22 @@ import { PlanStore } from './plan-store.service';
  *  - planId + ADD → an ADD leg, lotsOpen + lots (SL / thesis untouched), the plan's pending ADD resolved FILLED.
  * A planId that is missing / terminal / another user's falls back to the DEFAULT plan, so the position is still owned.
  *
- * Idempotent per orderRowId (the executor reports PARTIAL and FILLED, and resume() can repeat a fill): the legs already
- * booked for the order are read first; only qty beyond them is booked (a top-up leg on the same plan), and the plan's
- * counters (status, reEntriesUsed) move only on the order's first leg. The leg is written BEFORE the plan counters, so a
- * failure in between under-counts (the adoption sweep then reconciles lots from the broker) and never double-counts.
+ * Idempotent per orderRowId (the executor reports PARTIAL and FILLED; resume() and the sweep's replay can repeat a fill):
+ *  (a) serialised in-process per order row (a promise chain);
+ *  (b) across processes, the read of the order's leg and its insert / update run in ONE transaction under
+ *      pg_advisory_xact_lock(hashtext('plan-leg:<orderRowId>')), and the partial unique index
+ *      trade_plan_legs_signal_order_key (one leg per order) is the last line.
+ * A repeat with more qty (PARTIAL → FILLED) GROWS that one leg; the plan's counters (status, reEntriesUsed) move only on
+ * the order's first booking. The leg commits BEFORE the plan counters, so a failure in between under-counts (the
+ * adoption sweep then reconciles lots from the broker) and never double-counts.
  *
  * TRADE_PLANS=off (or no config wired) → returns at once: no read, no write.
  */
 
 /** A fact write (a fill, a bind) re-reads and re-applies on a version conflict a few times: facts always land. */
 const FACT_ATTEMPTS = 4;
+/** The booking transaction also creates the DEFAULT plan (another connection) while holding the order's lock. */
+const BOOK_TX_TIMEOUT_MS = 15_000;
 
 type FactWrite = { patch: PlanPatch; events: Array<Omit<NewPlanEvent, 'planId' | 'version'>> } | null;
 
@@ -68,11 +75,14 @@ export function venueCloseAt(exchange: string, now: Date): Date {
 }
 
 type LegRef = { id: string; planId: string; kind: string; qty: number; lots: number };
+type After = () => Promise<void>;
 
 @Injectable()
 export class PlanHandoffService implements PlanHandOffPort {
   private readonly logger = new Logger(PlanHandoffService.name);
   private readonly cfg: TradePlansConfig;
+  /** Per order row: the tail of its booking chain (in-process serialisation). */
+  private readonly chains = new Map<string, Promise<void>>();
 
   constructor(
     private readonly repo: TradePlanRepository,
@@ -92,49 +102,75 @@ export class PlanHandoffService implements PlanHandOffPort {
       return;
     }
     const lots = Math.max(0, Math.round(Number(f.lots) || 0));
-
-    const prior = (await this.prisma.tradePlanLeg.findMany({
-      where: { signalOrderId: f.orderRowId },
-      select: { id: true, planId: true, kind: true, qty: true, lots: true },
-    })) as LegRef[];
-    if (prior.length) return this.topUp(f, prior, qty, lots);
-
-    if (!f.planId) return this.entryDefault(f, qty, lots);
-
-    const plan = await this.repo.byId(f.planId);
-    if (!plan || isTerminal(plan.status) || plan.userId !== f.userId) {
-      this.logger.warn(`[trade-plans] hand-off ${f.orderRowId}: plan ${f.planId} ${plan ? (plan.userId !== f.userId ? 'is another user\'s' : plan.status) : 'not found'} — the fill gets a DEFAULT plan`);
-      return this.entryDefault(f, qty, lots);
-    }
-    if (f.intent === 'ADD') return this.addFill(plan, f, qty, lots);
-    return this.positionFill(plan, f, qty, lots);
-  }
-
-  /** A repeat of an order already booked: only qty beyond the booked legs is new (PARTIAL → FILLED). */
-  private async topUp(f: PlanEntryFill, prior: LegRef[], qty: number, lots: number): Promise<void> {
-    const bookedQty = prior.reduce((s, l) => s + Math.abs(l.qty), 0);
-    if (qty <= bookedQty) return; // already booked: idempotent
-    const bookedLots = prior.reduce((s, l) => s + Math.abs(l.lots), 0);
-    const addLots = Math.max(0, lots - bookedLots);
-    const planId = prior[0].planId;
-    const plan = await this.repo.byId(planId);
-    if (!plan || isTerminal(plan.status)) {
-      this.logger.warn(`[trade-plans] hand-off ${f.orderRowId}: +${qty - bookedQty} qty but plan ${planId} is ${plan?.status ?? 'gone'} — not booked`);
-      return;
-    }
-    const kind = prior[0].kind as LegKind;
-    await this.leg(planId, f, kind, qty - bookedQty, addLots);
-    if (addLots > 0) {
-      const w = await landPlanFact(this.repo, planId, (p) => ({
-        patch: { lotsOpen: p.lotsOpen + addLots },
-        events: [this.legEvent(f, kind, qty - bookedQty, addLots, 'TOP_UP')],
-      }));
-      if (!w) this.logger.warn(`[trade-plans] hand-off ${f.orderRowId}: top-up lots not written on ${planId}`);
+    const id = f.orderRowId;
+    const run = (this.chains.get(id) ?? Promise.resolve()).then(() => this.book(f, qty, lots));
+    const tail = run.catch(() => undefined);
+    this.chains.set(id, tail);
+    try {
+      await run;
+    } finally {
+      if (this.chains.get(id) === tail) this.chains.delete(id);
     }
   }
 
-  /** No plan (or an unusable one): the tracker gets its DEFAULT plan. A plan the adoption sweep already made is kept. */
-  private async entryDefault(f: PlanEntryFill, qty: number, lots: number): Promise<void> {
+  /** One booking: lock, read the order's leg, insert or grow it; the plan counters after the commit. */
+  private async book(f: PlanEntryFill, qty: number, lots: number): Promise<void> {
+    const after = await this.prisma.$transaction(
+      async (tx): Promise<After | null> => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`plan-leg:${f.orderRowId}`}))`;
+        const prior = (await tx.tradePlanLeg.findFirst({
+          where: { signalOrderId: f.orderRowId },
+          select: { id: true, planId: true, kind: true, qty: true, lots: true },
+        })) as LegRef | null;
+        if (prior) {
+          const had = Math.abs(prior.qty);
+          if (qty <= had) return null; // already booked: idempotent
+          const hadLots = Math.abs(prior.lots);
+          await tx.tradePlanLeg.update({ where: { id: prior.id }, data: { qty, lots: Math.max(hadLots, lots) } });
+          return () => this.afterTopUp(f, prior, qty - had, Math.max(0, lots - hadLots));
+        }
+        const target = await this.target(f, qty, lots);
+        if (!target) return null;
+        await tx.tradePlanLeg.create({ data: this.legData(target.planId, f, target.kind, qty, lots) });
+        return target.after;
+      },
+      { timeout: BOOK_TX_TIMEOUT_MS },
+    );
+    if (after) await after();
+  }
+
+  /** Which plan the order's leg goes on (creating the DEFAULT plan when needed), and the counters to write after. */
+  private async target(f: PlanEntryFill, qty: number, lots: number): Promise<{ planId: string; kind: LegKind; after: After } | null> {
+    if (f.planId) {
+      const plan = await this.repo.byId(f.planId);
+      if (plan && !isTerminal(plan.status) && plan.userId === f.userId) {
+        if (f.intent === 'ADD') return { planId: plan.id, kind: 'ADD', after: () => this.addFill(plan, f, qty, lots) };
+        const kind: LegKind = f.intent === 'REENTRY' ? 'REENTRY' : 'ENTRY';
+        return { planId: plan.id, kind, after: () => this.positionFill(plan, f, kind, qty, lots) };
+      }
+      const why = plan ? (plan.userId !== f.userId ? "is another user's" : plan.status) : 'not found';
+      this.logger.warn(`[trade-plans] hand-off ${f.orderRowId}: plan ${f.planId} ${why} — the fill gets a DEFAULT plan`);
+    }
+    const planId = await this.entryDefault(f, qty, lots);
+    return planId ? { planId, kind: 'ENTRY', after: async () => undefined } : null;
+  }
+
+  /** A repeat of an order already booked: its leg grew by `addQty`; the plan gets the extra lots. */
+  private async afterTopUp(f: PlanEntryFill, prior: LegRef, addQty: number, addLots: number): Promise<void> {
+    if (addLots <= 0) return;
+    const kind = prior.kind as LegKind;
+    const w = await landPlanFact(this.repo, prior.planId, (p) => ({
+      patch: { lotsOpen: p.lotsOpen + addLots },
+      events: [this.legEvent(f, kind, addQty, addLots, 'TOP_UP')],
+    }));
+    if (!w) this.logger.warn(`[trade-plans] hand-off ${f.orderRowId}: top-up lots not written on ${prior.planId}`);
+  }
+
+  /**
+   * No plan (or an unusable one): the tracker gets its DEFAULT plan. Returns the plan to book on, or null when the
+   * sweep already planned this tracker WITH a leg (that leg carries the position; never count it twice).
+   */
+  private async entryDefault(f: PlanEntryFill, qty: number, lots: number): Promise<string | null> {
     const underlying = (f.underlying ?? '').trim().toUpperCase() || underlyingFromSymbol(f.contract.tradingsymbol) || f.contract.tradingsymbol;
     const draft = defaultPlanFromFill({
       userId: f.userId,
@@ -162,29 +198,26 @@ export class PlanHandoffService implements PlanHandOffPort {
         barTs: null,
         version: row.version,
       });
-      await this.leg(row.id, f, 'ENTRY', qty, lots);
-      return;
+      return row.id;
     }
-    // The sweep (or another fill) planned this tracker first. Book the app's leg only when the plan has none yet: an
-    // existing leg already carries this position (the sweep's lots come from the broker), never count it twice.
     const open = await this.repo.openLegs(row.id);
     if (open.length) {
       this.logger.log(`[trade-plans] hand-off ${f.orderRowId}: tracker ${f.trackerId} already on plan ${row.id} with ${open.length} leg(s) — leg not double-booked`);
-      return;
+      return null;
     }
-    await this.leg(row.id, f, 'ENTRY', qty, lots);
+    return row.id;
   }
 
   /** ENTRY / REENTRY fill on a plan: the plan has a position on this tracker now. */
-  private async positionFill(plan: TradePlanRow, f: PlanEntryFill, qty: number, lots: number): Promise<void> {
-    const kind: LegKind = f.intent === 'REENTRY' ? 'REENTRY' : 'ENTRY';
-    await this.leg(plan.id, f, kind, qty, lots);
+  private async positionFill(plan: TradePlanRow, f: PlanEntryFill, kind: LegKind, qty: number, lots: number): Promise<void> {
     try {
       const w = await landPlanFact(this.repo, plan.id, (p) => {
         const sameTrade = p.status === 'IN_TRADE' && p.trackerId === f.trackerId;
         const to: PlanStatus = 'IN_TRADE';
         const events: Array<Omit<NewPlanEvent, 'planId' | 'version'>> = [];
-        if (p.status !== to) events.push({ at: f.at, actor: 'code', kind: 'STATUS', payload: { from: p.status, to, cause: `${kind}_FILL`, orderRowId: f.orderRowId, trackerId: f.trackerId }, barTs: null });
+        if (p.status !== to) {
+          events.push({ at: f.at, actor: 'code', kind: 'STATUS', payload: { from: p.status, to, cause: `${kind}_FILL`, orderRowId: f.orderRowId, trackerId: f.trackerId }, barTs: null });
+        }
         events.push(this.legEvent(f, kind, qty, lots));
         return {
           patch: {
@@ -205,7 +238,6 @@ export class PlanHandoffService implements PlanHandOffPort {
 
   /** ADD fill: lots only — the plan's SL / targets / thesis are never touched by an ADD. */
   private async addFill(plan: TradePlanRow, f: PlanEntryFill, qty: number, lots: number): Promise<void> {
-    await this.leg(plan.id, f, 'ADD', qty, lots);
     const w = await landPlanFact(this.repo, plan.id, (p) => ({
       patch: { lotsOpen: p.lotsOpen + lots, ...(p.trackerId ? {} : { trackerId: f.trackerId }) },
       events: [this.legEvent(f, 'ADD', qty, lots)],
@@ -215,8 +247,9 @@ export class PlanHandoffService implements PlanHandOffPort {
     if (!r.ok) this.logger.warn(`[trade-plans] hand-off ${f.orderRowId}: pending ADD on ${plan.id} not resolved (${r.reason})`);
   }
 
-  private async leg(planId: string, f: PlanEntryFill, kind: LegKind, qty: number, lots: number, mode: LegMode = 'LIVE', decidedBy: PlanActor = 'code'): Promise<void> {
-    await this.repo.addLeg({
+  private legData(planId: string, f: PlanEntryFill, kind: LegKind, qty: number, lots: number, mode: LegMode = 'LIVE', decidedBy: PlanActor = 'code') {
+    return {
+      id: randomUUID(),
       planId,
       kind,
       mode,
@@ -231,7 +264,7 @@ export class PlanHandoffService implements PlanHandOffPort {
       underlyingPrice: f.underlyingPrice,
       at: f.at,
       decidedBy,
-    });
+    };
   }
 
   private legEvent(f: PlanEntryFill, kind: LegKind, qty: number, lots: number, note?: string): Omit<NewPlanEvent, 'planId' | 'version'> {

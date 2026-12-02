@@ -23,6 +23,10 @@ describe('202612011000_trade_plans migration (expand-only)', () => {
     );
   });
 
+  it('keeps one leg per app order with a partial unique index on signal_order_id', () => {
+    expect(readSql()).toMatch(/CREATE UNIQUE INDEX "trade_plan_legs_signal_order_key" ON "trade_plan_legs"\("signal_order_id"\) WHERE "signal_order_id" IS NOT NULL/);
+  });
+
   it('adds nullable plan columns to signal_orders', () => {
     const sql = readSql();
     expect(sql).toMatch(/ALTER TABLE "signal_orders" ADD COLUMN "plan_id" TEXT/);

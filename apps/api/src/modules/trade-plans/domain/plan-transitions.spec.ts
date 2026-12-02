@@ -1,5 +1,5 @@
 import { parseTradePlansConfig } from '../trade-plans.config';
-import { applyDecision, applyOwnerEvent, resolvePendingAdd, transitionProblems } from './plan-transitions';
+import { applyDecision, applyOwnerEvent, planExpiryMs, resolvePendingAdd, transitionProblems } from './plan-transitions';
 import { BAR_MS, type PlanBody, type PlanDecision, type TradePlanRow, type WaitFor } from './plan.types';
 
 const BAR = Date.UTC(2026, 11, 1, 7, 15); // 12:45 IST bar open
@@ -340,5 +340,35 @@ describe('applyOwnerEvent — the owner always wins', () => {
 
   it('a terminal plan ignores owner events', () => {
     expect(applyOwnerEvent(plan({ status: 'DONE' }), { kind: 'OWNER_EXIT', price: 1 }, NOW)).toEqual({ patch: {}, events: [], effects: [{ kind: 'NONE' }] });
+  });
+});
+
+describe('applyDecision — consumeWait (scheduler: a met EXIT / ADD wait in the same write)', () => {
+  const w = wait({ id: 'w-exit', then: 'EXIT' });
+  it('EXIT with consumeWait → WAIT_MET (payload kept) then the exit; waitFor cleared, no WAIT_CANCELLED', () => {
+    const r = applyDecision(plan({}, { waitFor: w }), dec({ action: 'EXIT' }), { ...ctx({ actor: 'code' as never }), consumeWait: { waitId: 'w-exit', payload: { waitId: 'w-exit', then: 'EXIT' } } });
+    expect(kinds(r)).toEqual(['WAIT_MET', 'STATUS']);
+    expect(r.events[0].payload).toEqual({ waitId: 'w-exit', then: 'EXIT' });
+    expect(r.patch.body?.waitFor).toBeNull();
+    expect(r.effects).toEqual([{ kind: 'EXIT' }]);
+  });
+  it('ADD with consumeWait → WAIT_MET + pendingAdd in one patch', () => {
+    const r = applyDecision(plan({}, { waitFor: { ...w, then: 'ADD' } }), dec({ action: 'ADD', lots: 1 }), { ...ctx(), consumeWait: { waitId: 'w-exit', payload: { then: 'ADD' } } });
+    expect(kinds(r)).toEqual(['WAIT_MET']);
+    expect(r.patch.body?.waitFor).toBeNull();
+    expect((r.patch.body as unknown as { pendingAdd: unknown }).pendingAdd).toBeTruthy();
+  });
+  it('a different wait id → nothing consumed', () => {
+    const r = applyDecision(plan({}, { waitFor: w }), dec({ action: 'ADD', lots: 1 }), { ...ctx(), consumeWait: { waitId: 'other', payload: {} } });
+    expect(kinds(r)).toEqual([]);
+    expect(r.patch.body?.waitFor?.id).toBe('w-exit');
+  });
+});
+
+describe('planExpiryMs', () => {
+  it('earliest of body.expiresAt and validUntil; neither → -Infinity', () => {
+    expect(planExpiryMs(plan({ validUntil: new Date('2026-12-01T09:00:00.000Z') }))).toBe(Date.parse('2026-12-01T09:00:00.000Z'));
+    expect(planExpiryMs(plan({ validUntil: new Date('2026-12-01T11:00:00.000Z') }))).toBe(Date.parse('2026-12-01T10:00:00.000Z'));
+    expect(planExpiryMs(plan({ validUntil: null as unknown as Date }, { expiresAt: 'x' }))).toBe(Number.NEGATIVE_INFINITY);
   });
 });

@@ -43,6 +43,8 @@ export interface PlanApplyContext {
   barTs: number;
   /** The caller's own checks (e.g. validatePlanDecision), re-run on whatever version the write is attempted against. */
   revalidate?: (plan: TradePlanRow) => string[];
+  /** The scheduler's met WAIT_FOR: WAIT_MET + wait cleared in the same write as the decision (DecisionContext.consumeWait). */
+  consumeWait?: { waitId: string; payload: Record<string, unknown> } | null;
 }
 
 /** Write attempts for an owner/app event: the owner always wins, so it re-reads and re-applies a few times. */
@@ -94,7 +96,7 @@ export class PlanStore {
       const problems = [...new Set<string>([...transitionProblems(plan, d), ...(ctx.revalidate ? ctx.revalidate(plan) : [])])];
       if (problems.length) return { ok: false, reason: 'INVALID', problems };
 
-      const t = applyDecision(plan, d, { actor: ctx.actor, now: ctx.now, cfg: this.cfg, cancelWait: reply.cancelWait });
+      const t = applyDecision(plan, d, { actor: ctx.actor, now: ctx.now, cfg: this.cfg, cancelWait: reply.cancelWait, consumeWait: ctx.consumeWait ?? null });
       const written = await this.write(plan, t, ctx.barTs);
       if (written) return { ok: true, plan: written, effects: t.effects };
 

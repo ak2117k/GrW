@@ -8,12 +8,15 @@ import { isPaperTracker } from '../../trade-sentinel/paper/paper-tracker';
 import { ownerChange } from '../domain/owner-rules';
 import { isTerminal } from '../domain/plan-transitions';
 import { BAR_MS, waitSinceTs, type NewPlanEvent, type TradePlanRow, type WaitCondition } from '../domain/plan.types';
+import { planVenue } from '../domain/plan-venue';
+import { PLAN_CRON_OFFSET_MS } from '../domain/schedule';
 import { evaluateWait } from '../domain/wait-for';
 import { TradePlanRepository, type PlanEventRow, type PlanLegRow } from '../repositories/trade-plan.repository';
 import { parseTradePlansConfig, type TradePlansConfig } from '../trade-plans.config';
 import { TRADE_PLANS_CONFIG, type LookReason } from '../trade-plans.tokens';
 import { PlanActuator, type ActResult } from './plan-actuator.service';
 import { PLAN_AGENT_KIND, PlanLookService } from './plan-look.service';
+import { releaseDeadEntry } from './plan-entry-release';
 import { PlanStore } from './plan-store.service';
 
 /** agent_instances row the scheduler (Task 23) heartbeats on every pass. */
@@ -30,8 +33,7 @@ export const SILENT_CHECK_MS = 5 * 60_000;
  * the scheduler (Task 23 should import it). A wait met on a bar is the scheduler's to act on only when THIS process was
  * already up at that bar's pass (bootAt <= bar close + offset); otherwise the pass ran in no process → stale.
  */
-export { PLAN_CRON_OFFSET_MS } from '../domain/schedule';
-import { PLAN_CRON_OFFSET_MS } from '../domain/schedule';
+export { PLAN_CRON_OFFSET_MS };
 /** Exit retries: at most one per 15m bar, at most this many, then a terminal ops alert. */
 export const MAX_EXIT_RETRIES = 4;
 /** Exit refusals that are configuration, not transient: never retried. */
@@ -40,8 +42,6 @@ const CONFIG_REFUSALS = ['EXIT_AUTHORITY_OFF', 'NO_EXIT_AUTHORITY'];
 const BAR_HISTORY_MS = 7 * 86_400_000;
 /** Events read for the WAIT_MET / STAND_ASIDE markers. */
 const EVENTS_READ = 50;
-/** signal_orders statuses that never filled into a position. */
-const DEAD_ORDER_STATUSES = ['FAILED', 'REJECTED', 'CANCELLED'];
 /** ai_exit_executions statuses meaning the app is exiting (or has exited) the tracker (same set as the adoption sweep). */
 const APP_EXIT_STATUSES = ['CLAIMED', 'PLACED', 'FILLED'];
 const FAILED_UNKNOWN_FATE = (e: { status: string; reason?: string | null; brokerOrderId?: string | null }) =>
@@ -85,8 +85,8 @@ const istHm = (ms: number) => new Date(ms + IST_MS).toISOString().slice(11, 16);
 const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
 /** The next 15m close strictly after `now`. */
 const nextClose = (now: Date) => new Date((Math.floor(now.getTime() / BAR_MS) + 1) * BAR_MS);
-/** Venue whose clock a plan lives by: its underlying's line, else its contract's, else NSE (the narrowest session). */
-const venueOf = (p: TradePlanRow): string => p.body?.underlyingRef?.exchange || p.body?.contract?.exchange || 'NSE';
+/** Venue whose clock a plan lives by: the shared planVenue (underlyingRef → contract → MCX underlying name → NSE). */
+const venueOf = (p: TradePlanRow): string => planVenue(p);
 /** The venue's session open today (IST) as an instant. */
 function sessionOpenAt(exchange: string, now: Date): number {
   const d = new Date(now.getTime() + IST_MS);
@@ -358,22 +358,10 @@ export class PlanRecoveryService implements OnApplicationBootstrap, OnModuleDest
     }
   }
 
-  /** ENTRY_PENDING whose newest plan entry order died unfilled → WATCHING (not an exit: no `to`). */
+  /** ENTRY_PENDING whose newest plan entry order died unfilled → WATCHING (shared helper; not an exit: no `to`). */
   private async releaseDeadEntry(plan: TradePlanRow, now: Date): Promise<TradePlanRow | null> {
     if (!this.prisma) return null;
-    const o = (await this.prisma.signalOrder.findFirst({
-      where: { planId: plan.id, planIntent: { in: ['ENTRY', 'REENTRY'] } },
-      orderBy: { createdAt: 'desc' },
-      select: { id: true, status: true, fillQty: true, createdAt: true },
-    })) as { id: string; status: string; fillQty: number | null } | null;
-    if (!o || !DEAD_ORDER_STATUSES.includes(o.status) || (fin(o.fillQty) && o.fillQty > 0)) return null;
-    return this.locked(plan, (p) => {
-      if (p.status !== 'ENTRY_PENDING') return null;
-      return {
-        patch: { status: 'WATCHING' },
-        events: [this.ev(p, now, 'STATUS', { from: 'ENTRY_PENDING', status: 'WATCHING', cause: `ENTRY_ORDER_${o.status}`, orderId: o.id, note: 'recovery: the entry order died unfilled; not an exit' }, null)],
-      };
-    });
+    return releaseDeadEntry({ prisma: this.prisma, repo: this.repo }, plan, now, { by: 'recovery' });
   }
 
   /** STOOD_ASIDE → WATCHING when untilAt passed or the `until` condition was met on a closed bar. */

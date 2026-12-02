@@ -23,12 +23,14 @@ export const barBoundary = (now: Date | number): number => Math.floor((typeof no
 export const nextClose = (now: Date): Date => new Date(barBoundary(now) + BAR_MS);
 
 /**
- * May a wait met on the bar opening at `metBarTs` be ACTED on by a pass at `nowMs`? Only when that bar is the LATEST
- * closed bar the pass read and the pass is within WAIT_FIRE_GRACE_MS of its close. Anything else (an older bar = a
- * missed pass, or a late pass) is stale.
+ * May a wait met on the bar opening at `metBarTs` be ACTED on at `nowMs` (the decision time, not the pass start)? Only
+ * when that bar is the LATEST closed bar the pass read and `nowMs` is within WAIT_FIRE_GRACE_MS of the bar's REAL end
+ * (`barEndMs`: the venue's analysis-session end when it comes first, e.g. MCX 23:45 bucket → 23:55; default open + 15m).
+ * Anything else (an older bar = a missed pass, or a late decision) is stale.
  */
-export function waitMetFresh(metBarTs: number | null | undefined, lastClosedBarTs: number | null | undefined, nowMs: number): boolean {
+export function waitMetFresh(metBarTs: number | null | undefined, lastClosedBarTs: number | null | undefined, nowMs: number, barEndMs?: number | null): boolean {
   if (typeof metBarTs !== 'number' || !Number.isFinite(metBarTs)) return false;
   if (typeof lastClosedBarTs !== 'number' || metBarTs !== lastClosedBarTs) return false;
-  return nowMs < metBarTs + BAR_MS + WAIT_FIRE_GRACE_MS;
+  const end = typeof barEndMs === 'number' && Number.isFinite(barEndMs) ? barEndMs : metBarTs + BAR_MS;
+  return nowMs < end + WAIT_FIRE_GRACE_MS;
 }

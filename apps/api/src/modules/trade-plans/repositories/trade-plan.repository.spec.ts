@@ -1,5 +1,5 @@
 import { Prisma } from '@prisma/client';
-import { LATE_GRACE_MS, SETTLE_MS, TradePlanRepository } from './trade-plan.repository';
+import { bucketEnd, LATE_GRACE_MS, SETTLE_MS, TradePlanRepository } from './trade-plan.repository';
 import { capturedSql } from '../../market-hub/testing/captured-sql';
 import { analysisMinuteFilter } from '../../market-hub/candles/session-sql';
 import type { NewPlan, PlanBody } from '../domain/plan.types';
@@ -520,5 +520,30 @@ describe('TradePlanRepository', () => {
       expect(arg.where).toEqual({ planId: 'p1', action: 'RE_ENTER', at: { gte: since }, payload: { path: ['meta', 'source'], equals: 'LEGACY_CONTINUATION' } });
       expect(await new TradePlanRepository(prismaMock() as never).continuationFiredSince('p1', since)).toBe(false);
     });
+  });
+});
+
+describe('TradePlanRepository.touchSchedule / bucketEnd (Task 23 r1)', () => {
+  it('touchSchedule: updateMany on a non-terminal row, NO version increment', async () => {
+    const p = prismaMock();
+    p.tradePlan.updateMany.mockResolvedValueOnce({ count: 1 });
+    const at = new Date('2026-12-02T05:30:20Z');
+    const next = new Date('2026-12-02T05:45:00Z');
+    expect(await new TradePlanRepository(p as never).touchSchedule('p1', { lastLookAt: at, nextLookAt: next })).toBe(true);
+    const arg = (p.tradePlan.updateMany.mock.calls[0] as unknown as [{ where: unknown; data: Record<string, unknown> }])[0];
+    expect(arg.where).toEqual({ id: 'p1', status: { notIn: ['DONE', 'CANCELLED'] } });
+    expect(arg.data).toEqual({ lastLookAt: at, nextLookAt: next });
+    expect(arg.data).not.toHaveProperty('version');
+  });
+  it('touchSchedule without lastLookAt writes only nextLookAt; a terminal / missing row → false', async () => {
+    const p = prismaMock();
+    const next = new Date('2026-12-02T05:45:00Z');
+    expect(await new TradePlanRepository(p as never).touchSchedule('p1', { nextLookAt: next })).toBe(false);
+    const arg = (p.tradePlan.updateMany.mock.calls[0] as unknown as [{ data: Record<string, unknown> }])[0];
+    expect(arg.data).toEqual({ nextLookAt: next });
+  });
+  it('bucketEnd: an MCX 23:45 bucket ends 23:55; an NSE 10:45 bucket ends 11:00', () => {
+    expect(bucketEnd('MCX', IST('2026-12-02T23:45:00').getTime())).toBe(IST('2026-12-02T23:55:00').getTime());
+    expect(bucketEnd('NSE', IST('2026-12-02T10:45:00').getTime())).toBe(IST('2026-12-02T11:00:00').getTime());
   });
 });

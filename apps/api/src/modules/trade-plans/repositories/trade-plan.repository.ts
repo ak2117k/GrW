@@ -88,6 +88,11 @@ function bucketBounds(exchange: string, b: number): { end: number; lastMinute: n
   return { end, lastMinute: end - MINUTE_MS };
 }
 
+/** When the 15m bucket opening at `b` really ends on `exchange` (the analysis-session end when it comes first: MCX 23:45 → 23:55). */
+export function bucketEnd(exchange: string, b: number): number {
+  return bucketBounds(exchange, b).end;
+}
+
 const NOT_TERMINAL = { notIn: [...TERMINAL_PLAN_STATUSES] as string[] };
 /** Order rows that never became a re-entry (the order gate counts every other status, pending included). */
 const DEAD_ORDER_STATUSES = ['FAILED', 'REJECTED', 'CANCELLED'];
@@ -280,6 +285,17 @@ export class TradePlanRepository implements PlanGateReader {
       orderBy: { createdAt: 'asc' },
     });
     return rows.map((r) => toPlan(r as unknown as Row));
+  }
+
+  /**
+   * Scheduler bookkeeping WITHOUT a version bump (a look in flight never loses its write to it): nextLookAt and,
+   * when given, lastLookAt, on a non-terminal row only. false = row missing or terminal.
+   */
+  async touchSchedule(id: string, f: { lastLookAt?: Date; nextLookAt: Date | null }): Promise<boolean> {
+    const data: Prisma.TradePlanUpdateManyMutationInput = { nextLookAt: f.nextLookAt };
+    if (f.lastLookAt !== undefined) data.lastLookAt = f.lastLookAt;
+    const res = await this.prisma.tradePlan.updateMany({ where: { id, status: NOT_TERMINAL }, data });
+    return res.count > 0;
   }
 
   /** Optimistic lock: writes only when the row is still at `expectedVersion`, bumping it by one. null = stale / gone. */

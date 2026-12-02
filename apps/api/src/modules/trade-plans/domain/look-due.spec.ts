@@ -97,4 +97,11 @@ describe('schedule', () => {
     expect(waitMetFresh(last - BAR_MS, last, T + CRON_OFFSET_MS)).toBe(false); // older bar = missed pass
     expect(waitMetFresh(null, last, T + CRON_OFFSET_MS)).toBe(false);
   });
+
+  it('a bucket that ends early (MCX 23:45 → 23:55) is judged from its real end', () => {
+    const b = Date.parse('2026-12-02T23:45:00+05:30');
+    const end = Date.parse('2026-12-02T23:55:00+05:30');
+    expect(waitMetFresh(b, b, end + 30_000, end)).toBe(true);
+    expect(waitMetFresh(b, b, end + 61_000, end)).toBe(false);
+  });
 });

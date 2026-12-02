@@ -354,3 +354,15 @@ describe('PlanStore.create / instruct / report', () => {
     expect(repo.events).toHaveLength(1);
   });
 });
+
+describe('PlanStore.apply consumeWait', () => {
+  it('EXIT with consumeWait → WAIT_MET and the exit in ONE write; wait cleared', async () => {
+    const w = { id: 'w1', condition: { kind: 'CLOSE_BELOW' as const, level: 25860, closes: 1 as const }, then: 'EXIT' as const, setAt: '', setBarTs: BAR - BAR_MS, expiresAt: '2026-12-01T09:00:00.000Z', reason: 'r' };
+    const { repo, store } = make([seed({ body: body({ waitFor: w }) })]);
+    const res = await store.apply('p1', reply({ action: 'EXIT' }), { actor: 'code', now: NOW, barTs: BAR, consumeWait: { waitId: 'w1', payload: { waitId: 'w1', then: 'EXIT' } } });
+    expect(res.ok).toBe(true);
+    expect(repo.updates).toBe(1);
+    expect(repo.events.map((e) => e.kind)).toEqual(['WAIT_MET', 'STATUS']);
+    expect(repo.rows.get('p1')!.body.waitFor).toBeNull();
+  });
+});

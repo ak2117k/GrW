@@ -56,6 +56,11 @@ export interface DecisionContext {
   cfg: TradePlansConfig;
   /** The look's reason for cancelling an active WAIT_FOR (PlanReply.cancelWait), else null. */
   cancelWait: string | null;
+  /**
+   * The scheduler acting on a met WAIT_FOR (EXIT / ADD): when the plan's active wait has this id, the same patch writes
+   * one WAIT_MET event with `payload` and clears the wait, so the met wait and its action land in ONE transaction.
+   */
+  consumeWait?: { waitId: string; payload: Record<string, unknown> } | null;
 }
 
 export type OwnerEvent =
@@ -115,7 +120,10 @@ export function transitionProblems(plan: TradePlanRow, d: PlanDecision): Transit
 }
 
 /** Earliest of body.expiresAt and validUntil (ms); NaN-safe: an unparseable one is ignored, none → -Infinity (expired). */
-function expiryMs(plan: TradePlanRow): number {
+export function planExpiryMs(plan: Pick<TradePlanRow, 'body' | 'validUntil'>): number {
+  return expiryMs(plan);
+}
+function expiryMs(plan: Pick<TradePlanRow, 'body' | 'validUntil'>): number {
   const c = [Date.parse(plan.body?.expiresAt ?? ''), plan.validUntil instanceof Date ? plan.validUntil.getTime() : Number.NaN].filter(Number.isFinite);
   return c.length ? Math.min(...c) : Number.NEGATIVE_INFINITY;
 }
@@ -158,7 +166,8 @@ class Builder {
   }
 
   cancelWait(reason: string, onlyIf?: (w: WaitFor) => boolean): void {
-    const w = this.plan.body?.waitFor;
+    // The current body: a wait consumed earlier in this transition is not cancelled again.
+    const w = (this.body ?? this.plan.body)?.waitFor;
     if (!w || (onlyIf && !onlyIf(w))) return;
     this.event('WAIT_CANCELLED', { waitId: w.id, reason });
     this.editBody((b) => {
@@ -185,6 +194,13 @@ export function applyDecision(plan: TradePlanRow, d: PlanDecision, ctx: Decision
   if (isTerminal(plan.status)) return NOTHING();
   const b = new Builder(plan, ctx.actor, ctx.now, fin(d.barTs) ? d.barTs : null);
   b.patch.lastLookAt = ctx.now;
+  const consume = ctx.consumeWait;
+  if (consume && consume.waitId && plan.body?.waitFor?.id === consume.waitId) {
+    b.event('WAIT_MET', consume.payload);
+    b.editBody((body) => {
+      body.waitFor = null;
+    });
+  }
   const cancelReason = reasonOf(ctx.cancelWait, d.reason);
   const reentriesPerPlan = fin(ctx.cfg?.reentriesPerPlan) ? ctx.cfg.reentriesPerPlan : TRADE_PLAN_DEFAULTS.reentriesPerPlan;
 

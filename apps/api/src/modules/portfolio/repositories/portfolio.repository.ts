@@ -1,3 +1,4 @@
+import { learningPaperWhere, notLearningPaperWhere } from '../../trade-engine/domain/paper-book';
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { SYSTEM_USER_ID } from '../../../common/tenant/tenant.constants';
@@ -255,6 +256,7 @@ export class PortfolioRepository {
     from?: Date;
     to?: Date;
     strategy?: string;
+    paperLive?: string;
     segment?: string;
     status?: string;
     side?: string;
@@ -276,6 +278,9 @@ export class PortfolioRepository {
     if (options.strategy) where.strategy = options.strategy;
     if (options.status) where.status = options.status;
     if (options.side) where.side = options.side;
+    if (options.paperLive === 'live') where.isPaperTrade = false;
+    if (options.paperLive === 'paper') Object.assign(where, { isPaperTrade: true, ...notLearningPaperWhere });
+    if (options.paperLive === 'learning') Object.assign(where, { isPaperTrade: true, ...learningPaperWhere });
     // M5: filter by entry-time market regime + structured exit reason.
     if (options.vixRegime) where.vixRegimeAtEntry = options.vixRegime;
     if (options.exitReasonTag) where.exitReasonTag = options.exitReasonTag;

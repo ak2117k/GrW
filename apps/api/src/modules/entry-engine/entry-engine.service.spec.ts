@@ -280,6 +280,19 @@ describe('engine paper trade', () => {
     expect(instruments.upsertInstrument).toHaveBeenCalledWith(expect.objectContaining({ symbol: 'CRUDEOIL17NOV269650PE', optionType: 'PE', strike: 9650, name: 'CRUDEOIL' }));
   });
 
+  it('what live would refuse is opened as Learning; what live would take is normal paper', async () => {
+    const exec = { executeTrade: jest.fn(async (_d: unknown) => ({ id: 't9', entryPrice: 250.4, status: 'OPEN' })) };
+    const open = async (refusal: unknown, extra: object = {}) => {
+      exec.executeTrade.mockClear();
+      const svc = new EntryEnginePaperService(exec as never, { findInstrumentId: async () => 'i1' } as never, {} as never, { refusal: async () => refusal } as never);
+      await svc.open({ ...input, ...extra });
+      return (exec.executeTrade.mock.calls[0][0] as { entryTags: string[] }).entryTags;
+    };
+    expect(await open(null)).not.toContain('paper-learning');
+    expect(await open({ key: 'funds', why: 'short' })).toEqual(expect.arrayContaining(['paper-learning', 'paper-why:mirror-funds', 'decision:d1']));
+    expect(await open(null, { liveRefused: 'NO_FUNDS' })).toContain('paper-learning');
+  });
+
   it('a failed paper open is a reason, never a throw', async () => {
     const exec = { executeTrade: jest.fn(async () => { throw new Error('Trade rejected: Max concurrent positions reached'); }) };
     const svc = new EntryEnginePaperService(exec as never, { findInstrumentId: jest.fn(async () => 'i1') } as never, {} as never);

@@ -96,17 +96,6 @@ export default function TradeFilters({
         <option value="COMMODITY">Commodity</option>
       </select>
 
-      {/* Paper/Live */}
-      <select
-        value={filters.paperLive}
-        onChange={(e) => onFilterChange({ paperLive: e.target.value })}
-        className={selectClass}
-      >
-        <option value="all">All Types</option>
-        <option value="paper">Paper Only</option>
-        <option value="live">Live Only</option>
-      </select>
-
       {/* M5: VIX regime at entry */}
       <select
         value={filters.vixRegime}

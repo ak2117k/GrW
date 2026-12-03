@@ -1,10 +1,12 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { TradeExecutionService } from '../trade-engine/services/trade-execution.service';
 import { TradeRepository } from '../trade-engine/repositories/trade.repository';
 import type { ExecuteTradeDto } from '../trade-engine/dto/trade.dto';
 import { MarketDataRepository } from '../market-data/repositories/market-data.repository';
 import type { EntryPlan } from '../signal-trader/domain/gate';
-import { decisionTag } from '../signal-trader/domain/paper';
+import { PAPER_WHY_TAG, decisionTag } from '../signal-trader/domain/paper';
+import { PAPER_LEARNING_TAG } from '../trade-engine/domain/paper-book';
+import { PaperMirrorService } from './paper-mirror.service';
 import { ENGINE_ENTRY_SOURCE, ENGINE_ENTRY_STRATEGY, ENGINE_ENTRY_TAG, ENGINE_UNDERLYING_TAG } from './entry-engine.config';
 
 export interface EnginePaperInput {
@@ -16,6 +18,8 @@ export interface EnginePaperInput {
   /** Contract expiry YYYY-MM-DD. */
   expiry: string;
   why: string;
+  /** Live already refused this entry (the limit it hit): it opens as Learning, not paper. */
+  liveRefused?: string;
   /**
    * Another PAPER-only caller's identity (the re-entry watch, 2026-11-05): its strategy / source / tags and the
    * entryReason label. Absent ⇒ the entry engine's own. isPaper stays true either way.
@@ -70,6 +74,7 @@ export class EntryEnginePaperService {
     private readonly exec: TradeExecutionService,
     private readonly trades: TradeRepository,
     private readonly instruments: MarketDataRepository,
+    @Optional() private readonly mirror?: PaperMirrorService,
   ) {}
 
   async open(i: EnginePaperInput): Promise<EnginePaperResult> {
@@ -77,6 +82,12 @@ export class EntryEnginePaperService {
       await this.ensureInstrument(i);
       const dto = enginePaperDto(i);
       if ((dto as { isPaper?: boolean }).isPaper !== true) throw new Error('engine entries are paper only');
+      // Paper mirrors live: what live would refuse is still opened for the review, but as Learning.
+      const refused = i.liveRefused ? { key: `live-${i.liveRefused}`, why: `live refused it: ${i.liveRefused}` } : await this.mirror?.refusal({ plan: i.plan, kind: i.kind, strike: i.strike });
+      if (refused) {
+        dto.entryTags = [...(dto.entryTags ?? []), PAPER_LEARNING_TAG, `${PAPER_WHY_TAG}${i.liveRefused ? refused.key : `mirror-${refused.key}`}`];
+        this.logger.log(`[entry-engine] ${i.plan.tradingsymbol} opens as Learning: ${refused.why}`);
+      }
       const trade = await this.exec.executeTrade(dto);
       this.logger.warn(`[entry-engine] PAPER BUY ${i.plan.tradingsymbol} x${i.plan.qty} @ ${trade.entryPrice ?? i.plan.ltp} (decision ${i.decisionId}, trade ${trade.id})`);
       return { ok: true, tradeId: trade.id, entryPrice: trade.entryPrice ?? null };

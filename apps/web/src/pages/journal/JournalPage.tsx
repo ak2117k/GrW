@@ -70,17 +70,18 @@ function statusVariant(
 
 const STRATEGIES = ['rsi-reversal', 'ema-crossover', 'vwap-deviation', 'breakout', 'momentum'];
 
-type JournalTab = 'live' | 'paper';
+type JournalTab = 'live' | 'paper' | 'learning';
 
 const JOURNAL_TABS: Array<{ key: JournalTab; label: string }> = [
   { key: 'live', label: 'Live' },
   { key: 'paper', label: 'Paper' },
+  { key: 'learning', label: 'Learning' },
 ];
 
 /**
  * Trade Journal: "Live" (default) = real broker trades with who closed each
- * (AI agent / manual / model / price trigger); "Paper" = the simulated trades
- * table journal as before. Each tab fetches only while it is shown.
+ * (AI agent / manual / model / price trigger); "Paper" = simulated trades that live
+ * would have taken; "Learning" = the ones live refused or could not fill (not in paper P&L). Each tab fetches only while it is shown.
  */
 export default function JournalPage() {
   const [tab, setTab] = useState<JournalTab>('live');
@@ -91,12 +92,12 @@ export default function JournalPage() {
         <h1 className="text-2xl font-bold text-[var(--color-text-primary)]">Trade Journal</h1>
       </div>
       <Tabs tabs={JOURNAL_TABS} activeTab={tab} onChange={(k) => setTab(k as JournalTab)} />
-      {tab === 'live' ? <LiveJournal /> : <PaperJournal />}
+      {tab === 'live' ? <LiveJournal /> : <PaperJournal key={tab} book={tab} />}
     </div>
   );
 }
 
-function PaperJournal() {
+function PaperJournal({ book }: { book: 'paper' | 'learning' }) {
   const {
     trades,
     totalCount,
@@ -107,7 +108,7 @@ function PaperJournal() {
     setFilters,
     pageSize,
     refetch,
-  } = useTradeJournal();
+  } = useTradeJournal(book);
 
   const [selectedTrade, setSelectedTrade] = useState<Trade | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
@@ -445,7 +446,7 @@ function PaperJournal() {
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-3">
           <span className="text-xs text-gray-500">
-            Paper trades{totalCount > 0 ? ` · ${totalCount} trade${totalCount !== 1 ? 's' : ''}` : ''}
+            {book === 'paper' ? 'Paper trades' : 'Trades live refused or could not fill (not counted in paper P&L)'}{totalCount > 0 ? ` · ${totalCount} trade${totalCount !== 1 ? 's' : ''}` : ''}
           </span>
         </div>
         <button

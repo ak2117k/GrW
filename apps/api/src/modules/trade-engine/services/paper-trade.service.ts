@@ -11,6 +11,7 @@ import {
   TickData,
 } from '../../../common/interfaces/broker-adapter.interface';
 import { TradeRepository } from '../repositories/trade.repository';
+import { isLearningPaper } from '../domain/paper-book';
 import {
   MarketFeedService,
   BROKER_ADAPTER_TOKEN,
@@ -169,6 +170,8 @@ export class PaperTradeService implements OnModuleInit {
       const positions = new Map<string, VirtualPosition>();
 
       for (const t of paperTrades) {
+        // Learning trades (live refused them) never touched the balance.
+        if (isLearningPaper(t)) continue;
         // A trade is "still open" ONLY if its status is one of the open
         // statuses the rest of the platform recognises (the same set
         // TradeRepository.getOpenTrades() filters on). Every other status
@@ -300,8 +303,9 @@ export class PaperTradeService implements OnModuleInit {
    * Simulate order execution.
    * MARKET orders fill immediately at LTP with slippage.
    * LIMIT / STOPLOSS orders are stored as pending and checked on every tick.
+   * `offBook` (a Learning trade, MARKET only): priced the same, but the balance and positions stay untouched.
    */
-  async simulateOrder(request: OrderRequest): Promise<OrderResponse> {
+  async simulateOrder(request: OrderRequest, offBook = false): Promise<OrderResponse> {
     const orderId = `PAPER-${uuidv4().slice(0, 8).toUpperCase()}`;
 
     this.logger.log(
@@ -309,7 +313,7 @@ export class PaperTradeService implements OnModuleInit {
     );
 
     if (request.orderType === 'MARKET') {
-      return this.fillMarketOrder(orderId, request);
+      return this.fillMarketOrder(orderId, request, offBook);
     }
 
     // LIMIT / STOPLOSS / STOPLOSS_MARKET: store as pending
@@ -693,6 +697,7 @@ export class PaperTradeService implements OnModuleInit {
   private async fillMarketOrder(
     orderId: string,
     request: OrderRequest,
+    offBook = false,
   ): Promise<OrderResponse> {
     let ltp = this.ltpCache.get(request.token) ?? request.price ?? 0;
 
@@ -714,16 +719,18 @@ export class PaperTradeService implements OnModuleInit {
       }
     }
 
-    return this.fillAtPrice(orderId, request, ltp);
+    return this.fillAtPrice(orderId, request, ltp, offBook);
   }
 
   private fillAtPrice(
     orderId: string,
     request: OrderRequest,
     basePrice: number,
+    offBook = false,
   ): OrderResponse {
     const slippage = this.calculateSlippage(basePrice, request.side);
     const fillPrice = basePrice + slippage;
+    if (offBook) return { orderId, status: 'FILLED', fillPrice, message: `Learning trade filled at ${fillPrice.toFixed(2)}` };
 
     // Update virtual balance
     // MCX: x the contract value factor (GOLD: Rs 100 per point per master-lot unit); 1 elsewhere.

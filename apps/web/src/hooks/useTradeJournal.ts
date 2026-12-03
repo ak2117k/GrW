@@ -16,7 +16,6 @@ export interface JournalFilters {
   status: string;
   strategy: string;
   segment: string;
-  paperLive: string;
   sortBy: string;
   // M5: filter by the regime/exit-reason fields captured at entry/exit.
   // 'all' is treated as "no filter" — same convention as status/strategy.
@@ -30,7 +29,6 @@ const defaultFilters: JournalFilters = {
   status: 'all',
   strategy: 'all',
   segment: 'all',
-  paperLive: 'all',
   sortBy: 'date',
   vixRegime: 'all',
   exitReasonTag: 'all',
@@ -38,7 +36,8 @@ const defaultFilters: JournalFilters = {
 
 const PAGE_SIZE = 20;
 
-export function useTradeJournal() {
+/** `book`: 'paper' = what live would have done; 'learning' = trades live refused or could not fill. */
+export function useTradeJournal(book: 'paper' | 'learning' = 'paper') {
   const [trades, setTrades] = useState<Trade[]>([]);
   const [totalCount, setTotalCount] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
@@ -66,7 +65,7 @@ export function useTradeJournal() {
       if (filters.status !== 'all') params.status = filters.status;
       if (filters.strategy !== 'all') params.strategy = filters.strategy;
       if (filters.segment !== 'all') params.segment = filters.segment;
-      if (filters.paperLive !== 'all') params.paperLive = filters.paperLive;
+      params.paperLive = book;
       if (filters.sortBy) params.sortBy = filters.sortBy;
       if (filters.vixRegime && filters.vixRegime !== 'all') {
         params.vixRegime = filters.vixRegime;
@@ -112,7 +111,7 @@ export function useTradeJournal() {
     } finally {
       if (!silent) setIsLoading(false);
     }
-  }, [page, filters]);
+  }, [page, filters, book]);
 
   const fetchTrades = useCallback(() => load(false), [load]);
 

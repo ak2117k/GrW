@@ -44,6 +44,11 @@ export class JournalFilterDto extends DateRangeDto {
   @IsString()
   segment?: string;
 
+  @ApiPropertyOptional({ enum: ['paper', 'learning', 'live'], description: 'paper = what live would have done; learning = what live refused' })
+  @IsOptional()
+  @IsString()
+  paperLive?: string;
+
   @ApiPropertyOptional({ description: 'Filter by trade status' })
   @IsOptional()
   @IsString()

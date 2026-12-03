@@ -39,8 +39,10 @@ export function paperWhyLabel(key: string): string {
 export function strategyLabel(strategy: string, entryTags?: readonly string[] | null): string {
   if (strategy === TELEGRAM_PAPER_STRATEGY) {
     const why = (entryTags ?? []).find((t) => t.startsWith(PAPER_WHY_TAG));
-    // Rows before 2026-11-12 carry no cause: say "Telegram paper", not the misleading "no funds".
-    return why ? `Telegram paper · ${paperWhyLabel(why.slice(PAPER_WHY_TAG.length))}` : 'Telegram paper';
+    // Rows before 2026-11-12 carry no cause: say "Telegram learning", not the misleading "no funds".
+    // Refused by live (or never filled) = Learning; SIGNAL_TRADING=paper = a normal paper trade.
+    if (why === `${PAPER_WHY_TAG}paper-mode`) return 'Telegram paper';
+    return why ? `Telegram learning · ${paperWhyLabel(why.slice(PAPER_WHY_TAG.length))}` : 'Telegram learning';
   }
   if (FIXED[strategy]) return FIXED[strategy];
   return strategy

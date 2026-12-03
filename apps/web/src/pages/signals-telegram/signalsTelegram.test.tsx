@@ -103,7 +103,7 @@ describe('paper (no funds)', () => {
     const html = renderToStaticMarkup(<SignalsTelegramView data={paperOverview} onTogglePaper={() => undefined} />);
     expect(html).toContain('data-testid="paper-toggle"');
     expect(html).toContain('Turn off (skip instead)');
-    expect(html).toContain('Paper (no funds)');
+    expect(html).toContain('Learning (live refused or could not fill)');
     expect(html.match(/data-testid="paper-row"/g)).toHaveLength(2);
     expect(html).toContain('1 closed · 1W/0L · P&amp;L ₹2,775');
     expect(html).toContain('0W/1L');

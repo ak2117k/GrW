@@ -148,9 +148,9 @@ function PaperToggle({ data, onToggle, busy }: { data: SignalOverview; onToggle?
 function PaperSection({ paper }: { paper: NonNullable<SignalOverview['paper']> }) {
   return (
     <section data-testid="paper-section">
-      <h2 className={cn('mb-2 text-sm font-semibold', PRIMARY)}>Paper (no funds)</h2>
+      <h2 className={cn('mb-2 text-sm font-semibold', PRIMARY)}>Learning (live refused or could not fill)</h2>
       <div className={CARD}>
-        <p className={cn('text-xs', MUTED)}>Last {paper.lookbackDays} days — signals taken on paper because the account lacked funds, next to the live ones.</p>
+        <p className={cn('text-xs', MUTED)}>Last {paper.lookbackDays} days — signals live refused or could not fill, followed on paper only to learn from. Not counted in paper P&amp;L.</p>
         <p className={cn('mt-1 text-sm', SECONDARY)} data-testid="paper-summary">
           Paper: <span className={TONE[paper.summary.pnl > 0 ? 'good' : paper.summary.pnl < 0 ? 'bad' : 'neutral']}>{outcomeLine(paper.summary)}</span>
         </p>

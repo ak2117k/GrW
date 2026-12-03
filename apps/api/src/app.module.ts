@@ -71,6 +71,7 @@ import { AiSetupsModule } from './modules/ai-setups/ai-setups.module';
 import { DeskManagerModule } from './modules/desk-manager/desk-manager.module';
 import { TradePlansModule } from './modules/trade-plans/trade-plans.module';
 import { ExitNoiseModule } from './modules/exit-noise/exit-noise.module';
+import { PaperMirrorModule } from './modules/entry-engine/paper-mirror.module';
 import { EntryEngineModule } from './modules/entry-engine/entry-engine.module';
 import { ReentryWatchModule } from './modules/reentry-watch/reentry-watch.module';
 import { GateGradesModule } from './modules/gate-grades/gate-grades.module';
@@ -364,6 +365,7 @@ import { PortfolioReviewModule } from './modules/portfolio-review/portfolio-revi
     // Entry engine stage 1 — news + trend + OI → ENTER_CE / ENTER_PE / NO_TRADE every 15 min, every
     // evaluation recorded (entry_engine_decisions). ENTRY_ENGINE=off|observe|paper (default observe:
     // records only); paper opens PAPER trades only (strategy ENGINE_ENTRY). Never a broker order.
+    PaperMirrorModule,
     EntryEngineModule,
     // Re-entry watch (2026-11-05): after an option exit, watch the underlying for a SAME / OPPOSITE re-entry.
     // REENTRY_WATCH=paper|off (default paper); PAPER trades only (strategy REENTRY_WATCH). Never a broker order.

@@ -499,13 +499,13 @@ export class ReentryWatchService {
   }
 
   /** The entry engine's contract pick (liquid ATM, nearest non-expiry-day expiry) + plan → PAPER open. */
-  private async openPaper(decisionId: string, key: string, underlying: string, v: ReentryVerdict, spot: number | null, at: Date): Promise<{ tradeId: string | null; note: string; plan: unknown; symbol?: string; price: number | null }> {
+  private async openPaper(decisionId: string, key: string, underlying: string, v: ReentryVerdict, spot: number | null, at: Date, liveRefused?: string): Promise<{ tradeId: string | null; note: string; plan: unknown; symbol?: string; price: number | null }> {
     const fail = (note: string) => ({ tradeId: null, note: `paper: not opened — ${note}`, plan: null, price: null });
     const planned = await this.planContract(decisionId, underlying, v, spot, at);
     if (!planned.ok) return fail(planned.reason);
     const { p, plan, kind, strike, expiry, ltp, pickNote } = planned;
     const r = await this.paper.open({
-      decisionId, plan: p, underlying, kind, strike, expiry, why: v.reasons[0] ?? '',
+      decisionId, plan: p, underlying, kind, strike, expiry, why: v.reasons[0] ?? '', ...(liveRefused ? { liveRefused } : {}),
       brand: {
         strategy: REENTRY_STRATEGY, source: REENTRY_SOURCE, label: `Re-entry watch ${v.direction?.toLowerCase()} direction`,
         tags: [REENTRY_TAG, decisionTag(decisionId), `underlying:${underlying.toUpperCase()}`, `${REENTRY_OF_TAG}${key}`, `reentry:${String(v.direction).toLowerCase()}`],
@@ -771,7 +771,7 @@ export class ReentryWatchService {
       await this.settleLive(s, { mode: 'paper', limit, detail });
       return { ...s.result, note };
     }
-    const opened = await this.openPaper(s.id, s.key, u, s.verdict, s.price, s.at);
+    const opened = await this.openPaper(s.id, s.key, u, s.verdict, s.price, s.at, limit);
     opened.note = `${opened.note}; live: ${limit} — ${detail} ${audit}`;
     if (s.judged) opened.note = `${opened.note}; ${s.judged.note}`;
     await this.repo.settleDecision(s.id, opened.tradeId, opened.note, opened.plan);

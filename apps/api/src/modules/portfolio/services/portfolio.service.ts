@@ -192,6 +192,7 @@ export class PortfolioService {
     from?: Date;
     to?: Date;
     strategy?: string;
+    paperLive?: string;
     segment?: string;
     status?: string;
     side?: string;

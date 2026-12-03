@@ -87,6 +87,7 @@ export class PortfolioController {
       to: dto.to ? new Date(dto.to) : undefined,
       strategy: dto.strategy,
       segment: dto.segment,
+      paperLive: dto.paperLive,
       status: dto.status,
       side: dto.side,
       vixRegime: dto.vixRegime,

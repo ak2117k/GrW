@@ -173,3 +173,24 @@ describe('order tracker auto STOPLOSS at entry under TRADE_AGENT_AUTHORITY', () 
     expect(t.broker.placeOrder).toHaveBeenCalledWith(expect.objectContaining({ orderType: 'STOPLOSS_MARKET', side: 'SELL', triggerPrice: 90 }));
   });
 });
+
+describe('paper mirrors live; Learning stays off the books', () => {
+  const close = async (t: object) => {
+    const h = harness(undefined as never);
+    Object.assign(h.trades.t1, { isPaperTrade: true, strategy: 'REENTRY_WATCH', entryTags: [], side: 'BUY', entryPrice: 100, ...t });
+    (h.trades.t1 as any).instrument = { symbol: 'NIFTY08DEC2626000CE', exchange: 'NFO', token: '1' };
+    await h.svc.closeTrade('t1', { exitPrice: 120 });
+    return h;
+  };
+  it('a paper exit fills worse than its trigger price, as real exits do', async () => {
+    const h = await close({});
+    expect((h.trades.t1 as any).exitPrice).toBeCloseTo(119.136, 3);
+    expect(h.paper.applyExitAccounting).toHaveBeenCalledTimes(1);
+  });
+  it('a Learning trade closes with its P&L recorded but never touches the paper balance', async () => {
+    const h = await close({ entryTags: ['paper-learning'] });
+    expect((h.trades.t1 as any).pnl).toBeGreaterThan(0);
+    expect(h.paper.simulateOrder).toHaveBeenCalledWith(expect.anything(), true);
+    expect(h.paper.applyExitAccounting).not.toHaveBeenCalled();
+  });
+});

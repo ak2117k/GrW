@@ -34,6 +34,7 @@ import {
   ExitReasonTag,
 } from '../dto/trade.dto';
 import { Trade, Prisma, TradeEventType } from '@prisma/client';
+import { isLearningPaper, paperExitFill } from '../domain/paper-book';
 import { computeOrderCharges } from './trade-charges';
 import { AUTHORITY_STATE, type AuthorityStatePort } from '../../exit-authority/exit-authority.tokens';
 import { sendOpsAlert } from '../../../common/utils/ops-alert';
@@ -169,6 +170,8 @@ export class TradeExecutionService {
       source,
     };
 
+    // A trade live refused: simulated and recorded, but outside the paper balance.
+    const learning = isPaperTrade && request.orderType === 'MARKET' && isLearningPaper(request);
     let orderId: string | undefined;
     let initialStatus = 'PENDING';
     let entryPrice: number | undefined;
@@ -177,7 +180,7 @@ export class TradeExecutionService {
     if (isPaperTrade) {
       // Paper trading — simulate the order
       const paperResponse =
-        await this.paperTradeService.simulateOrder(orderRequest);
+        await (learning ? this.paperTradeService.simulateOrder(orderRequest, true) : this.paperTradeService.simulateOrder(orderRequest));
       orderId = paperResponse.orderId;
 
       if (paperResponse.status === 'FILLED') {
@@ -382,7 +385,7 @@ export class TradeExecutionService {
         exchange: request.exchange,
         symbol: request.symbol,
       });
-      this.paperTradeService.applyEntryCharge(entryCharges.total);
+      if (!learning) this.paperTradeService.applyEntryCharge(entryCharges.total);
       await this.tradeRepository.updateTrade(trade.id, { fees: entryCharges.total });
     }
 
@@ -543,7 +546,7 @@ export class TradeExecutionService {
         paperClaimed = true;
 
         const paperResponse =
-          await this.paperTradeService.simulateOrder(closeOrder);
+          await (isLearningPaper(trade) ? this.paperTradeService.simulateOrder(closeOrder, true) : this.paperTradeService.simulateOrder(closeOrder));
 
         // Pick the first STRICTLY-POSITIVE price. A 0 fill (no LTP) must never
         // be accepted — find(>0) is used instead of the ?? chain, which would
@@ -553,6 +556,8 @@ export class TradeExecutionService {
           [callerExitPrice, paperResponse.fillPrice, lastPrice, trade.entryPrice].find(
             (p): p is number => typeof p === 'number' && p > 0,
           ) ?? 0;
+        // Real option exits fill worse than the price they are sent at; so does the paper one.
+        exitPrice = paperExitFill({ strategy: trade.strategy, exchange: instrument?.exchange, symbol: instrument?.symbol, exitSide, price: exitPrice });
 
         if (!exitPrice || exitPrice <= 0) {
           this.logger.error(
@@ -629,7 +634,7 @@ export class TradeExecutionService {
         exchange: instrument?.exchange ?? 'NSE',
         symbol: instrument?.symbol ?? null,
       });
-      if (trade.isPaperTrade) {
+      if (trade.isPaperTrade && !isLearningPaper(trade)) {
         this.paperTradeService.applyExitAccounting(slicePnl, exitCharges.total);
       }
       const brokerCharge = trade.isPaperTrade ? exitCharges.total : 0;

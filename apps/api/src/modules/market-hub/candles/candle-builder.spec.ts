@@ -21,6 +21,27 @@ describe('CandleBuilder', () => {
     expect(b.stats().building).toBe(1);
   });
 
+  it('a total left over from yesterday before the open does not hide the new session’s volume', () => {
+    const b = new CandleBuilder();
+    b.onPrice(p('2026-12-03T08:50:00', 100, 1_319_760)); // still yesterday's total
+    b.onPrice(p('2026-12-03T09:10:00', 100, 1_319_760));
+    b.onPrice(p('2026-12-03T09:15:10', 100, 650)); // the exchange started again from zero
+    b.onPrice(p('2026-12-03T09:15:40', 100, 6_500));
+    const [first] = b.onPrice(p('2026-12-03T09:16:10', 100, 13_000));
+    const [second] = b.onPrice(p('2026-12-03T09:17:10', 100, 13_000));
+    expect([first.candle.volume, second.candle.volume]).toEqual([6_500, 6_500]);
+  });
+
+  it('a late tick with a lower total, after volume has been counted, is still ignored', () => {
+    const b = new CandleBuilder();
+    b.onPrice(p('2026-12-03T10:00:05', 100, 1_000));
+    b.onPrice(p('2026-12-03T10:00:20', 100, 5_000));
+    b.onPrice(p('2026-12-03T10:00:30', 100, 1_200));
+    b.onPrice(p('2026-12-03T10:00:40', 100, 5_500));
+    const [bar] = b.onPrice(p('2026-12-03T10:01:10', 100, 5_500));
+    expect(bar.candle.volume).toBe(4_500);
+  });
+
   it('first tick of the day only sets the baseline; volume is the difference after that', () => {
     const b = new CandleBuilder();
     b.onPrice(p('2026-10-07T10:00:05', 100, 1_000_000)); // hub (re)started mid-session: baseline

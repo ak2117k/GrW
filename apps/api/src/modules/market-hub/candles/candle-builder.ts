@@ -19,7 +19,7 @@ const MINUTE_MS = 60_000;
  */
 export class CandleBuilder {
   private readonly open = new Map<string, ClosedBar>();
-  private readonly cumulative = new Map<string, { day: string; volume: number }>();
+  private readonly cumulative = new Map<string, { day: string; volume: number; counted: boolean }>();
   private lateTicks = 0;
 
   constructor(private readonly graceMs = 2000) {}
@@ -79,10 +79,14 @@ export class CandleBuilder {
     const day = istDay(p.at);
     const prev = this.cumulative.get(key);
     if (!prev || prev.day !== day) {
-      this.cumulative.set(key, { day, volume: p.volume });
+      this.cumulative.set(key, { day, volume: p.volume, counted: false });
       return 0;
     }
+    // Before the open a quote still carries yesterday's total. Once the exchange restarts from zero, that
+    // baseline would hide every trade until today's total passed yesterday's, so count from zero instead.
+    if (!prev.counted && p.volume < prev.volume / 2) prev.volume = 0;
     if (p.volume <= prev.volume) return 0; // out of order or unchanged: never negative
+    prev.counted = true;
     const delta = p.volume - prev.volume;
     prev.volume = p.volume;
     return delta;

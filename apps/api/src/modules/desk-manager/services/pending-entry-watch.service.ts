@@ -7,7 +7,7 @@ import { PAPER_TRACKER_PREFIX, isPaperTracker } from '../../trade-sentinel/paper
 import { DESK_MANAGER_CONFIG, type DeskManagerConfig } from '../desk-manager.config';
 import { authorityLive } from '../domain/authority';
 import { openBrief, type OpenEntryFacts } from '../domain/trade-brief';
-import type { ActionResult } from '../domain/desk.types';
+import type { ActionResult, DeskPacket, PositionView } from '../domain/desk.types';
 import { DeskActionsRepository, type PendingEntryRow } from '../repositories/desk-actions.repository';
 import { DESK_EXIT_ACTIONS, DESK_MARKET, type DeskExitActionsPort, type DeskMarket, type DeskRef } from './desk-actions.ports';
 import { DeskActionsService, entryMet, watchPacket, type EntryStopState, type OpenDecision } from './desk-actions.service';
@@ -21,6 +21,20 @@ const keyOf = (r: Pick<DeskRef, 'exchange' | 'token'>) => `${r.exchange.toUpperC
 const DEAD_ORDER = new Set(['REJECTED', 'CANCELLED', 'FAILED']);
 /** A FILLED row's stop is armed within this window (an UNCERTAIN order that never shows a tracker is given up). */
 const STOP_WINDOW_MS = 24 * 3_600_000;
+
+/**
+ * The stop pass's packet: watchPacket plus the one position being protected. The exit actions refuse a tracker that is
+ * not in the packet, so without it every manager entry's initial stop was refused NOT_IN_PACKET (2026-12-02 NIFTY,
+ * 2026-12-03 SENSEX). The manager only BUYs 1 lot, so the quantity's sign is always long.
+ */
+function entryPacket(row: PendingEntryRow, trackerId: string, now: Date, mode: DeskManagerConfig['mode']): DeskPacket {
+  const entry = ((row.result ?? {}) as { entry?: OpenEntryFacts }).entry ?? {};
+  const position: PositionView = {
+    trackerId, symbol: String(entry.contract ?? ''), exchange: String(entry.exchange ?? ''), underlying: row.underlying, qty: 1,
+    entry: Number(entry.premium) || 0, ltp: null, pnl: null, ageMin: 0, origin: 'manager', held: false, sentinel: null, managerStop: null, managerTargets: [],
+  };
+  return { ...watchPacket(now, mode), positions: { status: 'present', value: entry.contract ? [position] : [], source: 'pending-entry-watch' } };
+}
 
 /** desk_manager_decisions.status for an action result. */
 const decisionStatus = (r: ActionResult) => r.status;
@@ -128,7 +142,7 @@ export class PendingEntryWatchService {
         continue;
       }
       const d = row.decision as OpenDecision & { runId?: string };
-      const ctx = { runId: d.runId ?? 'pending-entry-watch', decisionId: row.decisionId, now, packet: watchPacket(now, this.cfg.mode), cfg: this.cfg };
+      const ctx = { runId: d.runId ?? 'pending-entry-watch', decisionId: row.decisionId, now, packet: entryPacket(row, trackerId, now, this.cfg.mode), cfg: this.cfg };
       let r: ActionResult;
       try {
         r = await this.exits.tighten(trackerId, stop.underlying, `DESK_MANAGER initial stop ${stop.underlying} on the underlying (decision ${row.decisionId})`, ctx);

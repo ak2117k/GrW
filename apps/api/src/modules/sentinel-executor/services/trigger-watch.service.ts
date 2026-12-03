@@ -292,7 +292,10 @@ export class TriggerWatchService implements OnModuleInit, OnModuleDestroy {
     this.deferred.delete(row.id);
 
     const current = { price: r.price.ltp, ageMs: Math.max(0, now.getTime() - r.price.at) };
-    const armed = this.book!.byTracker(row.trackerId);
+    // Tighten-only is judged against the armed stop on the SAME instrument: an option price and an underlying level
+    // cannot be compared. The other instrument's stop stays armed beside it (2026-12-03 SENSEX: four tighter
+    // underlying stops were refused INSTRUMENT_SWITCH because the entry's premium SL was armed).
+    const armed = this.book!.byTracker(row.trackerId, p.instrument);
     const prevRef = armed ? { id: armed.id, instrument: armed.instrument, op: armed.op, price: armed.price } : null;
 
     // CUT_LOSS yardstick ACTS on real triggers when TRIGGER_CUT_LOSS_REAL=act (2026-11-19). Prod 2026-11-18
@@ -452,7 +455,7 @@ export class TriggerWatchService implements OnModuleInit, OnModuleDestroy {
     } catch (err) {
       // R8: never execute without a won claim. Re-arm in memory; a later cross retries.
       // Never over a newer trigger armed for the tracker while the claim was in flight.
-      const newer = this.book?.byTracker(t.trackerId);
+      const newer = this.book?.byTracker(t.trackerId, t.instrument);
       this.logger.error(
         `[ai-trigger] fire claim failed for ${t.symbol} trigger ${t.id}: ${errText(err)} — ` +
           `${newer ? `superseded by ${newer.id} meanwhile, not re-armed` : 're-armed'}, nothing sent`,

@@ -1,3 +1,4 @@
+import { DeskExitActions } from './desk-exit-actions.service';
 import { parseSignalTraderConfig } from '../../signal-trader/domain/signal-trader.config';
 import { parseDeskManagerConfig, type DeskManagerConfig } from '../desk-manager.config';
 import type { ActionContext, GuardState, ManagerDecision } from '../domain/desk.types';
@@ -291,6 +292,18 @@ describe('pending entries', () => {
     await t.watch.pass(new Date(NOW.getTime() + 5_000));
     expect(t.place).not.toHaveBeenCalled();
     expect([...t.rows.values()][0].status).toBe('REFUSED');
+  });
+
+  it('2026-12-03 SENSEX: the REAL exit actions accept the initial stop the watch sends (was always NOT_IN_PACKET)', async () => {
+    const t = setup();
+    await t.svc.execute(open(), t.ctx());
+    await t.watch.pass(new Date(NOW.getTime() + 5_000));
+    const create = jest.fn(async (_a: unknown) => ({ id: 'v-real' }));
+    const market = { underlyingRef: async () => ({ exchange: 'NSE', token: '26000', symbol: 'NIFTY' }), ltps: async () => new Map([['NSE:26000', 26020]]) };
+    const real = new DeskExitActions({ sentinelVerdict: { create } } as never, {} as never, {} as never, market as never);
+    const args = t.exits.tighten.mock.calls[0] as unknown as Parameters<DeskExitActions['tighten']>;
+    expect(await real.tighten(...args)).toMatchObject({ status: 'RECORDED', ref: 'v-real' });
+    expect((create.mock.calls[0][0] as any).data).toMatchObject({ trackerId: 'trk-1', exitTrigger: { instrument: 'UNDERLYING', op: 'BELOW', price: 25980 } });
   });
 
   it('arms the underlying stop once the tracker exists', async () => {

@@ -22,6 +22,7 @@ import { ExitGateRepository } from '../sentinel-executor/repositories/exit-gate.
 import { AUTO_EXIT_EXCHANGES } from '../sentinel-executor/domain/auto-exit.types';
 import { parseTriggerConfig } from '../sentinel-executor/domain/trigger-config';
 import { parseStoredTrigger } from '../sentinel-executor/domain/stored-trigger';
+import type { TriggerInstrument } from '../sentinel-executor/domain/trigger.types';
 import { N15Reader } from '../sentinel-executor/repositories/n15.reader';
 import { PrismaCandleRepo } from '../market-hub/candles/candle-repository';
 import { cutLossK15, type N15Reading } from '../exit-discipline/cut-loss-yardstick';
@@ -74,7 +75,8 @@ interface Held extends PaperPosition {
   reading: TickReading | null;
   readingAt: number;
   pending: PendingTrigger | null;
-  armed: PaperTrigger | null;
+  /** One armed stop per instrument, as live (TriggerBook). */
+  armed: Partial<Record<TriggerInstrument, PaperTrigger>>;
   /** The live AI would already have exited: no more looks (the position would be flat). */
   aiExited: string | null;
 }
@@ -224,7 +226,7 @@ export class PaperSentinelService {
           reading: prev?.reading ?? null,
           readingAt: prev?.readingAt ?? 0,
           pending: prev?.pending ?? null,
-          armed: prev?.armed ?? null,
+          armed: prev?.armed ?? {},
           aiExited: prev?.aiExited ?? null,
         });
       }
@@ -425,14 +427,14 @@ export class PaperSentinelService {
             exchange: h.exchange,
             qty: buy ? Math.abs(h.quantity) : -Math.abs(h.quantity),
             prices,
-            armed: h.armed,
+            armed: this.armedFor(h),
             cfg: this.triggerCfg,
             exchanges: this.exchanges(),
             now: at,
             cutLoss: await this.cutLossInputs(h.pending, now),
           });
           if (r.kind === 'armed') {
-            h.armed = r.trigger;
+            h.armed[r.trigger.instrument] = r.trigger;
             h.pending = null;
             const t = r.trigger;
             const how = [
@@ -446,12 +448,10 @@ export class PaperSentinelService {
             h.pending = null;
           }
         }
-        if (!h.armed) continue;
-        const s = stepPaperTrigger(h.armed, prices, this.triggerCfg, at);
-        if (s.kind === 'expired') {
-          h.armed = null;
-        } else if (s.kind === 'fire') {
-          const t = h.armed;
+        for (const t of Object.values(h.armed)) {
+          const s = stepPaperTrigger(t, prices, this.triggerCfg, at);
+          if (s.kind === 'expired') delete h.armed[t.instrument];
+          if (s.kind !== 'fire') continue;
           await this.recordExit(h, 'AI_TRIGGER', h.ltp, `AI trigger ${t.instrument} ${t.op} ${t.price} crossed (${r2(s.watched)})`, {
             lookId: t.lookId,
             trigger: {
@@ -467,11 +467,19 @@ export class PaperSentinelService {
             },
             ...(t.check ? { triggerCheck: t.check } : {}),
           });
+          break; // the trade is closing: the other stop has nothing left to protect
         }
       } catch (err) {
         this.logger.warn(`[paper-sentinel] trigger step ${h.tradeId}: ${errText(err)}`);
       }
     }
+  }
+
+  /** The armed stop the pending proposal is judged against: the same instrument's (cash arms everything as PREMIUM). */
+  private armedFor(h: Held): PaperTrigger | null {
+    const s = h.pending ? parseStoredTrigger(h.pending.exitTrigger) : null;
+    if (s?.kind !== 'trigger') return null;
+    return h.armed[isCashExchange(h.exchange) ? 'PREMIUM' : s.trigger.instrument] ?? null;
   }
 
   /**
@@ -554,7 +562,7 @@ export class PaperSentinelService {
   private async writeExit(h: Held, rule: (typeof AI_RULES)[number], price: number, reason: string, detail: Record<string, Prisma.InputJsonValue>): Promise<void> {
     if (h.aiExited) return;
     h.aiExited = rule;
-    h.armed = null;
+    h.armed = {};
     h.pending = null;
     const at = new Date();
     await this.prisma.paperExitShadow.upsert({

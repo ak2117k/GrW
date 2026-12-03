@@ -33,6 +33,7 @@ export interface Fire {
 }
 
 const NONE: Fire[] = [];
+const slotOf = (trackerId: string, instrument: TriggerInstrument) => `${trackerId}|${instrument}`;
 
 /**
  * The ARMED triggers, in memory, keyed by EXCHANGE:token. `onTick` is THE tick
@@ -43,7 +44,8 @@ const NONE: Fire[] = [];
 export class TriggerBook {
   private readonly byKey = new Map<string, Map<string, ArmedTrigger>>();
   private readonly byId = new Map<string, ArmedTrigger>();
-  private readonly trackerToId = new Map<string, string>();
+  /** `${trackerId}|${instrument}` → id: a PREMIUM and an UNDERLYING stop can both be armed on one tracker. */
+  private readonly slotToId = new Map<string, string>();
   private readonly seen = new Map<string, number>();
 
   constructor(
@@ -51,13 +53,13 @@ export class TriggerBook {
     private readonly isOpen: (exchange: string, at: Date) => boolean,
   ) {}
 
-  /** Arm `t` (fresh confirmation). Returns the trigger it replaced on the same tracker, if any. */
+  /** Arm `t` (fresh confirmation). Returns the trigger it replaced on the same tracker AND instrument, if any. */
   add(t: ArmedTrigger): ArmedTrigger | null {
-    const prev = this.byTracker(t.trackerId);
+    const prev = this.byTracker(t.trackerId, t.instrument);
     if (prev) this.remove(prev.id);
     const armed = { ...t, confirm: EMPTY_CONFIRM };
     this.byId.set(armed.id, armed);
-    this.trackerToId.set(armed.trackerId, armed.id);
+    this.slotToId.set(slotOf(armed.trackerId, armed.instrument), armed.id);
     let bucket = this.byKey.get(armed.watch.key);
     if (!bucket) {
       bucket = new Map();
@@ -71,7 +73,8 @@ export class TriggerBook {
     const t = this.byId.get(id);
     if (!t) return null;
     this.byId.delete(id);
-    if (this.trackerToId.get(t.trackerId) === id) this.trackerToId.delete(t.trackerId);
+    const slot = slotOf(t.trackerId, t.instrument);
+    if (this.slotToId.get(slot) === id) this.slotToId.delete(slot);
     const bucket = this.byKey.get(t.watch.key);
     bucket?.delete(id);
     if (bucket && bucket.size === 0) {
@@ -85,8 +88,8 @@ export class TriggerBook {
     return this.byId.get(id);
   }
 
-  byTracker(trackerId: string): ArmedTrigger | undefined {
-    const id = this.trackerToId.get(trackerId);
+  byTracker(trackerId: string, instrument: TriggerInstrument): ArmedTrigger | undefined {
+    const id = this.slotToId.get(slotOf(trackerId, instrument));
     return id === undefined ? undefined : this.byId.get(id);
   }
 

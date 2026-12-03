@@ -94,6 +94,18 @@ describe('TriggerWatchService — arming', () => {
     });
   });
 
+  it('2026-12-03 SENSEX: an UNDERLYING stop arms beside the armed PREMIUM stop (was REJECTED INSTRUMENT_SWITCH)', async () => {
+    const premium = {
+      id: 'prem', userId: 'owner', trackerId: 't1', symbol: TRACKER.symbol, verdictId: 'v0', instrument: 'PREMIUM', op: 'BELOW', price: 180,
+      watchExchange: 'MCX', watchToken: '5001', watchSymbol: TRACKER.symbol, armedAt: T0,
+    };
+    const h = harness({ proposals: [[proposal()]], armed: [premium] });
+    await armed(h);
+    expect(h.repo.reject).not.toHaveBeenCalled();
+    expect(h.repo.arm.mock.calls[0][1]).toMatchObject({ instrument: 'UNDERLYING', price: 8930 });
+    expect((h.svc as any).book.byTracker('t1', 'PREMIUM')?.id).toBe('prem');
+  });
+
   it('PREMIUM watches the tracker contract and adds no hub watch', async () => {
     const h = harness({
       proposals: [[proposal({ exitTrigger: { v: 1, instrument: 'PREMIUM', op: 'BELOW', price: 180, watch: null } })]],

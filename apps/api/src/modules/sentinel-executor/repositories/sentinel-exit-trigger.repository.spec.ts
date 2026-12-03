@@ -39,6 +39,7 @@ describe('SentinelExitTriggerRepository', () => {
     const repo = new SentinelExitTriggerRepository({ $transaction } as never);
     const f = { instrument: 'UNDERLYING', op: 'BELOW', price: 8930, watchExchange: 'MCX', watchToken: '472789', watchSymbol: 'F', refPrice: 8951 } as const;
     await expect(repo.arm(P, f, NOW)).resolves.toEqual({ id: 'new', superseded: ['old'] });
+    expect(tx.sentinelExitTrigger.findMany.mock.calls[0][0].where).toEqual({ trackerId: 't1', instrument: 'UNDERLYING', status: 'ARMED' });
     expect(tx.sentinelExitTrigger.updateMany.mock.calls[0][0]).toEqual({
       where: { id: { in: ['old'] }, status: 'ARMED' },
       data: { status: 'SUPERSEDED', endedAt: NOW, reason: 'SUPERSEDED_BY:v1' },

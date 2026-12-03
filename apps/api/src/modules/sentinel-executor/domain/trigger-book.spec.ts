@@ -65,12 +65,25 @@ describe('TriggerBook', () => {
     expect(b.onTick(tick(8920, T0 + 2000, 'quote'), T0 + 2000)).toHaveLength(1);
   });
 
-  it('one armed trigger per tracker: add replaces and returns the old one', () => {
+  it('a PREMIUM and an UNDERLYING stop on one tracker are both armed; each is replaced only by its own kind', () => {
+    const { b } = book();
+    b.add(trig());
+    const prem = trig({ id: 'prem', instrument: 'PREMIUM', price: 180, watch: { key: 'MCX:5001', exchange: 'MCX', token: '5001', symbol: 'C' } });
+    expect(b.add(prem)).toBeNull();
+    expect(b.size()).toBe(2);
+    expect(b.add(trig({ id: 'trg2', price: 8940 }))?.id).toBe('trg1');
+    expect(b.byTracker('t1', 'UNDERLYING')?.id).toBe('trg2');
+    expect(b.byTracker('t1', 'PREMIUM')?.id).toBe('prem');
+    b.remove('trg2');
+    expect(b.byTracker('t1', 'PREMIUM')?.id).toBe('prem');
+  });
+
+  it('one armed trigger per tracker and instrument: add replaces and returns the old one', () => {
     const { b } = book();
     b.add(trig());
     const replaced = b.add(trig({ id: 'trg2', price: 8940 }));
     expect(replaced?.id).toBe('trg1');
-    expect(b.byTracker('t1')?.id).toBe('trg2');
+    expect(b.byTracker('t1', 'UNDERLYING')?.id).toBe('trg2');
     expect(b.size()).toBe(1);
   });
 
@@ -91,6 +104,6 @@ describe('TriggerBook', () => {
     b.onTick(tick(8920, T0), T0);
     const fires = b.onTick(tick(8920, T0 + 1000), T0 + 1000);
     expect(fires.map((f) => f.trigger.id)).toEqual(['trg1']);
-    expect(b.byTracker('t2')?.id).toBe('trg2');
+    expect(b.byTracker('t2', 'UNDERLYING')?.id).toBe('trg2');
   });
 });

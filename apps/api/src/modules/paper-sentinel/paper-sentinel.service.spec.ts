@@ -268,6 +268,24 @@ describe('PaperSentinelService — the live sentinel cycle on paper trades', () 
     expect(t.upsert.mock.calls[0][0].create.detail.trigger).toMatchObject({ instrument: 'PREMIUM', op: 'BELOW', price: 95, refPrice: 99 });
   });
 
+  it('as live: an UNDERLYING stop arms beside the armed PREMIUM stop, and the PREMIUM one still fires', async () => {
+    const t = make({ judge: { exitTrigger: { instrument: 'PREMIUM', op: 'BELOW', price: 95 } } });
+    const at = (s: number) => new Date(Date.now() + s * 1000);
+    t.svc.observe([pos({ ltp: 100, ltpAt: at(0) })], at(0));
+    await t.svc.idle();
+    const h = (t.svc as any).book.get('T1');
+    h.armed = { PREMIUM: { lookId: 'L0', instrument: 'PREMIUM', op: 'BELOW', price: 95, armedAt: Date.now(), refPrice: 100 } };
+    h.pending = { lookId: 'L1', seenAt: Date.now(), exitTrigger: { v: 1, instrument: 'UNDERLYING', op: 'BELOW', price: 23900, watch: { exchange: 'NSE', token: '26000', symbol: 'NIFTY' } } };
+    h.reading = { underlyingLtp: 24000 };
+    h.readingAt = Date.now();
+    h.ltpAt = new Date();
+    await (t.svc as any).stepTriggers(new Date());
+    expect(Object.keys(h.armed).sort()).toEqual(['PREMIUM', 'UNDERLYING']);
+    h.ltp = 94;
+    await (t.svc as any).stepTriggers(new Date());
+    expect(t.upsert.mock.calls[0][0].create.detail.trigger).toMatchObject({ instrument: 'PREMIUM', price: 95 });
+  });
+
   describe('trigger check (record only)', () => {
     /** A long NIFTY call (wants UP), the AI's invalidation 23900 underlying, N 10 on the underlying. */
     const look = (input: Record<string, unknown>) => ({

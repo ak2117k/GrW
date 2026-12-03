@@ -80,11 +80,11 @@ export class SentinelExitTriggerRepository {
     }
   }
 
-  /** Supersede + insert, atomically. null = lost a unique race (retried next pass, or already handled). */
+  /** Supersede (the same instrument's stop only) + insert, atomically. null = lost a unique race (retried next pass, or already handled). */
   async arm(p: ProposalRow, f: Required<TriggerFields>, now: Date): Promise<{ id: string; superseded: string[] } | null> {
     try {
       return await this.prisma.$transaction(async (tx) => {
-        const old = await tx.sentinelExitTrigger.findMany({ where: { trackerId: p.trackerId, status: 'ARMED' }, select: { id: true } });
+        const old = await tx.sentinelExitTrigger.findMany({ where: { trackerId: p.trackerId, instrument: f.instrument, status: 'ARMED' }, select: { id: true } });
         const superseded = old.map((o) => o.id);
         if (superseded.length > 0) {
           await tx.sentinelExitTrigger.updateMany({

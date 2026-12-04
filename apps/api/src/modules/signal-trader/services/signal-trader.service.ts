@@ -939,7 +939,7 @@ export class SignalTraderService implements OnApplicationBootstrap, OnModuleDest
       const d = await this.timed('delayedCheckMs', () => this.delayedCheck(s, finalPlan, owner, now));
       if (d) {
         judgeWithChanges = { ...judgeWithChanges, delayed: d };
-        if (!d.room.ok) routed = { reason: 'delayed_no_room', detail: `call ${d.ageMin} min old — ${d.room.detail}` };
+        if (!d.room.ok) routed = { reason: d.fresh ? 'moved_no_room' : 'delayed_no_room', detail: `call ${d.ageMin} min old — ${d.room.detail}` };
         else if (d.room.reached.length > 0) finalPlan = { ...finalPlan, targets: d.room.remaining };
       }
     }
@@ -1022,7 +1022,7 @@ export class SignalTraderService implements OnApplicationBootstrap, OnModuleDest
    * CALL_AT, else the post) under SIGNAL_DELAYED_MIN old and the price still in the band. Never throws: a failed
    * history read leaves only the targets behind our price as reached.
    */
-  private async delayedCheck(s: SignalView, plan: EntryPlan, owner: string | null, now: Date): Promise<{ callAt: string; ageMin: number; extreme: number | null; extremeSource: string | null; room: DelayedRoom } | null> {
+  private async delayedCheck(s: SignalView, plan: EntryPlan, owner: string | null, now: Date): Promise<{ callAt: string; ageMin: number; fresh: boolean; extreme: number | null; extremeSource: string | null; room: DelayedRoom } | null> {
     const minAge = envNum('SIGNAL_DELAYED_MIN', DELAYED_DEFAULTS.minAgeMin, 0, 240);
     const minRoom = envNum('SIGNAL_DELAYED_MIN_ROOM', DELAYED_DEFAULTS.minRoom, 0.5, 5);
     const callAt = s.callAt ?? s.receivedAt;
@@ -1037,7 +1037,7 @@ export class SignalTraderService implements OnApplicationBootstrap, OnModuleDest
     }
     const room = delayedRoom({ side: plan.side, price: plan.limitPrice, sl: plan.sl, targets: plan.targets, extremeSinceCall: ext?.price ?? null, minRoom });
     this.logger.log(`[signal-trader] ${describeSignal(s)}: delayed call (${ageMin} min, call ${callAt.toISOString()}) — ${room.ok ? 'room OK' : 'NO room'}: ${room.detail}`);
-    return { callAt: callAt.toISOString(), ageMin, extreme: ext?.price ?? null, extremeSource: ext?.source ?? null, room };
+    return { callAt: callAt.toISOString(), ageMin, fresh: ageMin < minAge, extreme: ext?.price ?? null, extremeSource: ext?.source ?? null, room };
   }
 
   /**

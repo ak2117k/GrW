@@ -97,6 +97,14 @@ export function zoneAhead(zones: Zone[], price: number, bull: boolean): Zone | n
   return (bull ? fits[0] : fits[fits.length - 1]) ?? null;
 }
 
+/** Do the zones back the entry: one protecting it, and room to the next of at least 1.5x the risk. */
+export function zonesAgree(behind: Zone | null, ahead: Zone | null, price: number, bull: boolean, bars: ZoneBar[]): boolean {
+  if (!behind || !ahead || !bars.length) return false;
+  const risk = bull ? price - behind.lo : behind.hi - price;
+  const room = bull ? ahead.lo - price : price - ahead.hi;
+  return room >= 1.5 * Math.max(risk, 0.25 * norm(bars));
+}
+
 /** Change in the OI defending the zone (puts for a call trade, calls for a put trade), as a fraction. Null = unknown. */
 export function defendingOiChange(z: Zone, bull: boolean, now: StrikeOi[], before: StrikeOi[]): number | null {
   const ks = [...new Set(now.map((o) => o.strike))].sort((a, b) => a - b);

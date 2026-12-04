@@ -2,6 +2,7 @@ import { Controller, Get, Query } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse } from '@nestjs/swagger';
 import { PortfolioService } from '../services/portfolio.service';
 import { LivePerformanceService } from '../services/live-performance.service';
+import { ZoneCheckService } from '../services/zone-check.service';
 import { CurrentUser } from '../../../common/decorators';
 import {
   DateRangeDto,
@@ -16,6 +17,7 @@ export class PortfolioController {
   constructor(
     private readonly portfolioService: PortfolioService,
     private readonly livePerformance: LivePerformanceService,
+    private readonly zoneCheck: ZoneCheckService,
   ) {}
 
   /**
@@ -35,6 +37,13 @@ export class PortfolioController {
   async getLiveJournal(@CurrentUser('userId') userId: string) {
     const trades = await this.livePerformance.listLiveTrades(userId);
     return { trades, total: trades.length };
+  }
+
+  /** Journal → Zones: did the zones back each trade, and would the zone exit have done better. */
+  @Get('zone-check')
+  @ApiOperation({ summary: 'Zone verdict and zone-exit result per trade (last 90 days)' })
+  async getZoneCheck(@CurrentUser('userId') userId: string) {
+    return { trades: await this.zoneCheck.list(userId) };
   }
 
   @Get('summary')

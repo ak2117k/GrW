@@ -1,19 +1,22 @@
 import { Injectable, Logger, Optional } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { sendOpsAlert } from '../../../common/utils/ops-alert';
 import { exposureOf } from '../../exit-discipline/exposure';
 import { sessionMinuteFilter } from '../../market-hub/candles/session-sql';
 import { INDEX_UNDERLYINGS } from '../../market-hub/underlying';
-import { isPaperTracker } from '../paper/paper-tracker';
+import { isPaperTracker, tradeIdOf } from '../paper/paper-tracker';
 import { isCashSegment } from '../services/equity-blocks';
 import { MultiTimeframeReaderService } from '../services/multi-timeframe-reader.service';
 import type { ChainStrike } from '../services/oi-read';
 import type { RosterEntry } from '../services/roster.service';
 import type { TickSnapshot } from '../services/context-packet.service';
 import type { TripwireFire } from '../tripwires/types';
-import { BAR_MS, defendingOiChange, markZones, volumeVsUsual, zoneAhead, zoneBehind, zoneState, type StrikeOi, type Zone, type ZoneBar, type ZoneState } from './zones';
+import { BAR_MS, defendingOiChange, markZones, volumeVsUsual, zoneAhead, zoneBehind, zonesAgree, zoneState, type StrikeOi, type Zone, type ZoneBar, type ZoneState } from './zones';
 
 export const ZONE_FIRE = 'zone';
+/** paper_exit_shadows.rule of the zone record (live trades: tradeId = the tracker id). */
+export const ZONE_RULE = 'ZONE';
 const REFRESH_MS = 60_000;
 /** A closed bar older than this after its end cannot turn a zone (feed gap, the first 15 min of the day). */
 const BAR_FRESH_MS = 20 * 60_000;
@@ -24,7 +27,7 @@ const VOLUME_FROM = new Date('2026-12-04T00:00:00+05:30');
 const MBM_OI = new Set(['NIFTY', 'BANKNIFTY']);
 
 interface Market { at: number; bars: ZoneBar[]; zones: Zone[]; oiNow: StrikeOi[]; oiBefore: StrikeOi[]; oiAt: Date | null; volume: Array<{ ts: number; v: number }> }
-interface Memory { behind: Zone | null; barTs: number; state: ZoneState | null; testedAt: number; turned: boolean; pending: TripwireFire | null; seenAt: number }
+interface Memory { behind: Zone | null; barTs: number; state: ZoneState | null; testedAt: number; turned: boolean; pending: TripwireFire | null; seenAt: number; record: 'none' | 'open' | 'done'; target: Zone | null }
 
 export interface ZoneView {
   state: ZoneState | 'NO_ZONE';
@@ -65,7 +68,7 @@ export class ZoneWatchService {
   ) {}
 
   /** Never throws, never waits. Null = no zones known yet for this trade. */
-  check(entry: RosterEntry, tick: Pick<TickSnapshot, 'structureSymbol' | 'underlyingLtp' | 'side' | 'segment'>, now: Date): ZoneView | null {
+  check(entry: RosterEntry, tick: Pick<TickSnapshot, 'structureSymbol' | 'underlyingLtp' | 'side' | 'segment' | 'ltp'>, now: Date): ZoneView | null {
     try {
       if ((process.env.ZONE_WATCH ?? 'on').trim().toLowerCase() === 'off' || entry.kind !== 'POSITION') return null;
       const paper = isPaperTracker(entry.trackerId);
@@ -84,7 +87,7 @@ export class ZoneWatchService {
           .catch((e) => this.logger.warn(`[zones] ${key}: ${e instanceof Error ? e.message : String(e)}`))
           .finally(() => this.loading.delete(key));
       }
-      return m ? this.evaluate(entry, m, price, exposureOf(entry.symbol, tick.side) === 'BULLISH', paper, now) : null;
+      return m ? this.evaluate(entry, m, price, exposureOf(entry.symbol, tick.side) === 'BULLISH', paper, now, tick.ltp) : null;
     } catch (e) {
       this.logger.warn(`[zones] ${entry.symbol}: ${e instanceof Error ? e.message : String(e)}`);
       return null;
@@ -107,12 +110,12 @@ export class ZoneWatchService {
     if (s) s.pending = null;
   }
 
-  private evaluate(entry: RosterEntry, m: Market, price: number, bull: boolean, paper: boolean, now: Date): ZoneView | null {
+  private evaluate(entry: RosterEntry, m: Market, price: number, bull: boolean, paper: boolean, now: Date, ltp: number): ZoneView | null {
     const bar = m.bars[m.bars.length - 1];
     if (!bar) return null;
     for (const [id, s] of this.memory) if (now.getTime() - s.seenAt > 86_400_000) this.memory.delete(id);
     const first = !this.memory.has(entry.trackerId);
-    const s: Memory = this.memory.get(entry.trackerId) ?? { behind: null, barTs: 0, state: null, testedAt: 0, turned: false, pending: null, seenAt: 0 };
+    const s: Memory = this.memory.get(entry.trackerId) ?? { behind: null, barTs: 0, state: null, testedAt: 0, turned: false, pending: null, seenAt: 0, record: 'none', target: null };
     this.memory.set(entry.trackerId, s);
     s.seenAt = now.getTime();
     // The remembered zone is replaced only while the last close is still on the trade's side of it: a broken one must be seen to break.
@@ -134,6 +137,11 @@ export class ZoneWatchService {
       if (state !== s.state) this.changed(entry, s, state, s.behind, ahead, price, paper, now, { oiChange, volumeX });
       s.state = state;
     }
+    if (first) void this.openRecord(entry, s, { agree: zonesAgree(s.behind, ahead, price, bull, m.bars), behind: s.behind, ahead, price }, now).catch((e) => this.logger.warn(`[zones] record ${entry.symbol}: ${e}`));
+    else if (s.record === 'open') {
+      const reached = s.target !== null && (bull ? price >= s.target.lo : price <= s.target.hi);
+      if (state === 'TURNED' || reached) this.exitRecord(entry, s, ltp, state === 'TURNED' ? 'zone turned against the trade' : 'reached the next zone', now);
+    }
     return { state: state ?? 'NO_ZONE', behind: s.behind, ahead, lastClose15m: bar.close, oiChange, volumeX, oiAt: m.oiAt?.toISOString() ?? null, howToUse: HOW };
   }
 
@@ -153,6 +161,38 @@ export class ZoneWatchService {
     if (paper) return;
     const next = ahead ? ` Next zone ahead: ${ahead.lo.toFixed(1)}-${ahead.hi.toFixed(1)}.` : '';
     void this.alert(`zone:${entry.trackerId}:${state}`, `${turned ? 'ZONE TURNED' : 'ZONE BEING TESTED'}: ${entry.symbol}\n${detail}.${next}\n${turned ? "The trade's agent is looking now and can exit or tighten the stop." : 'Warning only: nothing has been changed.'}`);
+  }
+
+  // ---- Journal → Zones: what the zone rule would have made, at the contract's real price (paper_exit_shadows, rule ZONE) ----
+
+  private async openRecord(entry: RosterEntry, s: Memory, d: { agree: boolean; behind: Zone | null; ahead: Zone | null; price: number }, now: Date): Promise<void> {
+    const paper = isPaperTracker(entry.trackerId);
+    const id = paper ? tradeIdOf(entry.trackerId) : entry.trackerId;
+    const row = await this.prisma.paperExitShadow.findUnique({ where: { tradeId_rule: { tradeId: id, rule: ZONE_RULE } } });
+    if (row) {
+      s.target = (row.detail as { ahead?: Zone } | null)?.ahead ?? null;
+      s.record = row.wouldExitAt ? 'done' : 'open';
+      return;
+    }
+    const t = paper
+      ? await this.prisma.trade.findUnique({ where: { id }, select: { entryTime: true } })
+      : await this.prisma.tradeTracker.findUnique({ where: { id }, select: { entryTime: true } });
+    // Already running when first seen (a restart): its zones at entry are unknown, so it is not scored.
+    if (!t?.entryTime || now.getTime() - t.entryTime.getTime() > 10 * 60_000) return;
+    await this.prisma.paperExitShadow.create({ data: { tradeId: id, rule: ZONE_RULE, detail: d as unknown as Prisma.InputJsonValue } });
+    s.target = d.ahead;
+    s.record = 'open';
+  }
+
+  private exitRecord(entry: RosterEntry, s: Memory, ltp: number, reason: string, now: Date): void {
+    const id = isPaperTracker(entry.trackerId) ? tradeIdOf(entry.trackerId) : entry.trackerId;
+    s.record = 'done';
+    this.prisma.paperExitShadow
+      .updateMany({ where: { tradeId: id, rule: ZONE_RULE, wouldExitAt: null }, data: { wouldExitAt: now, price: ltp, reason } })
+      .catch((e) => {
+        s.record = 'open';
+        this.logger.warn(`[zones] record ${entry.symbol}: ${e}`);
+      });
   }
 
   private async load(u: string, ex: string, userId: string, price: number, now: Date): Promise<Market | null> {

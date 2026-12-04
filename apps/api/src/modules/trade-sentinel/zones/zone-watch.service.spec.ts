@@ -17,7 +17,7 @@ function setup(trackerId: string) {
     const bar = { ts, open: close, high: close, low: close, close };
     const volume = [4, 3, 2, 1].map((k) => ({ ts: ts - k * BAR, v: 100 })).concat({ ts, v });
     (svc as any).markets.set('NSE:NIFTY', { at: now.getTime(), bars: [bar], zones: [zone], oiNow: oi(pe), oiBefore: oi(100), oiAt: now, volume });
-    return svc.check(entry, { structureSymbol: 'NIFTY', underlyingLtp: price, side: 'LONG', segment: 'OPT' } as never, now);
+    return svc.check(entry, { structureSymbol: 'NIFTY', underlyingLtp: price, ltp: 42, side: 'LONG', segment: 'OPT' } as never, now);
   };
   return { svc, alert, pass };
 }
@@ -78,5 +78,27 @@ describe('ZoneWatchService', () => {
     const r = await (svc as any).oi('NIFTY', now);
     expect(r.now.map((x: any) => x.strike)).toEqual([150, 200]);
     expect(r.before.map((x: any) => x.strike)).toEqual([150, 200]);
+  });
+
+  it('records the zones at entry, then the contract price when the zone rule would have exited, once', async () => {
+    const { svc, pass } = setup('live1');
+    const sh = { findUnique: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({}), updateMany: jest.fn().mockResolvedValue({}) };
+    (svc as any).prisma = { paperExitShadow: sh, tradeTracker: { findUnique: async () => ({ entryTime: new Date(T0 + BAR) }) } };
+    pass(0, 105, 105);
+    await new Promise((r) => setImmediate(r));
+    expect(sh.create.mock.calls[0][0].data).toMatchObject({ tradeId: 'live1', rule: 'ZONE', detail: { agree: false, behind: { lo: 100 } } });
+    pass(1, 98, 98, 70, 200);
+    pass(2, 97, 97, 70, 200);
+    expect(sh.updateMany).toHaveBeenCalledTimes(1);
+    expect(sh.updateMany.mock.calls[0][0].data).toMatchObject({ price: 42, reason: 'zone turned against the trade' });
+  });
+
+  it('a trade already running when first seen is not scored', async () => {
+    const { svc, pass } = setup('live1');
+    const create = jest.fn();
+    (svc as any).prisma = { paperExitShadow: { findUnique: async () => null, create }, tradeTracker: { findUnique: async () => ({ entryTime: new Date(T0 - 3_600_000) }) } };
+    pass(0, 105, 105);
+    await new Promise((r) => setImmediate(r));
+    expect(create).not.toHaveBeenCalled();
   });
 });

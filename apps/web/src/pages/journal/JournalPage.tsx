@@ -1,6 +1,7 @@
 import { useState, useMemo, useCallback } from 'react';
 import { BookOpen, Download, ChevronLeft, ChevronRight } from 'lucide-react';
 import { DataTable, Badge, PnLDisplay, EmptyState, LoadingSkeleton, Tabs } from '@/components/common';
+import ZoneJournal from './ZoneJournal';
 import LiveJournal from './LiveJournal';
 import type { Column } from '@/components/common';
 import TradeFilters from '@/components/trading/TradeFilters';
@@ -70,12 +71,13 @@ function statusVariant(
 
 const STRATEGIES = ['rsi-reversal', 'ema-crossover', 'vwap-deviation', 'breakout', 'momentum'];
 
-type JournalTab = 'live' | 'paper' | 'learning';
+type JournalTab = 'live' | 'paper' | 'learning' | 'zones';
 
 const JOURNAL_TABS: Array<{ key: JournalTab; label: string }> = [
   { key: 'live', label: 'Live' },
   { key: 'paper', label: 'Paper' },
   { key: 'learning', label: 'Learning' },
+  { key: 'zones', label: 'Zones' },
 ];
 
 /**
@@ -92,7 +94,7 @@ export default function JournalPage() {
         <h1 className="text-2xl font-bold text-[var(--color-text-primary)]">Trade Journal</h1>
       </div>
       <Tabs tabs={JOURNAL_TABS} activeTab={tab} onChange={(k) => setTab(k as JournalTab)} />
-      {tab === 'live' ? <LiveJournal /> : <PaperJournal key={tab} book={tab} />}
+      {tab === 'live' ? <LiveJournal /> : tab === 'zones' ? <ZoneJournal /> : <PaperJournal key={tab} book={tab} />}
     </div>
   );
 }

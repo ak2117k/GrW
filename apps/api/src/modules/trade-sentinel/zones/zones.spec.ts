@@ -1,4 +1,4 @@
-import { defendingOiChange, markZones, volumeVsUsual, zoneAhead, zoneBehind, zoneState, type Zone, type ZoneBar } from './zones';
+import { defendingOiChange, markZones, volumeVsUsual, zoneAhead, zoneBehind, zonesAgree, zoneState, type Zone, type ZoneBar } from './zones';
 
 const Z = (lo: number, hi: number): Zone => ({ lo, hi, score: 5, sources: ['price', 'OI'] });
 const ok = { oiChange: -0.2, volumeX: 2 };
@@ -29,6 +29,13 @@ describe('zoneBehind / zoneAhead', () => {
     expect(zoneAhead(zs, 105, true)?.lo).toBe(110);
     expect(zoneBehind(zs, 105, false, false)?.lo).toBe(110);
     expect(zoneAhead(zs, 105, false)?.lo).toBe(100);
+  });
+  it('agrees only when the room ahead is at least 1.5x the risk', () => {
+    const bars = [{ ts: 0, open: 1, high: 2, low: 1, close: 1 }];
+    expect(zonesAgree(zs[1], zs[2], 102, true, bars)).toBe(true);
+    expect(zonesAgree(zs[1], zs[2], 107, true, bars)).toBe(false);
+    expect(zonesAgree(zs[2], zs[1], 110, false, bars)).toBe(true);
+    expect(zonesAgree(null, zs[2], 102, true, bars)).toBe(false);
   });
   it('a zone price sits in protects the trade at entry, never later', () => {
     expect(zoneBehind(zs, 101, true, true)?.lo).toBe(100);

@@ -470,6 +470,8 @@ export interface TickSnapshot {
   contractBook?: ContractBook | null;
   /** SPIKE BANK: set by the CYCLE only (cycle-spike.ts). Absent ⇒ the packet has no money.spike (byte-identical). */
   spike?: PacketSpike | null;
+  /** Zone watch: set by the CYCLE only, for PAPER trades only. Absent ⇒ no zones key (byte-identical packet). */
+  zones?: Prisma.InputJsonValue | null;
   /** Exit discipline §4: set by the CYCLE only (like the latch); a tick source never sets it. */
   noiseFloor?: NoiseFloor | null;
   /**
@@ -603,6 +605,8 @@ export type ContextPacket = {
    * Absent key ⇒ off or no candles.
    */
   indicators?: Block<Prisma.InputJsonValue>;
+  /** Support / resistance zones around a PAPER trade (zones/zone-watch.service.ts). */
+  zones?: Block<Prisma.InputJsonValue>;
   macro: {
     /** The latest published FII/DII cash figures from the market-cues cache — post-close data, never intraday. */
     fiiDii: Block<Prisma.InputJsonValue>;
@@ -1625,6 +1629,7 @@ export class ContextPacketService {
         ...(oiRead ? { oiRead } : {}),
       },
       ...(indicators ? { indicators } : {}),
+      ...(tick.zones ? { zones: present(tick.zones, 'zone-watch (closed 15m bars, OI, volume; underlying scale)', at) } : {}),
       macro: {
         ...macroBlocks(this.readMacro(now), now, {
           exchange: entry.exchange,

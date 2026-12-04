@@ -6,6 +6,7 @@ import { SentinelCycleService, type CycleRoster, type CycleVerdicts, type TickRe
 import { SENTINEL_MAX_WATCHED, type RosterEntry } from '../trade-sentinel/services/roster.service';
 import { TripwireService } from '../trade-sentinel/services/tripwire.service';
 import { ContextPacketService } from '../trade-sentinel/services/context-packet.service';
+import { ZoneWatchService } from '../trade-sentinel/zones/zone-watch.service';
 import { ThesisService } from '../trade-sentinel/services/thesis.service';
 import { SentinelAgentService } from '../trade-sentinel/services/sentinel-agent.service';
 import { OiWallSnapshotService } from '../trade-sentinel/services/oi-wall-snapshot.service';
@@ -148,6 +149,8 @@ export class PaperSentinelService {
     @Optional() @Inject(TUNING_READER) private readonly tuning?: TuningReader,
     // "Noise or real?" at each AI exit (record only, never awaited by the exit).
     @Optional() private readonly noise?: ExitNoiseReadService,
+    // Zone facts for the paper trade's agent, and its wake when a zone changes.
+    @Optional() zoneWatch?: ZoneWatchService,
   ) {
     this.clock = makeSentinelClock(config.get<string>('hub.mcxLateClose'));
     this.risk = new ExitGateRepository(prisma);
@@ -191,6 +194,12 @@ export class PaperSentinelService {
           return { productType: product, carry: product ? carryWindowFor(this.carryCfg, e.exchange) : null };
         },
       },
+      undefined, // no desk-manager positions
+      undefined, // no exit authority on paper (alarms, state, briefs, alarm chart)
+      undefined,
+      undefined,
+      undefined,
+      zoneWatch,
     );
   }
 

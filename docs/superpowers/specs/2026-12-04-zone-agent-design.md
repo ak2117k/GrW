@@ -1,6 +1,11 @@
 # Zones for the trade's own agent
 
-Status: waiting for the owner's approval. Nothing built.
+Status: built 4 Dec with the owner's change below. Not deployed yet.
+
+**Owner's change (4 Dec):** live watching for every trade. Price is checked against the zone every 30 seconds, OI and volume
+are refreshed every minute from the newest saved data. All instruments, not only NIFTY and BANKNIFTY. "Turned" still needs a
+15m close. Where OI or volume is missing (SENSEX has neither), a zone can be tested but never counts as turned.
+Usual volume is the same time of day once 5 days exist (data from 4 Dec), until then today's earlier candles.
 
 **Why (owner, 4 Dec):** when we enter a trade, its agent keeps reading the chart, draws the zones, checks whether they
 are with us or against us, and uses them to exit. This should cut noise and show the safe time to exit.
@@ -18,8 +23,6 @@ are with us or against us, and uses them to exit. This should cut noise and show
 The loss limits do not change. The agent cannot use a zone to hold past them.
 
 ## Scope
-- NIFTY and BANKNIFTY first. NIFTY uses weekly OI, which is already saved about every 5 minutes.
-- SENSEX later: the app has no SENSEX OI. Stocks and MCX later.
 - Paper trades act on it. For live trades the result is recorded and sent to the owner on Telegram; the live agent does
   not see it. Live needs the owner's OK after about 20 paper trades.
 

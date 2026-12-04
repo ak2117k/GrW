@@ -92,6 +92,24 @@ export class MultiTimeframeReaderService {
     return pending;
   }
 
+  /**
+   * The underlying's 15m bars for the zone watch: history as `load` picks it, with the newest bars taken from the hub's
+   * live candles (a broker bar fetched while it was forming is frozen until the next fetch). Null = no instrument.
+   */
+  async fifteen(symbol: string, exchange: string, userId: string | null): Promise<{ exchange: string; token: string; bars: Bar[] } | null> {
+    const sym = symbol.trim().toUpperCase();
+    const idx = INDEX_UNDERLYINGS[sym];
+    const inst = idx ? { id: '', exchange: idx.exchange as string, token: idx.token } : await this.resolve(sym, exchange);
+    if (!inst) return null;
+    const take = inst.exchange === 'MCX' ? TAKE.MCX['15m'] : TAKE.NSE['15m'];
+    const hub = await this.hubFifteen(inst, take);
+    const broker = await this.fromBroker(userId, inst, '15m');
+    const fetchedAt = this.brokerBars.get(`${userId}:${inst.exchange}:${inst.token}:15m`)?.at ?? 0;
+    const closed = (broker ?? []).filter((b) => b.ts + 900_000 <= fetchedAt);
+    const last = closed.length ? closed[closed.length - 1].ts : 0;
+    return { exchange: inst.exchange, token: inst.token, bars: [...closed, ...hub.filter((b) => b.ts > last)] };
+  }
+
   private refresh(key: string, sym: string, ex: string, userId: string | null, at: number): Promise<MultiTimeframeView | null> {
     const p = this.load(sym, ex, userId)
       .then((view) => {

@@ -1,0 +1,226 @@
+import { Injectable, Logger, Optional } from '@nestjs/common';
+import { PrismaService } from '../../../common/prisma/prisma.service';
+import { sendOpsAlert } from '../../../common/utils/ops-alert';
+import { exposureOf } from '../../exit-discipline/exposure';
+import { sessionMinuteFilter } from '../../market-hub/candles/session-sql';
+import { INDEX_UNDERLYINGS } from '../../market-hub/underlying';
+import { isPaperTracker } from '../paper/paper-tracker';
+import { isCashSegment } from '../services/equity-blocks';
+import { MultiTimeframeReaderService } from '../services/multi-timeframe-reader.service';
+import type { ChainStrike } from '../services/oi-read';
+import type { RosterEntry } from '../services/roster.service';
+import type { TickSnapshot } from '../services/context-packet.service';
+import type { TripwireFire } from '../tripwires/types';
+import { BAR_MS, defendingOiChange, markZones, volumeVsUsual, zoneAhead, zoneBehind, zoneState, type StrikeOi, type Zone, type ZoneBar, type ZoneState } from './zones';
+
+export const ZONE_FIRE = 'zone';
+const REFRESH_MS = 60_000;
+/** A closed bar older than this after its end cannot turn a zone (feed gap, the first 15 min of the day). */
+const BAR_FRESH_MS = 20 * 60_000;
+const OI_STALE_MS = 45 * 60_000;
+/** Live volume counts correctly from this day (tick-volume fix 3 Dec 2026); earlier rows are too low. */
+const VOLUME_FROM = new Date('2026-12-04T00:00:00+05:30');
+/** Weekly index OI is saved here about every 5 min; the app's own chain table holds only their monthly expiry. */
+const MBM_OI = new Set(['NIFTY', 'BANKNIFTY']);
+
+interface Market { at: number; bars: ZoneBar[]; zones: Zone[]; oiNow: StrikeOi[]; oiBefore: StrikeOi[]; oiAt: Date | null; volume: Array<{ ts: number; v: number }> }
+interface Memory { behind: Zone | null; barTs: number; state: ZoneState | null; testedAt: number; turned: boolean; pending: TripwireFire | null; seenAt: number }
+
+export interface ZoneView {
+  state: ZoneState | 'NO_ZONE';
+  behind: Zone | null;
+  ahead: Zone | null;
+  lastClose15m: number;
+  oiChange: number | null;
+  volumeX: number | null;
+  oiAt: string | null;
+  howToUse: string;
+}
+
+const HOW =
+  'HOLDS or TESTED: a dip towards the zone behind is noise, not a reason to exit. BROKEN_UNCONFIRMED: closed beyond it without both OI and volume agreeing; be alert. ' +
+  'TURNED: exit, or set exitTrigger closer and treat the zone ahead as the target. Never move a stop further away, and never use a zone to hold past a loss limit.';
+
+/**
+ * Live zone watch for every open trade (design 2026-12-04-zone-agent-design.md). `check` is synchronous and runs on the
+ * sentinel's 30 s pass, which also carries the live exits: it only reads memory, and data is refreshed in the background.
+ * PAPER trades: the view goes into the agent's packet and a change wakes the agent. LIVE trades: the owner is told, nothing else.
+ */
+@Injectable()
+export class ZoneWatchService {
+  private readonly logger = new Logger(ZoneWatchService.name);
+  private readonly markets = new Map<string, Market>();
+  private readonly loading = new Set<string>();
+  private readonly memory = new Map<string, Memory>();
+  private alert: typeof sendOpsAlert = sendOpsAlert;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly charts?: MultiTimeframeReaderService,
+  ) {}
+
+  /** Never throws, never waits. Null = no zones known yet for this trade. */
+  check(entry: RosterEntry, tick: Pick<TickSnapshot, 'structureSymbol' | 'underlyingLtp' | 'side' | 'segment'>, now: Date): ZoneView | null {
+    try {
+      if ((process.env.ZONE_WATCH ?? 'on').trim().toLowerCase() === 'off' || entry.kind !== 'POSITION') return null;
+      const paper = isPaperTracker(entry.trackerId);
+      // A live cash "short" is usually the sale of owned shares: there is no trade to protect.
+      if (!paper && isCashSegment(tick.segment) && tick.side === 'SHORT') return null;
+      const u = tick.structureSymbol?.trim().toUpperCase();
+      const price = tick.underlyingLtp;
+      if (!u || price === null || !Number.isFinite(price) || price <= 0) return null;
+      const ex = entry.exchange === 'MCX' ? 'MCX' : 'NSE';
+      const key = `${ex}:${u}`;
+      const m = this.markets.get(key);
+      if ((!m || now.getTime() - m.at >= REFRESH_MS) && !this.loading.has(key)) {
+        this.loading.add(key);
+        void this.load(u, ex, entry.userId, price, now)
+          .then((x) => x && this.markets.set(key, x))
+          .catch((e) => this.logger.warn(`[zones] ${key}: ${e instanceof Error ? e.message : String(e)}`))
+          .finally(() => this.loading.delete(key));
+      }
+      return m ? this.evaluate(entry, m, price, exposureOf(entry.symbol, tick.side) === 'BULLISH', paper, now) : null;
+    } catch (e) {
+      this.logger.warn(`[zones] ${entry.symbol}: ${e instanceof Error ? e.message : String(e)}`);
+      return null;
+    }
+  }
+
+  /** The wake owed to a PAPER trade's agent; stays owed until `delivered`. */
+  fireFor(trackerId: string): TripwireFire | null {
+    return isPaperTracker(trackerId) ? this.memory.get(trackerId)?.pending ?? null : null;
+  }
+
+  delivered(trackerId: string): void {
+    const s = this.memory.get(trackerId);
+    if (s) s.pending = null;
+  }
+
+  private evaluate(entry: RosterEntry, m: Market, price: number, bull: boolean, paper: boolean, now: Date): ZoneView | null {
+    const bar = m.bars[m.bars.length - 1];
+    if (!bar) return null;
+    for (const [id, s] of this.memory) if (now.getTime() - s.seenAt > 86_400_000) this.memory.delete(id);
+    const first = !this.memory.has(entry.trackerId);
+    const s: Memory = this.memory.get(entry.trackerId) ?? { behind: null, barTs: 0, state: null, testedAt: 0, turned: false, pending: null, seenAt: 0 };
+    this.memory.set(entry.trackerId, s);
+    s.seenAt = now.getTime();
+    // The remembered zone is replaced only while the last close is still on the trade's side of it: a broken one must be seen to break.
+    const clear = !s.behind || (bull ? bar.close > s.behind.hi : bar.close < s.behind.lo);
+    if (clear && (first || bar.ts !== s.barTs)) {
+      s.behind = zoneBehind(m.zones, first ? price : bar.close, bull, first);
+      s.turned = false;
+    }
+    s.barTs = bar.ts;
+    const ahead = zoneAhead(m.zones, price, bull);
+    const oiFresh = m.oiAt !== null && now.getTime() - m.oiAt.getTime() <= OI_STALE_MS;
+    const oiChange = s.behind && oiFresh ? defendingOiChange(s.behind, bull, m.oiNow, m.oiBefore) : null;
+    const volumeX = volumeVsUsual(m.volume, bar.ts);
+    let state: ZoneState | null = null;
+    if (s.behind) {
+      const barFresh = now.getTime() - (bar.ts + BAR_MS) <= BAR_FRESH_MS;
+      state = zoneState(s.behind, bull, { close: bar.close, price, oiChange, volumeX: barFresh ? volumeX : null });
+      if (s.turned && state === 'BROKEN_UNCONFIRMED') state = 'TURNED';
+      if (state !== s.state) this.changed(entry, s, state, s.behind, ahead, price, paper, now, { oiChange, volumeX });
+      s.state = state;
+    }
+    return { state: state ?? 'NO_ZONE', behind: s.behind, ahead, lastClose15m: bar.close, oiChange, volumeX, oiAt: m.oiAt?.toISOString() ?? null, howToUse: HOW };
+  }
+
+  private changed(entry: RosterEntry, s: Memory, state: ZoneState, z: Zone, ahead: Zone | null, price: number, paper: boolean, now: Date, f: { oiChange: number | null; volumeX: number | null }): void {
+    const turned = state === 'TURNED' && !s.turned;
+    // Entering inside a zone is not a test of it. One "price is in the zone" warning an hour, so hovering at the edge is not a stream of them.
+    const tested = state === 'TESTED' && s.state !== null && now.getTime() - s.testedAt >= 3_600_000;
+    if (!turned && !tested) return;
+    if (turned) s.turned = true;
+    if (tested) s.testedAt = now.getTime();
+    const band = `${z.lo.toFixed(1)}-${z.hi.toFixed(1)}`;
+    const detail = turned
+      ? `zone ${band} turned against the trade: 15m close beyond it, its OI ${Math.round((f.oiChange ?? 0) * 100)}%, volume ${(f.volumeX ?? 0).toFixed(1)}x usual`
+      : `price ${price} reached the zone protecting the trade (${band}); no 15m close beyond it`;
+    this.logger.log(`[zones] ${paper ? 'paper' : 'LIVE'} ${entry.symbol} (${entry.trackerId}): ${detail}`);
+    if (paper) {
+      s.pending = { name: ZONE_FIRE, detail };
+      return;
+    }
+    const next = ahead ? ` Next zone ahead: ${ahead.lo.toFixed(1)}-${ahead.hi.toFixed(1)}.` : '';
+    void this.alert(`zone:${entry.trackerId}:${state}`, `${turned ? 'ZONE TURNED' : 'ZONE BEING TESTED'}: ${entry.symbol}\n${detail}.${next}\nInformation only: the app has not changed your stop or target.`);
+  }
+
+  private async load(u: string, ex: string, userId: string, price: number, now: Date): Promise<Market | null> {
+    const chart = await this.charts?.fifteen(u, ex, userId);
+    if (!chart || chart.bars.length === 0) return { at: now.getTime(), bars: [], zones: [], oiNow: [], oiBefore: [], oiAt: null, volume: [] };
+    const bars = chart.bars.filter((b) => b.ts + BAR_MS <= now.getTime());
+    const [oi, volume] = await Promise.all([this.oi(u, now), this.volume(u, chart.exchange, chart.token)]);
+    return { at: now.getTime(), bars, zones: markZones(bars, oi.now, price), oiNow: oi.now, oiBefore: oi.before, oiAt: oi.at, volume };
+  }
+
+  /** Latest OI per strike and the OI up to an hour before it (25+ min apart), the same expiries in both. */
+  private async oi(u: string, now: Date): Promise<{ now: StrikeOi[]; before: StrikeOi[]; at: Date | null }> {
+    const since = new Date(now.getTime() - 3_600_000);
+    const today = new Date(`${new Date(now.getTime() + 19_800_000).toISOString().slice(0, 10)}T00:00:00.000Z`);
+    type Snap = { exp: string; at: Date; strikes: StrikeOi[] };
+    const snaps: Snap[] = [];
+    if (MBM_OI.has(u)) {
+      const rows = await this.prisma.$queryRaw<Array<{ exp: string; at: Date; strikes: Array<{ strike: number; ce?: { oi?: number }; pe?: { oi?: number } }> }>>`
+        SELECT expiry::text AS exp, captured_at AS at, strikes FROM mbm_chain_snapshots
+        WHERE instrument = ${u} AND captured_at >= ${since} ORDER BY captured_at`;
+      for (const r of rows) snaps.push({ exp: r.exp, at: r.at, strikes: r.strikes.map((s) => ({ strike: s.strike, ce: Number(s.ce?.oi ?? 0), pe: Number(s.pe?.oi ?? 0) })) });
+    } else {
+      const rows = await this.prisma.optionChainSnapshot.findMany({
+        where: { underlying: u, expiryDate: { gte: today }, capturedAt: { gte: since } },
+        orderBy: { capturedAt: 'asc' },
+        select: { id: true, capturedAt: true, expiryDate: true, source: true },
+      });
+      // Sources count OI in different units, so only the newest row's source and expiry are compared.
+      const last = rows[rows.length - 1];
+      const same = rows.filter((r) => r.source === last.source && r.expiryDate.getTime() === last.expiryDate.getTime());
+      for (const r of same.length > 1 ? [same[0], last] : same) {
+        const row = await this.prisma.optionChainSnapshot.findUnique({ where: { id: r.id }, select: { chainJson: true } });
+        const chain = (Array.isArray(row?.chainJson) ? row!.chainJson : []) as unknown as ChainStrike[];
+        snaps.push({ exp: r.expiryDate.toISOString().slice(0, 10), at: r.capturedAt, strikes: chain.map((s) => ({ strike: s.strikePrice, ce: Number(s.ceData?.oi ?? 0), pe: Number(s.peData?.oi ?? 0) })) });
+      }
+    }
+    // Contracts expiring today close out anyway; their falling OI says nothing about the zone.
+    const day = today.toISOString().slice(0, 10);
+    const later = snaps.filter((s) => s.exp > day);
+    const use = later.length ? later : snaps;
+    const pairs = [...new Set(use.map((s) => s.exp))].map((exp) => {
+      const xs = use.filter((s) => s.exp === exp);
+      const [first, last] = [xs[0], xs[xs.length - 1]];
+      // The saved strikes move with price: one that left the list is not OI leaving, so only strikes in both count.
+      const both = (a: Snap, b: Snap): Snap => ({ ...a, strikes: a.strikes.filter((s) => b.strikes.some((o) => o.strike === s.strike)) });
+      return { first: both(first, last), last: both(last, first) };
+    });
+    const sum = (xs: Snap[]): StrikeOi[] => {
+      const by = new Map<number, StrikeOi>();
+      for (const s of xs.flatMap((x) => x.strikes)) {
+        const o = by.get(s.strike) ?? { strike: s.strike, ce: 0, pe: 0 };
+        by.set(s.strike, { strike: s.strike, ce: o.ce + s.ce, pe: o.pe + s.pe });
+      }
+      return [...by.values()];
+    };
+    const apart = pairs.length > 0 && pairs.every((p) => p.last.at.getTime() - p.first.at.getTime() >= 25 * 60_000);
+    return {
+      now: sum(pairs.map((p) => p.last)),
+      before: apart ? sum(pairs.map((p) => p.first)) : [],
+      at: pairs.length ? new Date(Math.min(...pairs.map((p) => p.last.at.getTime()))) : null,
+    };
+  }
+
+  /** 15m volume of the traded line: an index has none of its own, so its nearest future. */
+  private async volume(u: string, exchange: string, token: string): Promise<Array<{ ts: number; v: number }>> {
+    const ref = !INDEX_UNDERLYINGS[u]
+      ? { exchange, token }
+      : await this.prisma.instrument.findFirst({
+          where: { name: u, exchange: 'NFO', symbol: { endsWith: 'FUT' }, expiry: { gte: new Date(Date.now() - 86_400_000) } },
+          orderBy: { expiry: 'asc' },
+          select: { exchange: true, token: true },
+        });
+    if (!ref) return [];
+    const rows = await this.prisma.$queryRaw<Array<{ ts: bigint | number; v: bigint | number }>>`
+      SELECT (floor(extract(epoch FROM ts) / 900) * 900)::bigint AS ts, sum(volume)::bigint AS v FROM "candles_1m"
+      WHERE exchange = ${ref.exchange} AND token = ${ref.token} AND ts >= ${new Date(Math.max(VOLUME_FROM.getTime(), Date.now() - 30 * 86_400_000))}${sessionMinuteFilter(ref.exchange)}
+      GROUP BY 1 ORDER BY 1`;
+    return rows.map((r) => ({ ts: Number(r.ts) * 1000, v: Number(r.v) }));
+  }
+}

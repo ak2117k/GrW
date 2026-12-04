@@ -1,0 +1,81 @@
+import { ZoneWatchService } from './zone-watch.service';
+
+const T0 = Date.parse('2026-12-14T11:00:00+05:30');
+const BAR = 900_000;
+const zone = { lo: 100, hi: 102, score: 6, sources: ['price', 'OI'] };
+const oi = (pe: number) => [{ strike: 50, ce: 1, pe: 1 }, { strike: 100, ce: 100, pe }, { strike: 150, ce: 1, pe: 1 }];
+
+function setup(trackerId: string) {
+  const svc = new ZoneWatchService({} as never);
+  const alert = jest.fn().mockResolvedValue(true);
+  (svc as any).alert = alert;
+  const entry = { trackerId, symbol: 'NIFTY15DEC26100CE', exchange: 'NFO', kind: 'POSITION', userId: 'u' } as never;
+  /** One pass: the last closed bar is bar `i`, closing at `close`; the live price is `price`. */
+  const pass = (i: number, close: number, price: number, pe = 100, v = 100) => {
+    const ts = T0 + i * BAR;
+    const now = new Date(ts + BAR + 60_000);
+    const bar = { ts, open: close, high: close, low: close, close };
+    const volume = [4, 3, 2, 1].map((k) => ({ ts: ts - k * BAR, v: 100 })).concat({ ts, v });
+    (svc as any).markets.set('NSE:NIFTY', { at: now.getTime(), bars: [bar], zones: [zone], oiNow: oi(pe), oiBefore: oi(100), oiAt: now, volume });
+    return svc.check(entry, { structureSymbol: 'NIFTY', underlyingLtp: price, side: 'LONG', segment: 'OPT' } as never, now);
+  };
+  return { svc, alert, pass };
+}
+
+describe('ZoneWatchService', () => {
+  it('paper: a turned zone wakes the agent until a look is dispatched, once, and never alerts the owner', () => {
+    const { svc, alert, pass } = setup('paper:1');
+    expect(pass(0, 105, 105)!.state).toBe('HOLDS');
+    expect(svc.fireFor('paper:1')).toBeNull();
+    expect(pass(1, 98, 98, 70, 200)!.state).toBe('TURNED');
+    expect(svc.fireFor('paper:1')!.detail).toContain('turned against the trade');
+    svc.delivered('paper:1');
+    expect(pass(2, 97, 97, 70, 100)!.state).toBe('TURNED');
+    expect(svc.fireFor('paper:1')).toBeNull();
+    expect(alert).not.toHaveBeenCalled();
+  });
+
+  it('a close beyond the zone without OI leaving is not a turn', () => {
+    const { svc, pass } = setup('paper:1');
+    pass(0, 105, 105);
+    expect(pass(1, 98, 98, 100, 200)!.state).toBe('BROKEN_UNCONFIRMED');
+    expect(svc.fireFor('paper:1')).toBeNull();
+  });
+
+  it('live: the owner is told, the agent is not woken', () => {
+    const { svc, alert, pass } = setup('live1');
+    pass(0, 105, 105);
+    pass(0, 105, 101);
+    expect(alert).toHaveBeenCalledTimes(1);
+    expect(alert.mock.calls[0][1]).toContain('ZONE BEING TESTED');
+    pass(0, 105, 105);
+    pass(0, 105, 101);
+    expect(alert).toHaveBeenCalledTimes(1);
+    pass(1, 98, 98, 70, 200);
+    expect(alert.mock.calls[1][1]).toContain('ZONE TURNED');
+    expect(svc.fireFor('live1')).toBeNull();
+  });
+
+  it('does nothing without an underlying price, and for a live cash short', () => {
+    const { svc, pass } = setup('live1');
+    pass(0, 105, 105);
+    const e = { trackerId: 'x', symbol: 'HFCL-BE', exchange: 'NSE', kind: 'POSITION', userId: 'u' } as never;
+    expect(svc.check(e, { structureSymbol: 'NIFTY', underlyingLtp: null, side: 'LONG', segment: 'OPT' } as never, new Date(T0))).toBeNull();
+    expect(svc.check(e, { structureSymbol: 'NIFTY', underlyingLtp: 105, side: 'SHORT', segment: 'EQ_INTRADAY' } as never, new Date(T0))).toBeNull();
+  });
+
+  it('entering a trade inside a zone does not warn about it', () => {
+    const { alert, pass } = setup('live1');
+    expect(pass(0, 101, 101)!.state).toBe('TESTED');
+    expect(alert).not.toHaveBeenCalled();
+  });
+
+  it('a strike that dropped off the saved list is not OI leaving', async () => {
+    const now = new Date(T0);
+    const row = (min: number, ks: number[]) => ({ exp: '2026-12-15', at: new Date(T0 - min * 60_000), strikes: ks.map((k) => ({ strike: k, ce: { oi: 10 }, pe: { oi: 10 } })) });
+    const svc = new ZoneWatchService({ $queryRaw: async () => [row(50, [100, 150, 200]), row(1, [150, 200, 250])] } as never);
+    const r = await (svc as any).oi('NIFTY', now);
+    expect(r.now.map((x: any) => x.strike)).toEqual([150, 200]);
+    expect(r.before.map((x: any) => x.strike)).toEqual([150, 200]);
+  });
+});

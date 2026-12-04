@@ -27,6 +27,7 @@ import { ThesisService } from './services/thesis.service';
 import { ANTHROPIC_CLIENT, SentinelAgentService } from './services/sentinel-agent.service';
 import { OiWallSnapshotService } from './services/oi-wall-snapshot.service';
 import { OiReadService } from './services/oi-read.service';
+import { ZoneWatchService } from './zones/zone-watch.service';
 import { EntryJudgeService } from './services/entry-judge.service';
 import { MTF_BAR_HISTORY, MultiTimeframeReaderService } from './services/multi-timeframe-reader.service';
 import { SentinelCycleService, TICK_SOURCE } from './services/sentinel-cycle.service';
@@ -315,6 +316,7 @@ import { alarmChartReaderFor } from './repositories/alarm-chart.reader';
     // Correctness review F2/F3: the packet's flow.oiRead and indicators reads (optional deps there).
     OiReadService,
     MultiTimeframeReaderService,
+    ZoneWatchService,
     // F3 broker history over the owner's session; the reader sees only the BarHistory port.
     { provide: MTF_BAR_HISTORY, useExisting: UserFeedManager },
     // F4 (2026-11-16): the AI entry judge the entry engine and the re-entry watch ask before opening.
@@ -380,6 +382,7 @@ import { alarmChartReaderFor } from './repositories/alarm-chart.reader';
     ContextPacketService,
     OiReadService,
     MultiTimeframeReaderService,
+    ZoneWatchService,
     EntryJudgeService,
     ThesisService,
     SentinelAgentService,

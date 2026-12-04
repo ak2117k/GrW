@@ -84,6 +84,7 @@ import {
 } from '../../exit-discipline/exec-price-confirm';
 import { EMPTY_SPIKE, solveCycleSpike, type SpikeMemory } from './cycle-spike';
 import { exposureOf } from '../../exit-discipline/exposure';
+import { ZONE_FIRE, ZoneWatchService } from '../zones/zone-watch.service';
 import { classCeilingFor, hardLossNoiseUnit, lossLimitForTrade, usesN15Band } from '../../../common/utils/loss-limit';
 import { defaultLadderStop, ladderReading, ladderTargets, parseProfitLockConfig, profitLockMinMove, type LadderReading, type LadderUnderlyingConfirm, type PacketLadder } from '../../exit-discipline/target-ladder';
 import { LADDER_PLANS, type LadderPlan, type LadderPlanReader } from '../ports/ladder-plans.port';
@@ -857,6 +858,8 @@ export class SentinelCycleService {
     // The alarm look's fresh chart read (alarm-chart.ts): closed 5m / 15m bars + N15 of the underlying, a DB read.
     // Absent ⇒ the packet's alarm.chart says unavailable; never read with the authority off.
     @Optional() @Inject(ALARM_CHART_READER) private readonly alarmChart?: AlarmChartReader | null,
+    // Zone watch (2026-12-04): reads memory only, never waits. Live trades: owner alerts. Paper trades: packet + wake.
+    @Optional() private readonly zoneWatch?: ZoneWatchService,
   ) {}
 
   /**
@@ -1309,6 +1312,9 @@ export class SentinelCycleService {
       ...(spikeSolve.block ? { spike: spikeSolve.block } : {}),
     };
 
+    const zones = this.zoneWatch?.check(entry, tick, now) ?? null;
+    if (zones && isPaperTracker(entry.trackerId)) tickF.zones = zones as unknown as TickReading['zones'];
+
     const capture = await this.wallsFor(entry, tick, now);
     const walls = capture.walls;
 
@@ -1522,6 +1528,10 @@ export class SentinelCycleService {
         this.logger.log(`[judge-gate] live-gap look — ${entry.symbol} (tracker ${entry.trackerId}): ${decision.fires[0].detail}`);
       }
     }
+
+    // Zone watch, paper only: injected after every wake gate, and owed until a look is dispatched.
+    const zoneFire = this.zoneWatch?.fireFor(entry.trackerId) ?? null;
+    if (zoneFire) decision = { fires: mergeFires(decision.fires, [zoneFire]), heartbeat: false, shouldEvaluate: true, trigger: 'FIRE' };
 
     // DRILL TEXT NEVER REACHES A LOOK THAT CAN SELL (final review 2026-11-28, item 1): when the lead alarm is a drill
     // alarm and this pass is NOT drill-only (a real fire, a due heartbeat, the live gap), the drill alarm is left OUT of
@@ -2473,6 +2483,7 @@ export class SentinelCycleService {
     state.oiEvaluatedKey = wallKey(c.walls);
     // Whatever was carried is in `c.decision.fires` now; it has been delivered.
     state.carriedFires = [];
+    if (c.decision.fires.some((f) => f.name === ZONE_FIRE)) this.zoneWatch?.delivered(entry.trackerId);
     state.wantedSince = null;
     // Exit authority: the forced alarm look is dispatched — the next one waits TRACKER_WAKE_MIN_GAP_MS.
     if (c.decision.fires.some((f) => f.name === ALARM_FIRE)) state.alarmLookAt = now.getTime();

@@ -609,7 +609,8 @@ describe('SentinelCycleService — shadow mode is structural', () => {
     // TRADE_ALARMS (writes a trade_alarms row and wakes the agent — it REPLACES a rule EXIT_NOW, never places
     // an order), AUTHORITY_STATE (one boolean) and TRADE_BRIEFS (a text read). The 25th ALARM_CHART_READER
     // (services/alarm-chart.ts, type-only: a READ-ONLY candles_1m read of the underlying's closed bars).
-    expect(injected).toHaveLength(25);
+    // The 26th ZoneWatchService (zones/, 2026-12-04): reads candles and OI, sends the owner a Telegram message.
+    expect(injected).toHaveLength(26);
     // `TickSource` is an interface, so paramtypes emits Object for it and Nest
     // cannot resolve it by type. Without an explicit token Task 12 could not
     // register an adapter without editing this file.

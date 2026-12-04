@@ -30,6 +30,8 @@ export class CandleBuilder {
     const key = refKey(p.ref);
     const minute = Math.floor(p.at / MINUTE_MS) * MINUTE_MS;
     const delta = this.volumeDelta(key, p);
+    // Until its first trade of the day an instrument's quote repeats yesterday's close: that is not a price of today.
+    if (!this.open.has(key) && !this.cumulative.get(key)?.counted && p.ltp === p.day?.close) return [];
     const closed: ClosedBar[] = [];
     const current = this.open.get(key);
     if (current && minute < current.candle.ts) {

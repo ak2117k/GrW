@@ -32,6 +32,17 @@ describe('CandleBuilder', () => {
     expect([first.candle.volume, second.candle.volume]).toEqual([6_500, 6_500]);
   });
 
+  it('makes no bar from yesterday’s close repeated before the first trade of the day', () => {
+    const b = new CandleBuilder();
+    const day = { open: 0, high: 0, low: 0, close: 12.9 };
+    b.onPrice(p('2026-12-04T09:15:05', 12.9, 0, { day }));
+    expect(b.onPrice(p('2026-12-04T09:16:05', 12.9, 0, { day }))).toEqual([]);
+    b.onPrice(p('2026-12-04T09:26:30', 14.55, 225, { day }));
+    const [bar] = b.onPrice(p('2026-12-04T09:27:05', 12.9, 450, { day })); // a real trade at yesterday's close
+    expect(bar.candle).toMatchObject({ ts: ist('2026-12-04T09:26:00'), open: 14.55, high: 14.55, low: 14.55, volume: 225 });
+    expect(b.closeDue(ist('2026-12-04T09:29:00'))[0].candle).toMatchObject({ open: 12.9, volume: 225 });
+  });
+
   it('a late tick with a lower total, after volume has been counted, is still ignored', () => {
     const b = new CandleBuilder();
     b.onPrice(p('2026-12-03T10:00:05', 100, 1_000));

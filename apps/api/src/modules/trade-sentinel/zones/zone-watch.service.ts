@@ -41,10 +41,15 @@ const HOW =
   'HOLDS or TESTED: a dip towards the zone behind is noise, not a reason to exit. BROKEN_UNCONFIRMED: closed beyond it without both OI and volume agreeing; be alert. ' +
   'TURNED: exit, or set exitTrigger closer and treat the zone ahead as the target. Never move a stop further away, and never use a zone to hold past a loss limit.';
 
+const HOW_LIVE =
+  'The zone protecting this trade has turned against it. Exit, or set exitTrigger closer. Never move a stop further away. The zone ahead is a target, not a reason to hold.';
+
 /**
  * Live zone watch for every open trade (design 2026-12-04-zone-agent-design.md). `check` is synchronous and runs on the
  * sentinel's 30 s pass, which also carries the live exits: it only reads memory, and data is refreshed in the background.
- * PAPER trades: the view goes into the agent's packet and a change wakes the agent. LIVE trades: the owner is told, nothing else.
+ * PAPER trades: the view goes into the agent's packet and a change wakes the agent.
+ * LIVE trades (owner, 4 Dec: protect the money): the agent is woken and shown the zone only once it has TURNED, so a zone
+ * can add a reason to exit and never a reason to hold. The owner is told of both.
  */
 @Injectable()
 export class ZoneWatchService {
@@ -86,9 +91,15 @@ export class ZoneWatchService {
     }
   }
 
-  /** The wake owed to a PAPER trade's agent; stays owed until `delivered`. */
+  /** What the trade's agent may see: all of it on paper, only a TURNED zone on a live trade. */
+  forAgent(trackerId: string, v: ZoneView | null): ZoneView | null {
+    if (!v || isPaperTracker(trackerId)) return v;
+    return v.state === 'TURNED' ? { ...v, howToUse: HOW_LIVE } : null;
+  }
+
+  /** The wake owed to the trade's agent; stays owed until `delivered`. */
   fireFor(trackerId: string): TripwireFire | null {
-    return isPaperTracker(trackerId) ? this.memory.get(trackerId)?.pending ?? null : null;
+    return this.memory.get(trackerId)?.pending ?? null;
   }
 
   delivered(trackerId: string): void {
@@ -138,12 +149,10 @@ export class ZoneWatchService {
       ? `zone ${band} turned against the trade: 15m close beyond it, its OI ${Math.round((f.oiChange ?? 0) * 100)}%, volume ${(f.volumeX ?? 0).toFixed(1)}x usual`
       : `price ${price} reached the zone protecting the trade (${band}); no 15m close beyond it`;
     this.logger.log(`[zones] ${paper ? 'paper' : 'LIVE'} ${entry.symbol} (${entry.trackerId}): ${detail}`);
-    if (paper) {
-      s.pending = { name: ZONE_FIRE, detail };
-      return;
-    }
+    if (paper || turned) s.pending = { name: ZONE_FIRE, detail };
+    if (paper) return;
     const next = ahead ? ` Next zone ahead: ${ahead.lo.toFixed(1)}-${ahead.hi.toFixed(1)}.` : '';
-    void this.alert(`zone:${entry.trackerId}:${state}`, `${turned ? 'ZONE TURNED' : 'ZONE BEING TESTED'}: ${entry.symbol}\n${detail}.${next}\nInformation only: the app has not changed your stop or target.`);
+    void this.alert(`zone:${entry.trackerId}:${state}`, `${turned ? 'ZONE TURNED' : 'ZONE BEING TESTED'}: ${entry.symbol}\n${detail}.${next}\n${turned ? "The trade's agent is looking now and can exit or tighten the stop." : 'Warning only: nothing has been changed.'}`);
   }
 
   private async load(u: string, ex: string, userId: string, price: number, now: Date): Promise<Market | null> {

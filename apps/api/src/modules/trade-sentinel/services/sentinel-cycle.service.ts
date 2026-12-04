@@ -858,7 +858,7 @@ export class SentinelCycleService {
     // The alarm look's fresh chart read (alarm-chart.ts): closed 5m / 15m bars + N15 of the underlying, a DB read.
     // Absent ⇒ the packet's alarm.chart says unavailable; never read with the authority off.
     @Optional() @Inject(ALARM_CHART_READER) private readonly alarmChart?: AlarmChartReader | null,
-    // Zone watch (2026-12-04): reads memory only, never waits. Live trades: owner alerts. Paper trades: packet + wake.
+    // Zone watch (2026-12-04): reads memory only, never waits. The agent is woken and shown what forAgent allows.
     @Optional() private readonly zoneWatch?: ZoneWatchService,
   ) {}
 
@@ -1313,7 +1313,8 @@ export class SentinelCycleService {
     };
 
     const zones = this.zoneWatch?.check(entry, tick, now) ?? null;
-    if (zones && isPaperTracker(entry.trackerId)) tickF.zones = zones as unknown as TickReading['zones'];
+    const shown = this.zoneWatch?.forAgent(entry.trackerId, zones);
+    if (shown) tickF.zones = shown as unknown as TickReading['zones'];
 
     const capture = await this.wallsFor(entry, tick, now);
     const walls = capture.walls;
@@ -1529,7 +1530,7 @@ export class SentinelCycleService {
       }
     }
 
-    // Zone watch, paper only: injected after every wake gate, and owed until a look is dispatched.
+    // Zone watch: injected after every wake gate, and owed until a look is dispatched.
     const zoneFire = this.zoneWatch?.fireFor(entry.trackerId) ?? null;
     if (zoneFire) decision = { fires: mergeFires(decision.fires, [zoneFire]), heartbeat: false, shouldEvaluate: true, trigger: 'FIRE' };
 

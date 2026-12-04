@@ -42,18 +42,19 @@ describe('ZoneWatchService', () => {
     expect(svc.fireFor('paper:1')).toBeNull();
   });
 
-  it('live: the owner is told, the agent is not woken', () => {
+  it('live: a test only tells the owner; a turned zone also wakes the agent', () => {
     const { svc, alert, pass } = setup('live1');
     pass(0, 105, 105);
-    pass(0, 105, 101);
+    expect(svc.forAgent('live1', pass(0, 105, 101))).toBeNull();
+    expect(svc.fireFor('live1')).toBeNull();
     expect(alert).toHaveBeenCalledTimes(1);
     expect(alert.mock.calls[0][1]).toContain('ZONE BEING TESTED');
     pass(0, 105, 105);
     pass(0, 105, 101);
     expect(alert).toHaveBeenCalledTimes(1);
-    pass(1, 98, 98, 70, 200);
+    expect(svc.forAgent('live1', pass(1, 98, 98, 70, 200))!.state).toBe('TURNED');
     expect(alert.mock.calls[1][1]).toContain('ZONE TURNED');
-    expect(svc.fireFor('live1')).toBeNull();
+    expect(svc.fireFor('live1')!.detail).toContain('turned against the trade');
   });
 
   it('does nothing without an underlying price, and for a live cash short', () => {

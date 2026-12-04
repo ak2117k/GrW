@@ -125,7 +125,9 @@ export class ZoneWatchService {
       s.turned = false;
     }
     s.barTs = bar.ts;
-    const ahead = zoneAhead(m.zones, price, bull);
+    // Price that slipped through the protecting zone has that same zone in front of it; it is not a target.
+    const own = s.behind;
+    const ahead = zoneAhead(own ? m.zones.filter((z) => z.hi < own.lo || z.lo > own.hi) : m.zones, price, bull);
     const oiFresh = m.oiAt !== null && now.getTime() - m.oiAt.getTime() <= OI_STALE_MS;
     const oiChange = s.behind && oiFresh ? defendingOiChange(s.behind, bull, m.oiNow, m.oiBefore) : null;
     const volumeX = volumeVsUsual(m.volume, bar.ts);
@@ -214,6 +216,26 @@ export class ZoneWatchService {
         SELECT expiry::text AS exp, captured_at AS at, strikes FROM mbm_chain_snapshots
         WHERE instrument = ${u} AND captured_at >= ${since} ORDER BY captured_at`;
       for (const r of rows) snaps.push({ exp: r.exp, at: r.at, strikes: r.strikes.map((s) => ({ strike: s.strike, ce: Number(s.ce?.oi ?? 0), pe: Number(s.pe?.oi ?? 0) })) });
+    } else if (INDEX_UNDERLYINGS[u]?.exchange === 'BSE') {
+      // SENSEX and BANKEX: the hub saves their OI per contract every 3 min (oi_snapshots, UTC without a zone).
+      const rows = await this.prisma.$queryRaw<Array<{ exp: string; at: Date; strike: number; side: string; oi: number }>>`
+        SELECT exp, at, strike, side, oi FROM (
+          SELECT i.expiry::date::text AS exp, o."timestamp" AS at, i.strike::float8 AS strike, i."optionType"::text AS side, o.oi::float8 AS oi,
+                 min(o."timestamp") OVER w AS first, max(o."timestamp") OVER w AS last
+          FROM oi_snapshots o JOIN instruments i ON i.id = o."instrumentId"
+          WHERE i.name = ${u} AND i.exchange = 'BFO' AND i."optionType" IN ('CE', 'PE') AND o."timestamp" >= (${since}::timestamptz AT TIME ZONE 'UTC')
+          WINDOW w AS (PARTITION BY i.expiry)) x
+        WHERE at IN (first, last) ORDER BY at`;
+      const by = new Map<string, Snap>();
+      for (const r of rows) {
+        const key = `${r.exp}|${r.at.getTime()}`;
+        const snap = by.get(key) ?? { exp: r.exp, at: r.at, strikes: [] };
+        by.set(key, snap);
+        let k = snap.strikes.find((x) => x.strike === r.strike);
+        if (!k) snap.strikes.push((k = { strike: r.strike, ce: 0, pe: 0 }));
+        k[r.side === 'CE' ? 'ce' : 'pe'] = r.oi;
+      }
+      snaps.push(...by.values());
     } else {
       const rows = await this.prisma.optionChainSnapshot.findMany({
         where: { underlying: u, expiryDate: { gte: today }, capturedAt: { gte: since } },
@@ -261,7 +283,7 @@ export class ZoneWatchService {
     const ref = !INDEX_UNDERLYINGS[u]
       ? { exchange, token }
       : await this.prisma.instrument.findFirst({
-          where: { name: u, exchange: 'NFO', symbol: { endsWith: 'FUT' }, expiry: { gte: new Date(Date.now() - 86_400_000) } },
+          where: { name: u, exchange: INDEX_UNDERLYINGS[u].exchange === 'BSE' ? 'BFO' : 'NFO', symbol: { endsWith: 'FUT' }, expiry: { gte: new Date(Date.now() - 86_400_000) } },
           orderBy: { expiry: 'asc' },
           select: { exchange: true, token: true },
         });

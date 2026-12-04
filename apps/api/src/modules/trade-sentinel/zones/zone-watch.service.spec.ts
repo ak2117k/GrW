@@ -80,6 +80,20 @@ describe('ZoneWatchService', () => {
     expect(r.before.map((x: any) => x.strike)).toEqual([150, 200]);
   });
 
+  it('reads SENSEX OI from the per-contract table', async () => {
+    const at = (min: number) => new Date(T0 - min * 60_000);
+    const row = (min: number, side: string, oi: number) => ({ exp: '2026-12-17', at: at(min), strike: 84000, side, oi });
+    const svc = new ZoneWatchService({ $queryRaw: async () => [row(50, 'CE', 10), row(50, 'PE', 100), row(1, 'CE', 12), row(1, 'PE', 80)] } as never);
+    const r = await (svc as any).oi('SENSEX', new Date(T0));
+    expect(r).toEqual({ now: [{ strike: 84000, ce: 12, pe: 80 }], before: [{ strike: 84000, ce: 10, pe: 100 }], at: at(1) });
+  });
+
+  it('the protecting zone is never also the next zone', () => {
+    const { pass } = setup('paper:1');
+    pass(0, 105, 105);
+    expect(pass(1, 101, 99)!.ahead).toBeNull();
+  });
+
   it('records the zones at entry, then the contract price when the zone rule would have exited, once', async () => {
     const { svc, pass } = setup('live1');
     const sh = { findUnique: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({}), updateMany: jest.fn().mockResolvedValue({}) };

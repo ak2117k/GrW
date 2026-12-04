@@ -36,6 +36,9 @@ const isUrgent = (...u: AlarmUrgency[]): boolean => u.includes('urgent');
  */
 export function shouldReRaise(open: AlarmRow, next: RaiseAlarm, now: Date): boolean {
   if (isSnoozed(open, now)) return false;
+  // A price trigger fires once. A different one firing after the agent answered is new: dropped, it leaves the trade
+  // with no stop (4 Dec: SENSEX < 84000 fired 3 min after the agent answered 84050 and armed it).
+  if (next.rule === 'PRICE_TRIGGER' && open.status === 'ANSWERED' && next.sourceRef && next.sourceRef !== open.sourceRef) return true;
   const nextN = next.severityN;
   const openN = open.severityN;
   if (nextN != null && openN != null && Number.isFinite(nextN) && Number.isFinite(openN) && nextN - openN >= 1) {

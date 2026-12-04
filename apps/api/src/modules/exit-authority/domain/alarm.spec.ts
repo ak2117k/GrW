@@ -58,6 +58,12 @@ function next(over: Partial<RaiseAlarm> = {}): RaiseAlarm {
 }
 
 describe('shouldReRaise', () => {
+  it('a different price trigger firing after the agent answered is a new alarm; the same one is not', () => {
+    const answered = row({ rule: 'PRICE_TRIGGER', status: 'ANSWERED', answeredAt: at(50_000), severityN: null, sourceRef: 'trig1' });
+    expect(shouldReRaise(answered, next({ rule: 'PRICE_TRIGGER', severityN: null, sourceRef: 'trig2' }), at(60_000))).toBe(true);
+    expect(shouldReRaise(answered, next({ rule: 'PRICE_TRIGGER', severityN: null, sourceRef: 'trig1' }), at(60_000))).toBe(false);
+  });
+
   it('is false 30 s after the open alarm when less than 1 N15 worse', () => {
     expect(shouldReRaise(row(), next({ severityN: 1.4 }), at(30_000))).toBe(false);
   });

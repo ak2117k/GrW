@@ -92,6 +92,8 @@ describe('expiry inference', () => {
     expect(inferExpiry('SBIN', 'CE', { day: null, month: 11, year: null }, at, ['2026-10-27', '2026-11-24', '2026-12-29'])).toEqual({ expiry: '2026-11-24', source: 'message' });
   });
   it('a full date from the message is kept', () => {
+    // A year already over (the image reader returned 2025, prod 2026-12-01) is not the year the post means.
+    expect(inferExpiry('NIFTY', 'CE', { day: 27, month: 10, year: 2025 }, at, ['2026-10-27'])).toEqual({ expiry: '2026-10-27', source: 'message' });
     expect(inferExpiry('NIFTY', 'CE', { day: 28, month: 10, year: 2026 }, at, null)).toEqual({ expiry: '2026-10-28', source: 'message' });
   });
   it('cash has no expiry', () => {

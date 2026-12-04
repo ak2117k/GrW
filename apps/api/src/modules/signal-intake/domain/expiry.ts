@@ -98,7 +98,8 @@ export function inferExpiry(
 function namedExpiry(underlying: string, kind: InstrumentKind, hint: ExpiryHint, from: string, list: readonly string[], mcx: boolean): InferredExpiry {
   const live = list.filter((e) => e >= from);
   const shown = () => (live.length ? live.slice(0, 6).join(', ') : 'none');
-  const year = hint.year ?? yearFor(hint.month, from);
+  // A year already over is a misread (the image reader returned 2025 in December 2026).
+  const year = hint.year && hint.year >= Number(from.slice(0, 4)) ? hint.year : yearFor(hint.month, from);
   if (hint.day !== null) {
     // The named day exactly: a day the master does not list is a mismatch, never the next listed one. A listed
     // day is kept even after the cutoff on that day (the post names it; the market clock decides).

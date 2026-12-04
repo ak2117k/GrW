@@ -1314,6 +1314,14 @@ describe('SignalIntakeService — supreme fixes W3 (audit 2026-11-27)', () => {
       expect(m.mem.classes.get('m1')?.llmResult).toEqual({ reMatched: { from: 'SENSEX', to: 'NIFTY', candidates: ['NIFTY', 'FINNIFTY'] } });
     });
 
+    it('prod 2026-12-03 "SENSEX 832000 PE": an extra zero → the listed 83200 PE', async () => {
+      const master = [{ exch_seg: 'BFO', name: 'SENSEX', instrumenttype: 'OPTIDX', symbol: 'SENSEX26OCT83200PE', expiry: '29OCT2026', strike: '8320000.000000', token: '888' }];
+      const m = make({ master });
+      setRefs(m, NOV27);
+      await m.svc.handle(m.msg('m1', 'A', 'SENSEX 832000 PE ABOVE 157'));
+      expect(m.mem.signals[0]).toMatchObject({ underlying: 'SENSEX', strike: 83_200, token: '888' });
+    });
+
     it('prod 2026-11-27 Stock Gainers "SENSEX 62500 PE" → BANKNIFTY (0.9% from 63 040.9)', async () => {
       const m = make();
       setRefs(m, NOV27);

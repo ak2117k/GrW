@@ -778,7 +778,7 @@ export class SignalIntakeService {
       const ex = await this.expiryAndContract(p, base.postedAt, evt.text);
       await this.repo.updateSignal(prior.signalId, {
         entryLow: p.entryLow, entryHigh: p.entryHigh, entryType: p.entryType, sl: p.sl, targets: p.targets,
-        qty: p.qty, strike: p.strike, expiry: ex.expiry, expirySource: ex.source, exchange: ex.contract?.exchange ?? null,
+        qty: p.qty, strike: ex.strike, expiry: ex.expiry, expirySource: ex.source, exchange: ex.contract?.exchange ?? null,
         token: ex.contract?.token ?? null, tradingsymbol: ex.contract?.tradingsymbol ?? null, rawText: evt.text, confidence: p.confidence,
       });
       await this.repo.saveClass({
@@ -823,10 +823,18 @@ export class SignalIntakeService {
     }
     const listed = rows ? listedExpiries(rows, p.underlying, p.instrumentKind, seg) : null;
     const ex = inferExpiry(p.underlying, p.instrumentKind, p.expiryHint, postedAt, listed && listed.length ? listed : null, { exchange: seg });
-    const contract = rows ? findContract(rows, { underlying: p.underlying, instrumentKind: p.instrumentKind, strike: p.strike, expiry: ex.expiry }, seg) : null;
+    const find = (strike: number | null) =>
+      rows ? findContract(rows, { underlying: p.underlying, instrumentKind: p.instrumentKind, strike, expiry: ex.expiry }, seg) : null;
+    let strike = p.strike;
+    let contract = find(strike);
+    // "SENSEX 832000 PE", "CRUDE OIL 74500 PE": an extra zero. Only when the strike without it is a listed contract.
+    if (!contract && strike) {
+      contract = find(strike / 10);
+      if (contract) strike = strike / 10;
+    }
     if (ex.mismatch) this.logger.warn(`[signal-intake] ${p.underlying} ${p.strike ?? ''} ${p.instrumentKind}: ${ex.mismatch} — left unresolved`);
     if (ex.expiryShifted) this.logger.log(`[signal-intake] ${p.underlying} ${p.strike ?? ''} ${p.instrumentKind}: named expiry ${ex.expiryShifted.named} not listed — holiday-shifted to ${ex.expiryShifted.listed}`);
-    return { ...ex, contract, listed: listed ?? [] };
+    return { ...ex, strike, contract, listed: listed ?? [] };
   }
 
   /**
@@ -895,6 +903,7 @@ export class SignalIntakeService {
     const W = this.config.clusterWindowMs;
     // A named expiry is part of the idea only when it matters (see duplicateIdea).
     const ex = await this.expiryAndContract(p, postedAt, evt.text);
+    p = { ...p, strike: ex.strike };
     const idea = dedupKey({ channelId: evt.channelId, underlying: p.underlying, instrumentKind: p.instrumentKind, strike: p.strike, side: p.side, entryLow: p.entryLow, entryHigh: p.entryHigh });
     const { key, dup } = await this.duplicateIdea(idea, ex, new Date(postedAt.getTime() - W));
     if (dup) {

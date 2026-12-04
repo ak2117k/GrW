@@ -1,6 +1,6 @@
 # Zones for the trade's own agent
 
-Status: built 4 Dec with the owner's change below. Not deployed yet.
+Status: built 4 Dec with the owner's change below. Deployed 4 Dec.
 
 **Owner's change (4 Dec):** live watching for every trade. Price is checked against the zone every 30 seconds, OI and volume
 are refreshed every minute from the newest saved data. All instruments, not only NIFTY and BANKNIFTY. "Turned" still needs a
@@ -23,8 +23,10 @@ are with us or against us, and uses them to exit. This should cut noise and show
 The loss limits do not change. The agent cannot use a zone to hold past them.
 
 ## Scope
-- Paper trades act on it. For live trades the result is recorded and sent to the owner on Telegram; the live agent does
-  not see it. Live needs the owner's OK after about 20 paper trades.
+- Paper trades: the agent sees the zones and acts on them.
+- Live trades (owner, 4 Dec: protect the money): the agent is woken and shown the zone only once it has turned, so a zone
+  can add a reason to exit, never one to hold. The owner gets a Telegram message.
+- Zones do not choose or block signals. Journal -> Zones records how the method does on each trade.
 
 ## Approaches
 - **A. A fixed rule moves the stop.** Easy to test, but cannot weigh news.

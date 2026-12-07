@@ -18,6 +18,9 @@ export const ZONE_FIRE = 'zone';
 /** paper_exit_shadows.rule of the zone record (live trades: tradeId = the tracker id). */
 export const ZONE_RULE = 'ZONE';
 const REFRESH_MS = 60_000;
+/** Fewer closed 15m bars than this (about 4 sessions) and the stored candles fill in the history. */
+const MIN_CHART_BARS = 100;
+const STORED_DAYS = 30;
 /** A closed bar older than this after its end cannot turn a zone (feed gap, the first 15 min of the day). */
 const BAR_FRESH_MS = 20 * 60_000;
 const OI_STALE_MS = 45 * 60_000;
@@ -61,6 +64,8 @@ export class ZoneWatchService {
   private readonly loading = new Set<string>();
   private readonly memory = new Map<string, Memory>();
   private alert: typeof sendOpsAlert = sendOpsAlert;
+  /** Symbol -> IST day it was last reported as having no zones. */
+  private readonly blindWarned = new Map<string, string>();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -199,10 +204,51 @@ export class ZoneWatchService {
 
   private async load(u: string, ex: string, userId: string, price: number, now: Date): Promise<Market | null> {
     const chart = await this.charts?.fifteen(u, ex, userId);
-    if (!chart || chart.bars.length === 0) return { at: now.getTime(), bars: [], zones: [], oiNow: [], oiBefore: [], oiAt: null, volume: [] };
-    const bars = chart.bars.filter((b) => b.ts + BAR_MS <= now.getTime());
+    const key = `${ex}:${u}`;
+    if (!chart || chart.bars.length === 0) {
+      this.noZones(key, 0, now);
+      return { at: now.getTime(), bars: [], zones: [], oiNow: [], oiBefore: [], oiAt: null, volume: [] };
+    }
+    let bars = chart.bars.filter((b) => b.ts + BAR_MS <= now.getTime());
+    // A throttled broker leaves only the hub's own minutes: a stock streamed only while it is traded has a handful of
+    // bars (SYRMA 7 Dec: 11 in 30 days), too few to mark any zone. Fill the history from the stored 15m candles.
+    if (bars.length < MIN_CHART_BARS) bars = await this.withStored(bars, chart.exchange, chart.token, now);
     const [oi, volume] = await Promise.all([this.oi(u, now), this.volume(u, chart.exchange, chart.token)]);
-    return { at: now.getTime(), bars, zones: markZones(bars, oi.now, price), oiNow: oi.now, oiBefore: oi.before, oiAt: oi.at, volume };
+    const zones = markZones(bars, oi.now, price);
+    if (!zones.length) this.noZones(key, bars.length, now);
+    return { at: now.getTime(), bars, zones, oiNow: oi.now, oiBefore: oi.before, oiAt: oi.at, volume };
+  }
+
+  /** Stored 15m candles (session bars only: the store also holds pre-open and after-hours stamps) under the chart's newest bars. */
+  private async withStored(bars: ZoneBar[], exchange: string, token: string, now: Date): Promise<ZoneBar[]> {
+    try {
+      const rows = await this.prisma.candle.findMany({
+        where: { instrument: { token, exchange }, timeframe: '15m', timestamp: { gte: new Date(now.getTime() - STORED_DAYS * 86_400_000), lt: now } },
+        orderBy: { timestamp: 'asc' },
+        select: { timestamp: true, open: true, high: true, low: true, close: true },
+      });
+      const [open, close] = exchange === 'MCX' ? [9 * 60, 23 * 60 + 30] : [9 * 60 + 15, 15 * 60 + 30];
+      const stored = rows
+        .map((r) => ({ ts: r.timestamp.getTime(), open: r.open, high: r.high, low: r.low, close: r.close }))
+        .filter((b) => {
+          const m = Math.floor(((b.ts + 19_800_000) % 86_400_000) / 60_000);
+          return m >= open && m < close && b.ts + BAR_MS <= now.getTime();
+        });
+      if (stored.length <= bars.length) return bars;
+      const first = bars.length ? bars[0].ts : Infinity;
+      return [...stored.filter((b) => b.ts < first), ...bars];
+    } catch (e) {
+      this.logger.warn(`[zones] ${exchange}:${token} stored 15m read failed: ${e instanceof Error ? e.message : String(e)}`);
+      return bars;
+    }
+  }
+
+  /** Once per symbol per IST day: a trade on this symbol is not zone-watched (it used to be silent). */
+  private noZones(key: string, bars: number, now: Date): void {
+    const day = new Date(now.getTime() + 19_800_000).toISOString().slice(0, 10);
+    if (this.blindWarned.get(key) === day) return;
+    this.blindWarned.set(key, day);
+    this.logger.warn(`[zones] ${key}: no zones (${bars} closed 15m bars) — trades on it are not zone-watched until candles arrive`);
   }
 
   /** Latest OI per strike and the OI up to an hour before it (25+ min apart), the same expiries in both. */

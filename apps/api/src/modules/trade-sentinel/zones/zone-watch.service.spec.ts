@@ -88,6 +88,51 @@ describe('ZoneWatchService', () => {
     expect(r).toEqual({ now: [{ strike: 84000, ce: 12, pe: 80 }], before: [{ strike: 84000, ce: 10, pe: 100 }], at: at(1) });
   });
 
+  describe('candles for the zones (SYRMA 7 Dec: broker throttled, 11 hub bars, no zones, silence)', () => {
+    const NOW = new Date('2026-12-07T09:18:30+05:30');
+    const day = (d: string, hm: string) => Date.parse(`2026-${d.length > 2 ? d : `12-${d}`}T${hm}:00+05:30`);
+    /** A session of 25 15m bars from 09:15, zig-zagging so price turns mark zones. */
+    const session = (d: string, base: number) => Array.from({ length: 25 }, (_, k) => {
+      const c = base + (k % 6 < 3 ? k % 6 : 6 - (k % 6)) * 4;
+      return { ts: day(d, '09:15') + k * BAR, open: c, high: c + 2, low: c - 2, close: c };
+    });
+    const HISTORY = () => ['11-24', '11-25', '11-26', '11-27', '11-30', '12-01', '12-02'].flatMap((d, i) => session(d, 1580 + i * 3));
+    function make(chartBars: Array<{ ts: number; open: number; high: number; low: number; close: number }>, stored: Array<{ timestamp: Date; open: number; high: number; low: number; close: number }>) {
+      const findMany = jest.fn(async () => stored);
+      const prisma = { candle: { findMany }, $queryRaw: async () => [], optionChainSnapshot: { findMany: async () => [] } };
+      const charts = { fifteen: jest.fn(async () => ({ exchange: 'NSE', token: '10793', bars: chartBars })) };
+      const svc = new ZoneWatchService(prisma as never, charts as never);
+      const warn = jest.spyOn((svc as any).logger, 'warn').mockImplementation(() => undefined);
+      return { svc, findMany, warn };
+    }
+    const asRow = (b: { ts: number; open: number; high: number; low: number; close: number }) => ({ timestamp: new Date(b.ts), open: b.open, high: b.high, low: b.low, close: b.close });
+
+    it('a thin chart is filled from the stored 15m candles, session bars only', async () => {
+      const history = HISTORY();
+      const junk = [{ ts: day('05', '06:45'), open: 1608.3, high: 1608.3, low: 1608.3, close: 1608.3 }, { ts: day('07', '09:00'), open: 1608.3, high: 1626.2, low: 1608.3, close: 1626.2 }];
+      const { svc, findMany } = make(history.slice(-11), [...history, ...junk].map(asRow));
+      const m = await (svc as any).load('SYRMA', 'NSE', 'u', 1621.6, NOW);
+      expect(findMany).toHaveBeenCalled();
+      expect(m.bars.length).toBe(history.length);
+      expect(m.bars.some((b: { ts: number }) => b.ts === junk[0].ts || b.ts === junk[1].ts)).toBe(false);
+      expect(m.zones.length).toBeGreaterThan(0);
+    });
+
+    it('a full chart does not touch the stored candles', async () => {
+      const { svc, findMany } = make(HISTORY(), []);
+      await (svc as any).load('SYRMA', 'NSE', 'u', 1621.6, NOW);
+      expect(findMany).not.toHaveBeenCalled();
+    });
+
+    it('still no zones: one warning per symbol per day, not silence', async () => {
+      const { svc, warn } = make(session('04', 1608).slice(0, 3), []);
+      await (svc as any).load('SYRMA', 'NSE', 'u', 1621.6, NOW);
+      await (svc as any).load('SYRMA', 'NSE', 'u', 1621.6, new Date(NOW.getTime() + 60_000));
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0][0])).toMatch(/\[zones\] NSE:SYRMA.*no zones/);
+    });
+  });
+
   it('the protecting zone is never also the next zone', () => {
     const { pass } = setup('paper:1');
     pass(0, 105, 105);

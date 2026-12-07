@@ -470,7 +470,7 @@ export interface TickSnapshot {
   contractBook?: ContractBook | null;
   /** SPIKE BANK: set by the CYCLE only (cycle-spike.ts). Absent ⇒ the packet has no money.spike (byte-identical). */
   spike?: PacketSpike | null;
-  /** Zone watch: set by the CYCLE only; on a live trade only once its zone has TURNED. Absent ⇒ no zones key (byte-identical packet). */
+  /** Zone watch: set by the CYCLE only; on paper and live trades alike (live: zones as stop and target, 7 Dec). Absent ⇒ no zones key (byte-identical packet). */
   zones?: Prisma.InputJsonValue | null;
   /** Exit discipline §4: set by the CYCLE only (like the latch); a tick source never sets it. */
   noiseFloor?: NoiseFloor | null;

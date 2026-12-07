@@ -42,10 +42,21 @@ describe('ZoneWatchService', () => {
     expect(svc.fireFor('paper:1')).toBeNull();
   });
 
-  it('live: a test only tells the owner; a turned zone also wakes the agent', () => {
+  it('live: the agent always sees its zones as stop and target, never as a reason to widen the stop', () => {
+    const { svc, pass } = setup('live1');
+    const v = svc.forAgent('live1', pass(0, 105, 105))!;
+    expect(v.state).toBe('HOLDS');
+    expect(v.behind).toEqual(zone);
+    expect(v.howToUse).toMatch(/stop/i);
+    expect(v.howToUse).toMatch(/zone ahead/i);
+    expect(v.howToUse).toMatch(/never move a stop further away/i);
+    expect(v.howToUse).toMatch(/loss limit/i);
+  });
+
+  it('live: a test only tells the owner (no wake); a turned zone also wakes the agent', () => {
     const { svc, alert, pass } = setup('live1');
     pass(0, 105, 105);
-    expect(svc.forAgent('live1', pass(0, 105, 101))).toBeNull();
+    expect(svc.forAgent('live1', pass(0, 105, 101))!.state).toBe('TESTED');
     expect(svc.fireFor('live1')).toBeNull();
     expect(alert).toHaveBeenCalledTimes(1);
     expect(alert.mock.calls[0][1]).toContain('ZONE BEING TESTED');

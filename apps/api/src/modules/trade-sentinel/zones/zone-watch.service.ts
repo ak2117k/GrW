@@ -50,12 +50,19 @@ const HOW =
 const HOW_LIVE =
   'The zone protecting this trade has turned against it. Exit, or set exitTrigger closer. Never move a stop further away. The zone ahead is a target, not a reason to hold.';
 
+/** LIVE trades, owner 7 Dec: decide the stop and the target from the zones (his method), with the same rails. */
+const HOW_LIVE_PLAN =
+  'Use these zones for the stop and the target. Stop: a 15m close beyond the zone behind (set exitTrigger at its far edge); a dip into it ' +
+  '(HOLDS or TESTED) is not a reason to exit. Target: the zone ahead. When price reaches the zone ahead with the trade in profit, tighten ' +
+  'exitTrigger to the nearest zone behind price so the profit is kept, then watch for a break. BROKEN_UNCONFIRMED: closed beyond it without ' +
+  'OI and volume agreeing; tighten. TURNED: exit. Never move a stop further away than it is now, and the hard loss limit always applies.';
+
 /**
  * Live zone watch for every open trade (design 2026-12-04-zone-agent-design.md). `check` is synchronous and runs on the
  * sentinel's 30 s pass, which also carries the live exits: it only reads memory, and data is refreshed in the background.
  * PAPER trades: the view goes into the agent's packet and a change wakes the agent.
- * LIVE trades (owner, 4 Dec: protect the money): the agent is woken and shown the zone only once it has TURNED, so a zone
- * can add a reason to exit and never a reason to hold. The owner is told of both.
+ * LIVE trades: since 7 Dec (owner) the agent sees its zones as the stop and the target on every look; it is woken only when
+ * one has TURNED (4 Dec rule), and the instruction never lets a zone widen a stop or hold past the loss limit. The owner is told of both.
  */
 @Injectable()
 export class ZoneWatchService {
@@ -99,10 +106,13 @@ export class ZoneWatchService {
     }
   }
 
-  /** What the trade's agent may see: all of it on paper, only a TURNED zone on a live trade. */
+  /**
+   * What the trade's agent sees: all of it on paper; on a live trade the zones as its stop and target (owner, 7 Dec), and the
+   * exit instruction once one has TURNED. Only a turn wakes a live agent (fireFor); a test only tells the owner.
+   */
   forAgent(trackerId: string, v: ZoneView | null): ZoneView | null {
     if (!v || isPaperTracker(trackerId)) return v;
-    return v.state === 'TURNED' ? { ...v, howToUse: HOW_LIVE } : null;
+    return { ...v, howToUse: v.state === 'TURNED' ? HOW_LIVE : HOW_LIVE_PLAN };
   }
 
   /** The wake owed to the trade's agent; stays owed until `delivered`. */

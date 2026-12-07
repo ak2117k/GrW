@@ -32,7 +32,8 @@ import type { OptionGreekRow } from '../../market-hub/chain/chain.types';
 import { describeUnfetched } from '../utils/quote-from-candles';
 import { depthFromSnapQuote } from '../utils/depth-levels';
 import { HISTORICAL_MIN_GAP_MS, fetchChunksResilient, rowsOrThrottle, throwForMissingData } from './angel-throttle';
-import { historyBudget, historyCaller, isThrottledHistoryResponse } from './angel-history-budget';
+import { historyBudget, historyCaller, isThrottledHistoryResponse, SHED_HISTORY_RESPONSE } from './angel-history-budget';
+import { historyCache, type CandleParams } from './angel-history-cache';
 import { OrderPriorityGate } from './order-priority-gate';
 
 /**
@@ -98,7 +99,8 @@ export class HistoricalQueueTimeout extends Error {
 }
 
 interface QueuedHistorical {
-  release: () => void;
+  /** true = send the call; false = the budget shed this background call (do not send). */
+  release: (send: boolean) => void;
   reject: (err: Error) => void;
   queuedAt: number;
   maxWaitMs: number;
@@ -389,15 +391,14 @@ export class UserFeedSession implements UserFeedSessionLike {
     const { items, dropped, attempted } = await fetchChunksResilient<Candle>(
       windows,
       async (start, end) => {
-        const response: any = await this.paceHistorical(() =>
-          smartApi.getCandleData({
-            exchange,
-            symboltoken: token,
-            interval,
-            fromdate: formatAngelDateTime(new Date(start)),
-            todate: formatAngelDateTime(new Date(end)),
-          }),
-        );
+        const params: CandleParams = {
+          exchange,
+          symboltoken: token,
+          interval,
+          fromdate: formatAngelDateTime(new Date(start)),
+          todate: formatAngelDateTime(new Date(end)),
+        };
+        const response: any = await this.cachedCandles(params, () => smartApi.getCandleData(params));
         const context = `token=${token} interval=${interval} ${formatAngelDateTime(
           new Date(start),
         )} → ${formatAngelDateTime(new Date(end))}`;
@@ -441,15 +442,14 @@ export class UserFeedSession implements UserFeedSessionLike {
       throw new Error('UserFeedSession has no SmartAPI client after connect');
     }
     const smartApi = this.smartApi;
-    const response: any = await this.paceHistorical(() =>
-      smartApi.getCandleData({
-        exchange,
-        symboltoken: token,
-        interval,
-        fromdate: formatAngelDateTime(from),
-        todate: formatAngelDateTime(to),
-      }),
-    );
+    const params: CandleParams = {
+      exchange,
+      symboltoken: token,
+      interval,
+      fromdate: formatAngelDateTime(from),
+      todate: formatAngelDateTime(to),
+    };
+    const response: any = await this.cachedCandles(params, () => smartApi.getCandleData(params));
     if (response?.data == null) {
       throwForMissingData(response, `getCandleData token=${token} interval=${interval}`);
     }
@@ -608,17 +608,29 @@ export class UserFeedSession implements UserFeedSessionLike {
    * tier's deadline is rejected with {@link HistoricalQueueTimeout} WITHOUT reaching the broker or using
    * a slot; callers already treat a non-throttle error as a failed read (never retried).
    */
+  /**
+   * A getCandleData call through the account's shared history memory (angel-history-cache): a background
+   * request covered by a recent answer is answered without a broker call; a live one always goes to Angel.
+   */
+  private cachedCandles(params: CandleParams, call: () => Promise<unknown>): Promise<unknown> {
+    return historyCache.fetch(this.clientId ?? '', params, isLiveHistorical(), () => this.paceHistorical(call));
+  }
+
   private paceHistorical<T>(call: () => Promise<T>): Promise<T> {
     const live = isLiveHistorical();
     const caller = historyCaller();
     const tier = live ? this.historicalLive : this.historicalNormal;
-    const released = new Promise<void>((release, reject) =>
+    const released = new Promise<boolean>((release, reject) =>
       tier.push({ release, reject, queuedAt: Date.now(), maxWaitMs: live ? HISTORICAL_LIVE_MAX_WAIT_MS : HISTORICAL_BACKGROUND_MAX_WAIT_MS, live, caller }),
     );
     void this.pumpHistorical();
-    return released.then(call).then((r) => {
-      historyBudget.outcome(this.clientId ?? '', caller, isThrottledHistoryResponse(r));
-      return r;
+    return released.then((send) => {
+      // Shed by the budget (background only): the same answer as Angel's refusal, no broker call made.
+      if (!send) return SHED_HISTORY_RESPONSE as unknown as T;
+      return call().then((r) => {
+        historyBudget.outcome(this.clientId ?? '', caller, isThrottledHistoryResponse(r));
+        return r;
+      });
     });
   }
 
@@ -657,17 +669,19 @@ export class UserFeedSession implements UserFeedSessionLike {
         this.logQueueHealth();
         const next = this.nextHistorical();
         if (!next) break;
+        let send = true;
         try {
           await this.orderPriority.wait();
           const wait = this.lastHistoricalAt + HISTORICAL_MIN_GAP_MS - Date.now();
           if (wait > 0) await this.delay(wait);
           // One budget per Angel ACCOUNT (shared with the adapter on the same login): gap, minute and hour.
-          await historyBudget.acquire(this.clientId ?? '', { live: next.live, caller: next.caller });
+          // false = a background call the budget shed: released without a broker call (no slot used).
+          send = await historyBudget.acquire(this.clientId ?? '', { live: next.live, caller: next.caller });
         } catch {
           // A failed wait must not strand the queue: release the call anyway (the broker paces it).
         }
-        this.lastHistoricalAt = Date.now();
-        next.release();
+        if (send) this.lastHistoricalAt = Date.now();
+        next.release(send);
       }
     } finally {
       this.historicalPumping = false;

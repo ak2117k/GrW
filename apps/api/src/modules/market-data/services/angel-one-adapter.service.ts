@@ -20,7 +20,9 @@ import {
   HISTORICAL_MIN_GAP_MS,
   HISTORICAL_THROTTLE_RETRY_DELAYS_MS,
 } from './angel-throttle';
-import { historyBudget, historyCaller, isThrottledHistoryResponse } from './angel-history-budget';
+import { historyBudget, historyCaller, isThrottledHistoryResponse, SHED_HISTORY_RESPONSE } from './angel-history-budget';
+import { historyCache, type CandleParams } from './angel-history-cache';
+import { isLiveHistorical } from '../../../common/utils/historical-priority';
 
 // Re-exported for existing importers (and this file's own spec). Defined in
 // ./angel-throttle so the per-user UserFeedSession shares the SAME class —
@@ -1280,16 +1282,20 @@ export class AngelOneAdapterService implements BrokerAdapter {
         `Fetching historical data: token=${token} exchange=${exchange} interval=${interval} ${fromStr} to ${toStr}`,
       );
 
-      const response: any = await this.serializeHistoricalCall<any>(
-        () =>
-          smartApi.getCandleData({
-            exchange,
-            symboltoken: token,
-            interval,
-            fromdate: fromStr,
-            todate: toStr,
-          }),
-        priority,
+      const params: CandleParams = { exchange, symboltoken: token, interval, fromdate: fromStr, todate: toStr };
+      let account = '';
+      try {
+        account = this.authService.getClientId?.() ?? '';
+      } catch {
+        // not logged in yet
+      }
+      // Shared history memory: a background request covered by a recent answer makes no broker call;
+      // an interactive / live-trade one always goes to Angel.
+      const response: any = await historyCache.fetch(
+        account,
+        params,
+        priority === 'interactive' || isLiveHistorical(),
+        () => this.serializeHistoricalCall<any>(() => smartApi.getCandleData(params), priority),
       );
 
       // Temporary diagnostic — log the raw shape so we can tell empty-array
@@ -1881,7 +1887,7 @@ export class AngelOneAdapterService implements BrokerAdapter {
     return new Promise<T>((resolve, reject) => {
       const task: HistoricalTask = {
         caller: historyCaller(),
-        live: priority === 'interactive',
+        live: priority === 'interactive' || isLiveHistorical(),
         fn: fn as () => Promise<unknown>,
         resolve: resolve as (value: unknown) => void,
         reject,
@@ -1917,11 +1923,17 @@ export class AngelOneAdapterService implements BrokerAdapter {
         } catch {
           // not logged in yet: booked under 'unknown'
         }
+        let send = true;
         try {
           // The same budget as the owner's feed session: this adapter logs in with that same account.
-          await historyBudget.acquire(account, { live: task.live, caller: task.caller });
+          // false = a background call the budget shed: answered like Angel's refusal, no broker call.
+          send = await historyBudget.acquire(account, { live: task.live, caller: task.caller });
         } catch {
           // never strand the queue
+        }
+        if (!send) {
+          task.resolve(SHED_HISTORY_RESPONSE);
+          continue;
         }
         this.lastHistoricalCallAt = Date.now();
         try {

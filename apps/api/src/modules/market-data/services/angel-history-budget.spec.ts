@@ -101,3 +101,50 @@ describe('isThrottledHistoryResponse', () => {
     expect(isThrottledHistoryResponse({ status: true, data: [] })).toBe(false);
   });
 });
+
+describe('HistoryBudget shedding and the refusal pause (7 Dec)', () => {
+  function shedClock() {
+    let t = 1_000_000;
+    const budget = new HistoryBudget({
+      now: () => t,
+      sleep: async (ms) => {
+        t += ms;
+      },
+      log: () => undefined,
+      limits: { gapMs: 400, perMinute: 10, perHour: 100, backgroundShare: 0.6, summaryEveryMs: 300_000, maxBackgroundWaitMs: 3_000, refusalPauseMs: 60_000 },
+    });
+    return { budget, now: () => t, advance: (ms: number) => (t += ms) };
+  }
+
+  it('sheds a background call past its share instead of queueing it; a live call still goes', async () => {
+    const { budget } = shedClock();
+    for (let i = 0; i < 6; i++) expect(await budget.acquire('A1', { live: false, caller: 'bg' })).toBe(true);
+    expect(await budget.acquire('A1', { live: false, caller: 'bg' })).toBe(false);
+    expect(await budget.acquire('A1', { live: true, caller: 'sentinel' })).toBe(true);
+  });
+
+  it('a refusal pauses background calls for a minute, never live ones', async () => {
+    const { budget, advance } = shedClock();
+    await budget.acquire('A1', { live: false, caller: 'bg' });
+    budget.outcome('A1', 'bg', true);
+    advance(1_000);
+    expect(await budget.acquire('A1', { live: false, caller: 'bg' })).toBe(false);
+    expect(await budget.acquire('A1', { live: true, caller: 'level-book' })).toBe(true);
+    advance(60_000);
+    expect(await budget.acquire('A1', { live: false, caller: 'bg' })).toBe(true);
+  });
+
+  it('a shed call books nothing', async () => {
+    const { budget, advance } = shedClock();
+    budget.outcome('A1', 'x', true); // pause
+    for (let i = 0; i < 20; i++) expect(await budget.acquire('A1', { live: false, caller: 'bg' })).toBe(false);
+    advance(61_000);
+    for (let i = 0; i < 6; i++) expect(await budget.acquire('A1', { live: false, caller: 'bg' })).toBe(true);
+  });
+
+  it('the shed answer is a throttle answer', () => {
+    const { isThrottledHistoryResponse: t, SHED_HISTORY_RESPONSE: shed } = jest.requireActual('./angel-history-budget');
+    expect(t(shed)).toBe(true);
+    expect(String(shed.message)).toMatch(/exceed/);
+  });
+});

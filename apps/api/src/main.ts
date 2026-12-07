@@ -14,6 +14,7 @@ import { EnforceHttpsMiddleware } from './common/http/enforce-https.middleware';
 import { validateBootConfig } from './common/config/validate-boot-config';
 import { exitOnBootFailure } from './boot-failure';
 import { configureBrokerErrorLog } from './common/utils/broker-error-log';
+import { installAngelCallCounter } from './common/utils/angel-call-counter';
 import { RecordingConsoleLogger } from './common/logging/recent-log-buffer';
 
 /**
@@ -87,6 +88,12 @@ async function bootstrap(): Promise<void> {
   const brokerLog = configureBrokerErrorLog();
   if (brokerLog) logger.log(`Angel SDK error log → ${brokerLog.path} (rotated, redacted)`);
   else logger.warn('Angel SDK error log left at the SDK default (cwd/error.log, unrotated)');
+  // Count every Angel REST call by method and caller (logging only; 5-min summary '[angel-calls]').
+  try {
+    if (installAngelCallCounter()) logger.log('Angel call counter installed');
+  } catch (err) {
+    logger.warn(`Angel call counter not installed: ${err instanceof Error ? err.message : err}`);
+  }
   // rawBody:true (Nest built-in) buffers the exact request bytes onto
   // req.rawBody so the Razorpay webhook (TDA-015) can HMAC-verify the raw
   // payload. Additive: normal parsed-body routes are unaffected.

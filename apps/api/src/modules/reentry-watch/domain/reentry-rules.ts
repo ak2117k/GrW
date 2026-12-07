@@ -1,6 +1,7 @@
 import { MCX_SESSION, NSE_SESSION, nseAnalysisToMin } from '../../exit-discipline/session-bars';
 import { noiseFromBars } from '../../exit-discipline/noise';
 import type { MinuteBar } from '../../exit-discipline/types';
+import type { Setup } from '../../zone-plan/zone-plan';
 import { ENTRY_ENGINE, type Bar1m, type ComponentLean, type Direction, type OiReading, type TrendReading } from '../../entry-engine/domain/entry-decision';
 
 /**
@@ -222,6 +223,12 @@ export interface ReentryFacts {
    * (maxPerDay null; the live day cap is in liveGate). Absent = the paper caps (REENTRY_WATCH), exactly as before.
    */
   caps?: { maxPerOriginal: number; maxPerDay: number | null };
+  /**
+   * STOCK re-entry (2026-12-07, design 2026-12-07-stock-reentry-zones-design.md, paper only): the owner's zone setups on
+   * the stock's closed 15m bars, each direction (findSetup). setups null = no zones could be marked yet. Present ⇒ the
+   * universe check is skipped and the zone setups replace the N15 move after the shared gates.
+   */
+  stock?: { setups: { bull: Setup | null; bear: Setup | null } | null };
 }
 
 export type ReentryAction = 'SIGNAL' | 'WAIT' | 'SKIP' | 'CAP' | 'ENDED';
@@ -245,7 +252,7 @@ export function decideReentry(original: Direction, f: ReentryFacts): ReentryVerd
   const v = (action: ReentryAction, category: string, reasons: string[], move: number | null = null, extra: Partial<ReentryVerdict> = {}): ReentryVerdict => ({
     action, direction: null, enter: null, category, move, reasons, ...extra,
   });
-  if (!f.inUniverse) return v('SKIP', 'not-in-universe', ['skip: the underlying is not in the re-entry universe (no line / chain read)']);
+  if (!f.inUniverse && !f.stock) return v('SKIP', 'not-in-universe', ['skip: the underlying is not in the re-entry universe (no line / chain read)']);
   if (istDay(f.at.getTime()) !== istDay(f.exitAt.getTime())) return v('ENDED', 'ended', ['ended: the exit was on an earlier session']);
   if (!f.sessionOpen) return v('ENDED', 'ended', ['ended: the underlying\'s session is closed']);
   const maxOriginal = f.caps ? f.caps.maxPerOriginal : REENTRY_WATCH.maxPerOriginal;
@@ -258,6 +265,7 @@ export function decideReentry(original: Direction, f: ReentryFacts): ReentryVerd
   if (f.openOnUnderlying > 0) return v('WAIT', 'position-open', [`wait: ${f.openOnUnderlying} position(s) already open on this underlying`]);
   if (f.minutesToClose === null) return v('WAIT', 'session-unreadable', ['wait: minutes to close unreadable']);
   if (f.minutesToClose < REENTRY_WATCH.noEntryLastMin) return v('WAIT', 'session-end', [`wait: ${f.minutesToClose} min to close (no re-entry in the last ${REENTRY_WATCH.noEntryLastMin})`]);
+  if (f.stock) return decideStockZones(original, f.stock.setups, v);
   const n = f.noise?.n ?? null;
   const move = moveInN(original, f.ref, f.price, n);
   if (move === null) {
@@ -277,6 +285,29 @@ export function decideReentry(original: Direction, f: ReentryFacts): ReentryVerd
     return v('SIGNAL', 'signal-opposite', [`OPPOSITE: ${-move} N15 against the trade, the trend flipped ${leanWord(opp)}, ${oiWord}`, ...base], move, { direction: 'OPPOSITE', enter: opp });
   }
   return v('WAIT', 'no-move', [`wait: ${move} N15 from the exit point (SAME needs +${REENTRY_WATCH.sameN}, OPPOSITE −${REENTRY_WATCH.oppositeN})`, ...base], move);
+}
+
+const zoneBand = (z: { lo: number; hi: number } | null) => (z ? `${r2(z.lo)}-${r2(z.hi)}` : 'none');
+
+/** After the shared gates: the owner's zone setup in the exited trade's direction (SAME) first, else the other way. */
+function decideStockZones(
+  original: Direction,
+  setups: { bull: Setup | null; bear: Setup | null } | null,
+  v: (action: ReentryAction, category: string, reasons: string[], move?: number | null, extra?: Partial<ReentryVerdict>) => ReentryVerdict,
+): ReentryVerdict {
+  if (!setups) return v('WAIT', 'stock-no-zones', ["wait: no zones could be marked for the stock yet (too few 15m bars)"]);
+  const opp = oppositeOf(original);
+  const of = (d: Direction) => (d === 'BULLISH' ? setups.bull : setups.bear);
+  for (const [dir, which] of [[original, 'SAME'], [opp, 'OPPOSITE']] as const) {
+    const s = of(dir);
+    if (!s) continue;
+    const kind = s.kind.toLowerCase();
+    return v('SIGNAL', `signal-stock-${kind}-${which.toLowerCase()}`, [
+      `${which}: zone ${kind} — ${s.why}`,
+      `zone ${zoneBand(s.zone)}, stop: a 15m close beyond ${zoneBand(s.stop)}, target: the zone ahead ${zoneBand(s.ahead)}`,
+    ], null, { direction: which, enter: dir });
+  }
+  return v('WAIT', 'stock-no-setup', ['wait: no zone bounce or break on the last closed 15m bar']);
 }
 
 const fmt = (x: number | null) => (x === null ? '?' : x.toLocaleString('en-IN', { maximumFractionDigits: 2 }));

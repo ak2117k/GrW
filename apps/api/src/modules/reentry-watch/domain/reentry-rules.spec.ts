@@ -203,3 +203,47 @@ describe('watchUnderlying', () => {
     expect(watchUnderlying('RELIANCE')).toBe('RELIANCE');
   });
 });
+
+describe('stock re-entry by the owner zones (2026-12-07, paper)', () => {
+  const zone = (lo: number, hi: number) => ({ lo, hi, score: 10, sources: ['price'] as string[] });
+  const setup = (kind: 'BOUNCE' | 'BREAK', z: ReturnType<typeof zone>, ahead: ReturnType<typeof zone> | null) => ({ kind, zone: z, stop: z, ahead, entry: 1606, barTs: 0, why: `${kind.toLowerCase()} at ${z.lo}-${z.hi}` });
+  const stockFacts = (setups: { bull: ReturnType<typeof setup> | null; bear: ReturnType<typeof setup> | null } | null, o: Partial<ReentryFacts> = {}) =>
+    facts({ inUniverse: false, noise: null, trend: { lean: 'NO_DATA', summary: 'not read' }, stock: { setups }, ...o });
+
+  it('a bounce in the exited trade direction is a SAME signal, with the zone, stop and target in the reasons', () => {
+    const v = decideReentry('BULLISH', stockFacts({ bull: setup('BOUNCE', zone(1592, 1602), zone(1620, 1628)), bear: null }));
+    expect(v).toMatchObject({ action: 'SIGNAL', direction: 'SAME', enter: 'BULLISH', category: 'signal-stock-bounce-same' });
+    expect(v.reasons.join(' ')).toMatch(/1592.*1602/);
+    expect(v.reasons.join(' ')).toMatch(/target.*1620/);
+  });
+
+  it('a break the other way is an OPPOSITE signal', () => {
+    const v = decideReentry('BULLISH', stockFacts({ bull: null, bear: setup('BREAK', zone(1592, 1602), zone(1577, 1580)) }));
+    expect(v).toMatchObject({ action: 'SIGNAL', direction: 'OPPOSITE', enter: 'BEARISH', category: 'signal-stock-break-opposite' });
+  });
+
+  it('both ways on the same bar: the exited trade direction wins', () => {
+    const v = decideReentry('BEARISH', stockFacts({ bull: setup('BOUNCE', zone(1592, 1602), null), bear: setup('BOUNCE', zone(1620, 1628), null) }));
+    expect(v).toMatchObject({ direction: 'SAME', enter: 'BEARISH' });
+  });
+
+  it('no zones yet is a recorded WAIT, not a skip', () => {
+    expect(decideReentry('BULLISH', stockFacts(null))).toMatchObject({ action: 'WAIT', category: 'stock-no-zones' });
+  });
+
+  it('no setup is a WAIT', () => {
+    expect(decideReentry('BULLISH', stockFacts({ bull: null, bear: null }))).toMatchObject({ action: 'WAIT', category: 'stock-no-setup' });
+  });
+
+  it('the shared gates still apply: cooldown, caps, open position, session end', () => {
+    const s = { bull: setup('BOUNCE', zone(1592, 1602), null), bear: null };
+    expect(decideReentry('BULLISH', stockFacts(s, { at: new Date(istTs(DAY, '10:05')) })).category).toBe('cooldown');
+    expect(decideReentry('BULLISH', stockFacts(s, { reentriesForOriginal: 2 })).category).toBe('cap-original');
+    expect(decideReentry('BULLISH', stockFacts(s, { openOnUnderlying: 1 })).category).toBe('position-open');
+    expect(decideReentry('BULLISH', stockFacts(s, { minutesToClose: 5 })).category).toBe('session-end');
+  });
+
+  it('without the stock input, a name outside the universe is still skipped', () => {
+    expect(decideReentry('BULLISH', facts({ inUniverse: false })).category).toBe('not-in-universe');
+  });
+});

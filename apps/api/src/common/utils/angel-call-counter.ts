@@ -1,4 +1,5 @@
 import { Logger } from '@nestjs/common';
+import { AngelCallGuards, angelCallGuards, LOGIN_METHODS } from './angel-call-guards';
 
 /**
  * Counts EVERY Angel SmartAPI REST call (2026-12-07), by method and by the app file that asked for it.
@@ -55,6 +56,7 @@ export function isInvalidToken(r: unknown): boolean {
 export class AngelCallCounter {
   private rows = new Map<string, Row>();
   private perSecond = new Map<number, number>();
+  private local = new Map<string, number>();
   private windowStart: number;
   private readonly now: () => number;
   private readonly log: (message: string) => void;
@@ -76,6 +78,12 @@ export class AngelCallCounter {
     const sec = Math.floor(this.now() / 1000);
     this.perSecond.set(sec, (this.perSecond.get(sec) ?? 0) + 1);
     return key;
+  }
+
+  /** A call answered locally by a guard (no broker call). */
+  blocked(method: string): void {
+    this.maybeSummarise();
+    this.local.set(method, (this.local.get(method) ?? 0) + 1);
   }
 
   outcome(key: string, response: unknown): void {
@@ -104,14 +112,19 @@ export class AngelCallCounter {
       const extra = [r.refused ? `${r.refused} refused` : '', r.invalidToken ? `${r.invalidToken} bad-token` : ''].filter(Boolean).join(', ');
       return `${k} ${r.calls}${extra ? ` (${extra})` : ''}`;
     });
-    if (total > 0) {
+    const localTotal = [...this.local.values()].reduce((a, b) => a + b, 0);
+    const localText = localTotal
+      ? `, ${localTotal} answered locally (${[...this.local.entries()].map(([m, n]) => `${m} ${n}`).join(', ')})`
+      : '';
+    if (total > 0 || localTotal > 0) {
       this.log(
         `[angel-calls] last ${minutes} min: ${total} calls (${Math.round(total / minutes)}/min), ${refused} refused, ${bad} bad-token, ` +
-          `busiest second ${peak}, seconds over 3: ${over3} — ${parts.join('; ')}`,
+          `busiest second ${peak}, seconds over 3: ${over3}${localText} — ${parts.join('; ')}`,
       );
     }
     this.rows = new Map();
     this.perSecond = new Map();
+    this.local = new Map();
     this.windowStart = now;
   }
 }
@@ -119,11 +132,55 @@ export class AngelCallCounter {
 export const angelCallCounter = new AngelCallCounter();
 
 /** Wraps every REST method of one SmartAPI client so each call is counted. */
-export function countInstance(inst: Record<string, unknown>, counter: AngelCallCounter = angelCallCounter): void {
+export function countInstance(
+  inst: Record<string, unknown>,
+  counter: AngelCallCounter = angelCallCounter,
+  guards: AngelCallGuards = angelCallGuards,
+): void {
   for (const name of Object.keys(inst)) {
     const fn = inst[name];
-    if (typeof fn !== 'function' || NOT_CALLS.has(name)) continue;
+    if (typeof fn !== 'function') continue;
+    if (NOT_CALLS.has(name) || LOGIN_METHODS.has(name)) {
+      // Local setters and logins: not counted, never guarded; a login ends the client's expired state.
+      if (!LOGIN_METHODS.has(name)) continue;
+      inst[name] = function login(this: unknown, ...args: unknown[]) {
+        try {
+          guards.loggedIn(inst);
+        } catch {
+          /* ignore */
+        }
+        if (!NOT_CALLS.has(name)) {
+          try {
+            counter.call(name, angelCaller());
+          } catch {
+            /* ignore */
+          }
+        }
+        return (fn as (...a: unknown[]) => unknown).apply(this, args);
+      };
+      continue;
+    }
     inst[name] = function counted(this: unknown, ...args: unknown[]) {
+      // Guards (angel-call-guards): an expired login off-hours, unpriceable cash symbols. A guard failure
+      // must never stop the real call.
+      let stripped: Parameters<AngelCallGuards['after']>[3] = [];
+      try {
+        const g = guards.before(inst, name, args);
+        if (g && 'answer' in g) {
+          try {
+            counter.blocked(name);
+          } catch {
+            /* ignore */
+          }
+          return Promise.resolve(g.answer);
+        }
+        if (g) {
+          args = g.args;
+          stripped = g.stripped;
+        }
+      } catch {
+        stripped = [];
+      }
       let key: string | null = null;
       try {
         key = counter.call(name, angelCaller());
@@ -131,19 +188,19 @@ export function countInstance(inst: Record<string, unknown>, counter: AngelCallC
         /* counting must never break a call */
       }
       const out = (fn as (...a: unknown[]) => unknown).apply(this, args);
-      if (key && out && typeof (out as Promise<unknown>).then === 'function') {
-        (out as Promise<unknown>).then(
-          (r) => {
-            try {
-              counter.outcome(key as string, r);
-            } catch {
-              /* ignore */
-            }
-          },
-          () => undefined,
-        );
-      }
-      return out;
+      if (!out || typeof (out as Promise<unknown>).then !== 'function') return out;
+      return (out as Promise<unknown>).then((r) => {
+        try {
+          if (key) counter.outcome(key, r);
+        } catch {
+          /* ignore */
+        }
+        try {
+          return guards.after(inst, name, r, stripped);
+        } catch {
+          return r;
+        }
+      });
     };
   }
 }

@@ -85,6 +85,13 @@ export class LevelBookService {
    * is fresher than any DB snapshot would be.
    */
   private readonly liveBooks = new Set<string>();
+  /**
+   * IST trading date the intraday fields (today's H/L, OR, VWAP) of each book belong to.
+   * A book that lives through the night (no restart) must not carry the old session into
+   * the new one: seedSession preserves those fields on purpose, so the first tick or OR
+   * lock of a NEWER date clears them (rollSession). PDH/PDL/prevClose/ATR are untouched.
+   */
+  private readonly sessionDays = new Map<string, string>();
   /** Per-user candle-fetch failures already warned about — see warnOnce. */
   private readonly warnedFetchKeys = new Set<string>();
 
@@ -142,7 +149,7 @@ export class LevelBookService {
       const orBars = fiveMinRows.slice(0, 3);
       const orHigh = Math.max(...orBars.map((b) => b.high));
       const orLow = Math.min(...orBars.map((b) => b.low));
-      this.lockOpeningRange(token, { high: orHigh, low: orLow });
+      this.lockOpeningRange(token, { high: orHigh, low: orLow }, orBars[0].timestamp);
     }
 
     for (const bar of fiveMinRows) {
@@ -203,6 +210,7 @@ export class LevelBookService {
   updateFromTick(tick: TickInput): void {
     const book = this.books.get(tick.token);
     if (!book) return; // not seeded; ignore silently
+    if (!this.rollSession(book, tick.timestamp)) return; // a late tick from an older session
 
     book.spot = tick.ltp;
     if (book.todayHigh === 0 || tick.ltp > book.todayHigh) book.todayHigh = tick.ltp;
@@ -218,13 +226,39 @@ export class LevelBookService {
     book.roundNumbers = this.computeRoundNumbers(book.symbol, tick.ltp);
   }
 
-  lockOpeningRange(token: string, or: { high: number; low: number }): void {
+  /** `at` = when the opening-range bar starts; with it, a range from a newer session replaces an older locked one. */
+  lockOpeningRange(token: string, or: { high: number; low: number }, at?: Date): void {
     const book = this.books.get(token);
     if (!book) return;
+    if (at && !this.rollSession(book, at)) return;
     if (book.orLocked) return; // idempotent
     book.orh = or.high;
     book.orl = or.low;
     book.orLocked = true;
+  }
+
+  /**
+   * Moves the book to the session of `at`. A newer IST date clears the intraday fields;
+   * returns false for a time from an OLDER session than the book's (ignore it).
+   */
+  private rollSession(book: BookState, at: Date): boolean {
+    const t = at.getTime();
+    if (!Number.isFinite(t)) return true;
+    const day = new Date(t + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const cur = this.sessionDays.get(book.token);
+    if (cur && day < cur) return false;
+    if (cur && day > cur) {
+      book.orh = null;
+      book.orl = null;
+      book.orLocked = false;
+      book.todayHigh = 0;
+      book.todayLow = 0;
+      book.cumPV = 0;
+      book.cumV = 0;
+      book.vwap = 0;
+    }
+    this.sessionDays.set(book.token, day);
+    return true;
   }
 
   getLevels(token: string): LevelBook | null {
@@ -532,7 +566,7 @@ export class LevelBookService {
       const orBars = fiveMinBars.slice(0, 3);
       const orHigh = Math.max(...orBars.map((b) => b.high));
       const orLow = Math.min(...orBars.map((b) => b.low));
-      this.lockOpeningRange(token, { high: orHigh, low: orLow });
+      this.lockOpeningRange(token, { high: orHigh, low: orLow }, orBars[0].timestamp);
     }
 
     for (const bar of fiveMinBars) {

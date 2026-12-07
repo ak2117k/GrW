@@ -237,7 +237,7 @@ export class LevelBookCron implements OnModuleInit {
         }
         this.levelBook.lockOpeningRange(resolvedToken, {
           high: orCandle.high, low: orCandle.low,
-        });
+        }, orCandle.timestamp);
       } catch (err) {
         this.logger.error(
           `lockOpeningRange ${u.symbol} failed: ${err instanceof Error ? err.message : err}`,

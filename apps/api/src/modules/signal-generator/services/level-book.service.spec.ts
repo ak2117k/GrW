@@ -118,6 +118,75 @@ describe('LevelBookService', () => {
     });
   });
 
+  describe('a new session (the book lived through the night: no restart)', () => {
+    const fri = (hm: string) => new Date(`2026-12-04T${hm}:00+05:30`);
+    const mon = (hm: string) => new Date(`2026-12-07T${hm}:00+05:30`);
+    beforeEach(() => {
+      service.seedSession({
+        token: '10793', symbol: 'SYRMA', exchange: 'NSE',
+        recentDailyCandles: [candle('2026-12-03', 1600, 1627.8, 1599, 1610)],
+      });
+      service.lockOpeningRange('10793', { high: 1610.2, low: 1566 }, fri('09:15'));
+      service.updateFromTick({ token: '10793', ltp: 1569.1, volume: 900_000, timestamp: fri('10:00') });
+      service.updateFromTick({ token: '10793', ltp: 1612, volume: 900_000, timestamp: fri('15:00') });
+    });
+
+    it("the first tick of Monday drops Friday's today-high/low, opening range and VWAP", () => {
+      service.updateFromTick({ token: '10793', ltp: 1623, volume: 1000, timestamp: mon('09:15') });
+      service.updateFromTick({ token: '10793', ltp: 1613, volume: 1000, timestamp: mon('09:16') });
+      const lb = service.getLevels('10793')!;
+      expect(lb.todayHigh).toBe(1623);
+      expect(lb.todayLow).toBe(1613);
+      expect(lb.vwap).toBeCloseTo(1618, 5);
+      expect(lb.orh).toBeNull();
+      expect(lb.orl).toBeNull();
+      expect(lb.orLocked).toBe(false);
+    });
+
+    it("Monday's opening range locks even though Friday's was locked", () => {
+      service.lockOpeningRange('10793', { high: 1629.4, low: 1619 }, mon('09:15'));
+      const lb = service.getLevels('10793')!;
+      expect(lb.orh).toBe(1629.4);
+      expect(lb.orl).toBe(1619);
+    });
+
+    it('keeps the previous-day levels and ATR', () => {
+      service.updateFromTick({ token: '10793', ltp: 1623, volume: 1000, timestamp: mon('09:15') });
+      const lb = service.getLevels('10793')!;
+      expect(lb.pdh).toBe(1627.8);
+      expect(lb.pdl).toBe(1599);
+      expect(lb.prevClose).toBe(1610);
+    });
+
+    it('a late tick from an older session does not reopen it', () => {
+      service.updateFromTick({ token: '10793', ltp: 1623, volume: 1000, timestamp: mon('09:15') });
+      service.updateFromTick({ token: '10793', ltp: 1500, volume: 1_000_000, timestamp: fri('15:29') });
+      const lb = service.getLevels('10793')!;
+      expect(lb.todayLow).toBe(1623);
+      expect(lb.vwap).toBe(1623);
+    });
+
+    it('overnight (no new tick yet) the book still shows the last session', () => {
+      const lb = service.getLevels('10793')!;
+      expect(lb.todayLow).toBe(1569.1);
+      expect(lb.orl).toBe(1566);
+    });
+
+    it('a re-seed on Monday (lazy rebuild) does not bring Friday back', () => {
+      service.seedSession({
+        token: '10793', symbol: 'SYRMA', exchange: 'NSE',
+        recentDailyCandles: [candle('2026-12-04', 1600, 1612.4, 1566, 1608.3)],
+      });
+      service.lockOpeningRange('10793', { high: 1629.4, low: 1619 }, mon('09:15'));
+      service.updateFromTick({ token: '10793', ltp: 1623, volume: 1000, timestamp: mon('09:15') });
+      const lb = service.getLevels('10793')!;
+      expect(lb.pdl).toBe(1566);
+      expect(lb.orl).toBe(1619);
+      expect(lb.todayLow).toBe(1623);
+      expect(lb.vwap).toBe(1623);
+    });
+  });
+
   describe('staleness', () => {
     it('marks level book stale when last tick > 60s old', () => {
       service.seedSession({

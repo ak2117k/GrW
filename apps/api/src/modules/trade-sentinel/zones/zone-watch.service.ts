@@ -1,4 +1,4 @@
-import { Injectable, Logger, Optional } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { sendOpsAlert } from '../../../common/utils/ops-alert';
@@ -7,7 +7,7 @@ import { sessionMinuteFilter } from '../../market-hub/candles/session-sql';
 import { INDEX_UNDERLYINGS } from '../../market-hub/underlying';
 import { isPaperTracker, tradeIdOf } from '../paper/paper-tracker';
 import { isCashSegment } from '../services/equity-blocks';
-import { MultiTimeframeReaderService } from '../services/multi-timeframe-reader.service';
+import { MTF_BAR_HISTORY, MultiTimeframeReaderService, type BarHistory } from '../services/multi-timeframe-reader.service';
 import type { ChainStrike } from '../services/oi-read';
 import type { RosterEntry } from '../services/roster.service';
 import type { TickSnapshot } from '../services/context-packet.service';
@@ -21,6 +21,10 @@ const REFRESH_MS = 60_000;
 /** Fewer closed 15m bars than this (about 4 sessions) and the stored candles fill in the history. */
 const MIN_CHART_BARS = 100;
 const STORED_DAYS = 30;
+/** Broker backfill for a symbol without enough bars: this many weekdays (one paced call each), newest first, then a pause. */
+const BACKFILL_DAYS = 8;
+const BACKFILL_LOOKBACK_DAYS = 25;
+const BACKFILL_COOLDOWN_MS = 15 * 60_000;
 /** A closed bar older than this after its end cannot turn a zone (feed gap, the first 15 min of the day). */
 const BAR_FRESH_MS = 20 * 60_000;
 const OI_STALE_MS = 45 * 60_000;
@@ -73,10 +77,14 @@ export class ZoneWatchService {
   private alert: typeof sendOpsAlert = sendOpsAlert;
   /** Symbol -> IST day it was last reported as having no zones. */
   private readonly blindWarned = new Map<string, string>();
+  /** Running broker backfill per symbol, and when the last one started. */
+  private readonly backfills = new Map<string, Promise<void>>();
+  private readonly backfilledAt = new Map<string, number>();
 
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly charts?: MultiTimeframeReaderService,
+    @Optional() @Inject(MTF_BAR_HISTORY) private readonly feeds?: BarHistory,
   ) {}
 
   /** Never throws, never waits. Null = no zones known yet for this trade. */
@@ -223,6 +231,9 @@ export class ZoneWatchService {
     // A throttled broker leaves only the hub's own minutes: a stock streamed only while it is traded has a handful of
     // bars (SYRMA 7 Dec: 11 in 30 days), too few to mark any zone. Fill the history from the stored 15m candles.
     if (bars.length < MIN_CHART_BARS) bars = await this.withStored(bars, chart.exchange, chart.token, now);
+    // Still thin (the stored candles hold nothing for a stock the app does not stream: DR REDDY 7 Dec had 2 bars): fetch the
+    // missing days from the broker and SAVE them, so the next load (60 s) has zones and a throttled day is not asked again.
+    if (bars.length < MIN_CHART_BARS) this.startBackfill(key, chart.exchange, chart.token, userId, now);
     const [oi, volume] = await Promise.all([this.oi(u, now), this.volume(u, chart.exchange, chart.token)]);
     const zones = markZones(bars, oi.now, price);
     if (!zones.length) this.noZones(key, bars.length, now);
@@ -251,6 +262,45 @@ export class ZoneWatchService {
       this.logger.warn(`[zones] ${exchange}:${token} stored 15m read failed: ${e instanceof Error ? e.message : String(e)}`);
       return bars;
     }
+  }
+
+  private startBackfill(key: string, exchange: string, token: string, userId: string, now: Date): void {
+    if (!this.feeds || !userId || this.backfills.has(key)) return;
+    if (now.getTime() - (this.backfilledAt.get(key) ?? 0) < BACKFILL_COOLDOWN_MS) return;
+    this.backfilledAt.set(key, now.getTime());
+    const job = this.backfill(key, exchange, token, userId, now)
+      .catch((e) => this.logger.warn(`[zones] ${key} backfill failed: ${e instanceof Error ? e.message : String(e)}`))
+      .finally(() => this.backfills.delete(key));
+    this.backfills.set(key, job);
+  }
+
+  /** The newest BACKFILL_DAYS weekdays not already stored, one broker call each (stocks only answer sub-hour bars per session). */
+  private async backfill(key: string, exchange: string, token: string, userId: string, now: Date): Promise<void> {
+    const inst = await this.prisma.instrument.findFirst({ where: { token, exchange }, select: { id: true } });
+    if (!inst) return;
+    const ist = (ms: number) => new Date(ms + 19_800_000).toISOString().slice(0, 10);
+    const rows = await this.prisma.candle.findMany({
+      where: { instrumentId: inst.id, timeframe: '15m', timestamp: { gte: new Date(now.getTime() - BACKFILL_LOOKBACK_DAYS * 86_400_000) } },
+      select: { timestamp: true },
+    });
+    const per = new Map<string, number>();
+    for (const r of rows) per.set(ist(r.timestamp.getTime()), (per.get(ist(r.timestamp.getTime())) ?? 0) + 1);
+    const [openHm, closeHm] = exchange === 'MCX' ? ['09:00', '23:30'] : ['09:15', '15:30'];
+    const today = ist(now.getTime());
+    let asked = 0, saved = 0;
+    for (let k = 1; k <= BACKFILL_LOOKBACK_DAYS && asked < BACKFILL_DAYS; k++) {
+      const day = ist(Date.parse(`${today}T12:00:00+05:30`) - k * 86_400_000);
+      const dow = new Date(`${day}T12:00:00+05:30`).getUTCDay();
+      if (dow === 0 || dow === 6 || (per.get(day) ?? 0) >= 20) continue;
+      asked++;
+      const got = ((await this.feeds!.fetchCandleWindow(userId, { token, exchange }, 'FIFTEEN_MINUTE', new Date(`${day}T${openHm}:00+05:30`), new Date(`${day}T${closeHm}:00+05:30`))) ?? []) as Array<{ timestamp: Date | string; open: number; high: number; low: number; close: number; volume?: number }>;
+      const data = got
+        .map((c) => ({ ts: new Date(c.timestamp), c }))
+        .filter(({ ts }) => Number.isFinite(ts.getTime()) && ist(ts.getTime()) === day)
+        .map(({ ts, c }) => ({ instrumentId: inst.id, timeframe: '15m', timestamp: ts, open: Number(c.open), high: Number(c.high), low: Number(c.low), close: Number(c.close), volume: BigInt(Math.round(Number(c.volume ?? 0))) }));
+      if (data.length) saved += (await this.prisma.candle.createMany({ data, skipDuplicates: true })).count;
+    }
+    this.logger.log(`[zones] ${key}: backfilled ${saved} 15m bars from the broker (${asked} days asked)`);
   }
 
   /** Once per symbol per IST day: a trade on this symbol is not zone-watched (it used to be silent). */

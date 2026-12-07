@@ -135,6 +135,39 @@ describe('ZoneWatchService', () => {
       expect(findMany).not.toHaveBeenCalled();
     });
 
+    it('still too few bars: the missing weekdays are fetched from the broker one day at a time and SAVED, once at a time', async () => {
+      const stored = session('12-04', 1608).map(asRow); // Friday is already stored
+      const findMany = jest.fn(async () => stored);
+      const createMany = jest.fn(async (q: { data: unknown[] }) => ({ count: q.data.length }));
+      const prisma = { candle: { findMany, createMany }, instrument: { findFirst: async () => ({ id: 'inst881' }) }, $queryRaw: async () => [], optionChainSnapshot: { findMany: async () => [] } };
+      const charts = { fifteen: async () => ({ exchange: 'NSE', token: '881', bars: session('12-07', 1412).slice(0, 2) }) };
+      const calls: string[] = [];
+      const feeds = { fetchCandleWindow: jest.fn(async (_u: string, _r: unknown, interval: string, from: Date) => {
+        calls.push(`${interval} ${new Date(from.getTime() + 19_800_000).toISOString().slice(0, 16)}`);
+        return session(new Date(from.getTime() + 19_800_000).toISOString().slice(5, 10), 1400).map((b) => ({ timestamp: new Date(b.ts).toISOString(), open: b.open, high: b.high, low: b.low, close: b.close, volume: 10 }));
+      }) };
+      const svc = new ZoneWatchService(prisma as never, charts as never, feeds as never);
+      jest.spyOn((svc as any).logger, 'warn').mockImplementation(() => undefined);
+      jest.spyOn((svc as any).logger, 'log').mockImplementation(() => undefined);
+      await (svc as any).load('DRREDDY', 'NSE', 'u', 1424, NOW);
+      await (svc as any).load('DRREDDY', 'NSE', 'u', 1424, NOW); // a second load while it runs does not start another
+      await (svc as any).backfills.get('NSE:DRREDDY');
+      expect(calls[0]).toBe('FIFTEEN_MINUTE 2026-12-03T09:15'); // newest missing weekday first; Fri 4th stored, Sat/Sun skipped
+      expect(calls).not.toContain('FIFTEEN_MINUTE 2026-12-04T09:15');
+      expect(calls.some((c) => /12-0[56]T/.test(c))).toBe(false);
+      expect(calls.length).toBe(8);
+      expect(createMany).toHaveBeenCalledTimes(8);
+      const first = (createMany.mock.calls[0] as unknown as [{ data: Array<Record<string, unknown>>; skipDuplicates: boolean }])[0];
+      expect(first.skipDuplicates).toBe(true);
+      expect(first.data[0]).toMatchObject({ instrumentId: 'inst881', timeframe: '15m' });
+    });
+
+    it('no broker port or no user: nothing is fetched', async () => {
+      const { svc } = make(session('12-07', 1412).slice(0, 2), []);
+      await (svc as any).load('DRREDDY', 'NSE', 'u', 1424, NOW);
+      expect((svc as any).backfills.size).toBe(0);
+    });
+
     it('still no zones: one warning per symbol per day, not silence', async () => {
       const { svc, warn } = make(session('04', 1608).slice(0, 3), []);
       await (svc as any).load('SYRMA', 'NSE', 'u', 1621.6, NOW);

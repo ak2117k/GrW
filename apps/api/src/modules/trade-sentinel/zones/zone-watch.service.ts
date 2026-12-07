@@ -25,6 +25,8 @@ const STORED_DAYS = 30;
 const BACKFILL_DAYS = 8;
 const BACKFILL_LOOKBACK_DAYS = 25;
 const BACKFILL_COOLDOWN_MS = 15 * 60_000;
+/** After a run that saved nothing because every call was throttled. */
+const BACKFILL_RETRY_MS = 2 * 60_000;
 /** A closed bar older than this after its end cannot turn a zone (feed gap, the first 15 min of the day). */
 const BAR_FRESH_MS = 20 * 60_000;
 const OI_STALE_MS = 45 * 60_000;
@@ -287,20 +289,32 @@ export class ZoneWatchService {
     for (const r of rows) per.set(ist(r.timestamp.getTime()), (per.get(ist(r.timestamp.getTime())) ?? 0) + 1);
     const [openHm, closeHm] = exchange === 'MCX' ? ['09:00', '23:30'] : ['09:15', '15:30'];
     const today = ist(now.getTime());
-    let asked = 0, saved = 0;
+    let asked = 0, saved = 0, failed = 0;
+    let lastError = '';
     for (let k = 1; k <= BACKFILL_LOOKBACK_DAYS && asked < BACKFILL_DAYS; k++) {
       const day = ist(Date.parse(`${today}T12:00:00+05:30`) - k * 86_400_000);
       const dow = new Date(`${day}T12:00:00+05:30`).getUTCDay();
       if (dow === 0 || dow === 6 || (per.get(day) ?? 0) >= 20) continue;
       asked++;
-      const got = ((await this.feeds!.fetchCandleWindow(userId, { token, exchange }, 'FIFTEEN_MINUTE', new Date(`${day}T${openHm}:00+05:30`), new Date(`${day}T${closeHm}:00+05:30`))) ?? []) as Array<{ timestamp: Date | string; open: number; high: number; low: number; close: number; volume?: number }>;
+      type Row = { timestamp: Date | string; open: number; high: number; low: number; close: number; volume?: number };
+      let got: Row[] = [];
+      try {
+        got = ((await this.feeds!.fetchCandleWindow(userId, { token, exchange }, 'FIFTEEN_MINUTE', new Date(`${day}T${openHm}:00+05:30`), new Date(`${day}T${closeHm}:00+05:30`))) ?? []) as Row[];
+      } catch (e) {
+        // A throttled day is skipped, not the whole backfill; it is asked again on the next run (nothing was saved for it).
+        failed++;
+        lastError = e instanceof Error ? e.message : String(e);
+        continue;
+      }
       const data = got
         .map((c) => ({ ts: new Date(c.timestamp), c }))
         .filter(({ ts }) => Number.isFinite(ts.getTime()) && ist(ts.getTime()) === day)
         .map(({ ts, c }) => ({ instrumentId: inst.id, timeframe: '15m', timestamp: ts, open: Number(c.open), high: Number(c.high), low: Number(c.low), close: Number(c.close), volume: BigInt(Math.round(Number(c.volume ?? 0))) }));
       if (data.length) saved += (await this.prisma.candle.createMany({ data, skipDuplicates: true })).count;
     }
-    this.logger.log(`[zones] ${key}: backfilled ${saved} 15m bars from the broker (${asked} days asked)`);
+    this.logger.log(`[zones] ${key}: backfilled ${saved} 15m bars from the broker (${asked} days asked, ${failed} throttled${lastError ? `: ${lastError}` : ''})`);
+    // Nothing saved because the broker throttled: try again soon rather than after the full pause.
+    if (saved === 0 && failed > 0) this.backfilledAt.set(key, now.getTime() - BACKFILL_COOLDOWN_MS + BACKFILL_RETRY_MS);
   }
 
   /** Once per symbol per IST day: a trade on this symbol is not zone-watched (it used to be silent). */

@@ -162,6 +162,23 @@ describe('ZoneWatchService', () => {
       expect(first.data[0]).toMatchObject({ instrumentId: 'inst881', timeframe: '15m' });
     });
 
+    it('a throttled day is skipped and the other days are still fetched and saved', async () => {
+      const createMany = jest.fn(async (q: { data: unknown[] }) => ({ count: q.data.length }));
+      const prisma = { candle: { findMany: async () => [], createMany }, instrument: { findFirst: async () => ({ id: 'i' }) }, $queryRaw: async () => [], optionChainSnapshot: { findMany: async () => [] } };
+      let n = 0;
+      const feeds = { fetchCandleWindow: jest.fn(async (_u: string, _r: unknown, _i: string, from: Date) => {
+        if (n++ === 0) throw new Error('throttled: data:null');
+        return session(new Date(from.getTime() + 19_800_000).toISOString().slice(5, 10), 1400).map((b) => ({ timestamp: new Date(b.ts).toISOString(), open: b.open, high: b.high, low: b.low, close: b.close, volume: 1 }));
+      }) };
+      const svc = new ZoneWatchService(prisma as never, { fifteen: async () => ({ exchange: 'NSE', token: '881', bars: session('12-07', 1412).slice(0, 2) }) } as never, feeds as never);
+      jest.spyOn((svc as any).logger, 'warn').mockImplementation(() => undefined);
+      jest.spyOn((svc as any).logger, 'log').mockImplementation(() => undefined);
+      await (svc as any).load('DRREDDY', 'NSE', 'u', 1424, NOW);
+      await (svc as any).backfills.get('NSE:DRREDDY');
+      expect(feeds.fetchCandleWindow).toHaveBeenCalledTimes(8);
+      expect(createMany).toHaveBeenCalledTimes(7);
+    });
+
     it('no broker port or no user: nothing is fetched', async () => {
       const { svc } = make(session('12-07', 1412).slice(0, 2), []);
       await (svc as any).load('DRREDDY', 'NSE', 'u', 1424, NOW);

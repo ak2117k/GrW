@@ -129,6 +129,26 @@ describe('ZoneWatchService', () => {
       expect(m.zones.length).toBeGreaterThan(0);
     });
 
+    it('marketFor (re-entry watch, 7 Dec): loads once, caches it for check(), and serves the cache after', async () => {
+      const { svc, findMany } = make(HISTORY(), []);
+      const load = jest.spyOn(svc as any, 'load');
+      const m = await svc.marketFor('SYRMA', 'NSE', 'u', 1621.6, NOW);
+      expect(m!.zones.length).toBeGreaterThan(0);
+      expect((svc as any).markets.get('NSE:SYRMA')).toBeDefined();
+      await svc.marketFor('SYRMA', 'NSE', 'u', 1621.6, new Date(NOW.getTime() + 30_000));
+      expect(load).toHaveBeenCalledTimes(1);
+      void findMany;
+    });
+
+    it('marketFor: OI older than 30 minutes is unknown (null), never a block', async () => {
+      const { svc } = make(HISTORY(), []);
+      const m = (await svc.marketFor('SYRMA', 'NSE', 'u', 1621.6, NOW))!;
+      const z = m.zones[0];
+      (svc as any).markets.set('NSE:SYRMA', { ...(svc as any).markets.get('NSE:SYRMA'), oiAt: new Date(NOW.getTime() - 31 * 60_000), oiNow: [{ strike: 1600, ce: 1, pe: 50 }], oiBefore: [{ strike: 1600, ce: 1, pe: 100 }] });
+      const stale = (await svc.marketFor('SYRMA', 'NSE', 'u', 1621.6, NOW))!;
+      expect(stale.oiChange(z, true)).toBeNull();
+    });
+
     it('a full chart does not touch the stored candles', async () => {
       const { svc, findMany } = make(HISTORY(), []);
       await (svc as any).load('SYRMA', 'NSE', 'u', 1621.6, NOW);

@@ -30,10 +30,21 @@ const BACKFILL_RETRY_MS = 2 * 60_000;
 /** A closed bar older than this after its end cannot turn a zone (feed gap, the first 15 min of the day). */
 const BAR_FRESH_MS = 20 * 60_000;
 const OI_STALE_MS = 45 * 60_000;
+/** The re-entry watch's OI freshness (design 2026-12-07): older OI is unknown, not a block. */
+const STOCK_OI_FRESH_MS = 30 * 60_000;
 /** Live volume counts correctly from this day (tick-volume fix 3 Dec 2026); earlier rows are too low. */
 const VOLUME_FROM = new Date('2026-12-04T00:00:00+05:30');
 /** Weekly index OI is saved here about every 5 min; the app's own chain table holds only their monthly expiry. */
 const MBM_OI = new Set(['NIFTY', 'BANKNIFTY']);
+
+/** A stock's zones as the re-entry watch reads them (closed 15m bars only). */
+export interface StockMarket {
+  bars: ZoneBar[];
+  zones: Zone[];
+  oiAt: Date | null;
+  oiChange(z: Zone, defenderBull: boolean): number | null;
+  volumeX(ts: number): number | null;
+}
 
 interface Market { at: number; bars: ZoneBar[]; zones: Zone[]; oiNow: StrikeOi[]; oiBefore: StrikeOi[]; oiAt: Date | null; volume: Array<{ ts: number; v: number }> }
 interface Memory { behind: Zone | null; barTs: number; state: ZoneState | null; testedAt: number; turned: boolean; pending: TripwireFire | null; seenAt: number; record: 'none' | 'open' | 'done'; target: Zone | null }
@@ -114,6 +125,29 @@ export class ZoneWatchService {
       this.logger.warn(`[zones] ${entry.symbol}: ${e instanceof Error ? e.message : String(e)}`);
       return null;
     }
+  }
+
+  /**
+   * A stock's zones for the re-entry watch (2026-12-07, stock re-entry by zones): the same market `check` builds and
+   * caches (bars, zones, OI, volume), loaded now when absent or older than REFRESH_MS. OI older than 30 min is unknown.
+   */
+  async marketFor(u: string, ex: 'NSE' | 'MCX', userId: string, price: number, now: Date): Promise<StockMarket | null> {
+    const key = `${ex}:${u.toUpperCase()}`;
+    let m = this.markets.get(key);
+    if (!m || now.getTime() - m.at >= REFRESH_MS) {
+      const loaded = await this.load(u.toUpperCase(), ex, userId, price, now);
+      if (loaded) this.markets.set(key, (m = loaded));
+    }
+    if (!m) return null;
+    const mk = m;
+    const oiFresh = mk.oiAt !== null && now.getTime() - mk.oiAt.getTime() <= STOCK_OI_FRESH_MS && mk.oiBefore.length > 0;
+    return {
+      bars: mk.bars.filter((b) => b.ts + BAR_MS <= now.getTime()),
+      zones: mk.zones,
+      oiAt: mk.oiAt,
+      oiChange: (z, defenderBull) => (oiFresh ? defendingOiChange(z, defenderBull, mk.oiNow, mk.oiBefore) : null),
+      volumeX: (ts) => volumeVsUsual(mk.volume, ts),
+    };
   }
 
   /**

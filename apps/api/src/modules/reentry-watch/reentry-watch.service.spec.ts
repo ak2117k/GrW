@@ -140,12 +140,21 @@ describe('ReentryWatchService', () => {
     expect(cats).toEqual(['cap-day']);
   });
 
-  it('an exit outside the universe is recorded once as SKIP', async () => {
-    const stock: ExitedPosition = { ...niftyExit, refTable: 'trade_trackers', refId: 'tr1', origin: 'REAL', symbol: 'RELIANCE25NOV261500CE', underlying: 'RELIANCE' };
+  it('a PAPER exit outside the universe is recorded once as SKIP', async () => {
+    const stock: ExitedPosition = { ...niftyExit, refId: 'p-rel', symbol: 'RELIANCE25NOV261500CE', underlying: 'RELIANCE' };
     const { svc, repo, paper } = make({ exits: [stock] });
     await session(svc, '10:03', '10:30');
     expect(repo.insertDecision).toHaveBeenCalledTimes(1);
     expect((repo.insertDecision.mock.calls[0] as unknown as [{ action: string }])[0].action).toBe('SKIP');
+    expect(paper.open).not.toHaveBeenCalled();
+  });
+
+  it('a REAL stock exit is watched by zones since 7 Dec: with no zone watch wired it waits (no-zones), nothing opens', async () => {
+    const stock: ExitedPosition = { ...niftyExit, refTable: 'trade_trackers', refId: 'tr1', origin: 'REAL', symbol: 'RELIANCE25NOV261500CE', underlying: 'RELIANCE' };
+    const { svc, repo, paper } = make({ exits: [stock] });
+    await session(svc, '10:03', '10:30');
+    const cats = repo.insertDecision.mock.calls.map((c) => (c as unknown as [{ category: string }])[0].category);
+    expect(cats).toEqual(['cooldown', 'stock-no-zones']);
     expect(paper.open).not.toHaveBeenCalled();
   });
 

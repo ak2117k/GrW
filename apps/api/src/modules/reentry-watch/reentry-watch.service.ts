@@ -16,7 +16,7 @@ import { trendReading, type Bar1m, type Direction, type OiReading, type TrendRea
 import { EntryEnginePaperService } from '../entry-engine/entry-engine-paper.service';
 import { EntryEngineRepository } from '../entry-engine/entry-engine.repository';
 import {
-  alertText, bestUnderlying, decideReentry, directionOf, kindFor, moveInN, noise15, noiseSessionOf, REENTRY_UNIVERSE, underlyingAt, watchKey,
+  alertText, bestUnderlying, decideReentry, directionOf, kindFor, moveInN, noise15, noiseSessionOf, REENTRY_UNIVERSE, underlyingAt, watchKey, WATCH_PARENT_OF,
   type ExitedPosition, type NoiseUnit, type ReentryVerdict,
 } from './domain/reentry-rules';
 import { REENTRY_OF_TAG, REENTRY_SOURCE, REENTRY_STRATEGY, REENTRY_TAG, REENTRY_WATCH_CONFIG, type ReentryWatchConfig } from './reentry-watch.config';
@@ -34,6 +34,9 @@ import { isLiveTradingEnabled } from '../trade-engine/live-trading';
 import { gateDirectionOf } from '../gate-grades/domain/grade';
 import { GateBlockRepository, type GateBlockInput } from '../gate-grades/gate-block.repository';
 import { PLAN_OWNERSHIP, type PlanOwnershipPort } from '../trade-plans/trade-plans.tokens';
+import { ZoneWatchService, type StockMarket } from '../trade-sentinel/zones/zone-watch.service';
+import { findSetup } from '../zone-plan/zone-plan';
+import type { ReentryFacts } from './domain/reentry-rules';
 
 /** M1 §6.6 / §9a.6: a plan owns this re-entry — the watch records the SIGNAL and stands down (no judge, no open). */
 export const PLAN_OWNS_REENTRY = 'PLAN_OWNS_REENTRY';
@@ -183,6 +186,8 @@ export class ReentryWatchService {
     // M1 Task 16 (2026-12-01): one decider per trade. ownsReentry is true only when TRADE_PLAN_REENTRY ≠ off and a
     // non-terminal plan covers the exit's tracker / underlying; then the plan owns the re-entry. Absent ⇒ as before.
     @Optional() @Inject(PLAN_OWNERSHIP) private readonly ownership?: PlanOwnershipPort | null,
+    // Stock re-entry by zones (2026-12-07, paper only): the stock's 15m zones, OI and volume from the zone watch.
+    @Optional() private readonly zones?: ZoneWatchService,
   ) {
     for (const p of cfg.problems) this.logger.warn(`[reentry-watch] ${p}`);
   }
@@ -215,6 +220,12 @@ export class ReentryWatchService {
         const u = uOf(x);
         if (u && !contexts.has(u)) contexts.set(u, await this.contextOf(u, now).catch((e) => (this.logger.warn(`[reentry-watch] ${u} context failed: ${errText(e)}`), null)));
       }
+      // STOCKS (2026-12-07): the owner's own exits on a stock are watched by his zone setups, in paper only.
+      const stocks = new Map<string, { ctx: UnderlyingContext; market: StockMarket | null }>();
+      for (const x of exits) {
+        const u = this.stockOf(x);
+        if (u && !stocks.has(u)) stocks.set(u, await this.stockContextOf(u, now));
+      }
       // RANK BY STRENGTH (owner 2026-11-05): the daily cap goes to the strongest move first, not exit order — the
       // |move| in N15 from each exit point now (the same moveInN decideReentry uses).
       const strength = (x: ExitedPosition): number => {
@@ -227,8 +238,9 @@ export class ReentryWatchService {
       for (const x of ranked) {
         try {
           const u = uOf(x);
-          const ctx = u ? contexts.get(u) ?? null : null;
-          const r = await this.watch(x, ctx, today, now, wallStart);
+          const st = this.stockOf(x) ? stocks.get(this.stockOf(x)!) ?? null : null;
+          const ctx = st ? st.ctx : u ? contexts.get(u) ?? null : null;
+          const r = await this.watch(x, ctx, today, now, wallStart, st ? { market: st.market } : undefined);
           if (r.opened) {
             today++;
             if (ctx) ctx.open++;
@@ -272,6 +284,38 @@ export class ReentryWatchService {
     };
   }
 
+  /** A REAL exit on an NSE/BSE stock (not an index, not MCX, not in the index/MCX universe): its stock name, else null. */
+  private stockOf(x: ExitedPosition): string | null {
+    const u = x.underlying?.toUpperCase();
+    if (!u || x.origin !== 'REAL' || x.exchange === 'MCX' || REENTRY_UNIVERSE.includes(u) || INDEX_UNDERLYINGS[u]) return null;
+    if (Object.prototype.hasOwnProperty.call(WATCH_PARENT_OF, u)) return null;
+    return u;
+  }
+
+  /** A stock's session and its zone market (closed 15m bars). The market is null when no zone watch is wired or it fails. */
+  private async stockContextOf(underlying: string, at: Date): Promise<{ ctx: UnderlyingContext; market: StockMarket | null }> {
+    const optionExchange = segmentFor({ underlying, instrumentKind: 'CE' });
+    let sessionOpen = false;
+    let minutesToClose: number | null = null;
+    try {
+      sessionOpen = this.clock.isOpen(optionExchange, at);
+      minutesToClose = this.clock.minutesToClose(optionExchange, at);
+    } catch {
+      sessionOpen = false;
+    }
+    const market = this.zones
+      ? await this.zones.marketFor(underlying, 'NSE', this.signalCfg.ownerUserId ?? '', 0, at).catch((e) => (this.logger.warn(`[reentry-watch] ${underlying} zones failed: ${errText(e)}`), null))
+      : null;
+    const bars: Bar1m[] = (market?.bars ?? []).map((b) => ({ ts: b.ts, open: b.open, high: b.high, low: b.low, close: b.close, volume: 0 }));
+    const price = bars.length ? bars[bars.length - 1].close : null;
+    const trend: TrendReading = {
+      lean: 'NO_DATA', price, vwap: null, vwapSource: null, vwapPct: null, ema15: null, ema15Slope: null, ema1h: null, ema1hSlope: null,
+      sessionBars: bars.length, summary: 'stock: read by its zones (closed 15m bars)',
+    };
+    const open = await this.repo.openOnUnderlying(underlying);
+    return { ctx: { underlying, optionExchange, sessionOpen, minutesToClose, bars, barSource: 'zones-15m', trend, noise: null, open }, market };
+  }
+
   private async lineOf(underlying: string, at: Date): Promise<{ exchange: string; token: string; symbol: string } | null> {
     const index = INDEX_UNDERLYINGS[underlying.toUpperCase()];
     if (index) return { exchange: index.exchange, token: index.token, symbol: index.symbol };
@@ -280,7 +324,7 @@ export class ReentryWatchService {
   }
 
   /** One watch: facts → decision → record on change → paper open + alert on a SIGNAL. */
-  async watch(x: ExitedPosition, ctx: UnderlyingContext | null, reentriesToday: number, at: Date, wallStart: number = Date.now()): Promise<WatchResult> {
+  async watch(x: ExitedPosition, ctx: UnderlyingContext | null, reentriesToday: number, at: Date, wallStart: number = Date.now(), stock?: { market: StockMarket | null }): Promise<WatchResult> {
     const key = watchKey(x);
     const original = directionOf(x.kind, x.side);
     const stats = ctx ? await this.repo.reentriesOf(key) : { count: 0, lastExitAt: null };
@@ -307,12 +351,13 @@ export class ReentryWatchService {
       oi: null as OiReading | null, reentriesForOriginal: liveCounts ? Math.max(stats.count, liveCounts.reentriesOfWatch) : stats.count, reentriesToday,
       openOnUnderlying: (ctx?.open ?? 0) + (openOrInFlight === true ? 1 : 0),
       ...(liveCounts ? { caps: { maxPerOriginal: this.cfg.live.maxPerTrade, maxPerDay: null } } : {}),
+      ...(stock ? { stock: { setups: stockSetups(stock.market, Math.max(x.exitAt.getTime(), lastReentryExitAt?.getTime() ?? 0)) } } : {}),
     };
     let verdict: ReentryVerdict = base.inUniverse && !ctx
       ? { action: 'WAIT', direction: null, enter: null, category: 'no-data', move: null, reasons: ["no data: the underlying's bars / session could not be read"] }
       : decideReentry(original, base);
     // The OI check is read only when the price and the trend already say OPPOSITE.
-    if (ctx && verdict.action === 'SIGNAL' && verdict.direction === 'OPPOSITE') {
+    if (ctx && !stock && verdict.action === 'SIGNAL' && verdict.direction === 'OPPOSITE') {
       if (ctx.oi === undefined) ctx.oi = await this.oiRead(ctx, verdict.enter as Direction, price, at);
       verdict = decideReentry(original, { ...base, oi: ctx.oi });
     }
@@ -330,6 +375,7 @@ export class ReentryWatchService {
       id, watchKey: key, underlying: x.underlying ?? '?', at, action: verdict.action, direction: verdict.direction, category: verdict.category, mode: this.cfg.mode === 'live' ? 'paper' : this.cfg.mode,
       inputs: {
         exited: { refTable: x.refTable, refId: x.refId, origin: x.origin, symbol: x.symbol, exchange: x.exchange, kind: x.kind, side: x.side, original, entryAt: x.entryAt, exitAt: x.exitAt, exitPrice: x.exitPrice },
+        ...(stock ? { stockZones: stock.market?.zones ?? null, oiAt: stock.market?.oiAt ?? null } : {}),
         ref, best, price, noise: base.noise, move: verdict.move, trend: ctx?.trend ?? null, barSource: ctx?.barSource ?? null, oi: base.oi ?? ctx?.oi ?? null,
         counts: { reentriesForOriginal: stats.count, reentriesToday, openOnUnderlying: base.openOnUnderlying, minutesToClose: base.minutesToClose },
         ...(this.cfg.mode === 'live' ? { reentryWatch: 'live' } : {}),
@@ -394,7 +440,7 @@ export class ReentryWatchService {
     const opened = await this.openPaper(id, key, x.underlying, verdict, price, at);
     if (judged) opened.note = `${opened.note}; ${judged.note}`;
     await this.repo.settleDecision(id, opened.tradeId, opened.note, opened.plan);
-    const text = alertText({ underlying: x.underlying, original, verdict, exitAt: x.exitAt, ref, price, opened: opened.tradeId ? { tradingsymbol: opened.symbol ?? '?', price: opened.price } : null, note: opened.note });
+    const text = alertText({ underlying: x.underlying, original, verdict, reasons: stock ? verdict.reasons : undefined, exitAt: x.exitAt, ref, price, opened: opened.tradeId ? { tradingsymbol: opened.symbol ?? '?', price: opened.price } : null, note: opened.note });
     await (this.alert ?? sendOpsAlert)(`reentry-watch:${id}`, text).catch(() => false);
     return { ...result, opened: opened.tradeId, note: opened.note };
   }
@@ -803,4 +849,11 @@ export class ReentryWatchService {
     const text = `Re-entry LIVE stopped for today (${limit}): ${detail}. Live-eligible re-entries go to paper until tomorrow.`;
     await (this.alert ?? sendOpsAlert)(`reentry-live-stop:${k}`, text).catch(() => false);
   }
+}
+
+/** The owner's zone setups both ways on a stock's closed 15m bars after `afterTs`; null = no zones to judge by (2026-12-07). */
+function stockSetups(m: StockMarket | null, afterTs: number): NonNullable<ReentryFacts['stock']>['setups'] {
+  if (!m || m.zones.length === 0 || m.bars.length < 3) return null;
+  const input = { bars: m.bars, zones: m.zones, afterTs, oiChange: m.oiChange, volumeX: m.volumeX };
+  return { bull: findSetup({ ...input, bull: true }), bear: findSetup({ ...input, bull: false }) };
 }

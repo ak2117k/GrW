@@ -303,7 +303,7 @@ function decideStockZones(
     if (!s) continue;
     const kind = s.kind.toLowerCase();
     return v('SIGNAL', `signal-stock-${kind}-${which.toLowerCase()}`, [
-      `${which}: zone ${kind} — ${s.why}`,
+      `zone ${kind}: ${s.why}`,
       `zone ${zoneBand(s.zone)}, stop: a 15m close beyond ${zoneBand(s.stop)}, target: the zone ahead ${zoneBand(s.ahead)}`,
     ], null, { direction: which, enter: dir });
   }
@@ -318,6 +318,8 @@ export function alertText(i: {
   underlying: string;
   original: Direction;
   verdict: Pick<ReentryVerdict, 'direction' | 'enter'>;
+  /** A stock (zone) signal: its reasons replace the exit-point sentence (2026-12-07). */
+  reasons?: string[];
   exitAt: Date;
   ref: number | null;
   price: number | null;
@@ -328,7 +330,9 @@ export function alertText(i: {
   const kind = kindFor(enter);
   const same = i.verdict.direction === 'SAME';
   const where = enter === 'BULLISH' ? (same ? 'back above' : 'rose above') : same ? 'back below' : 'fell below';
-  const head = `Re-entry (paper): ${i.underlying} ${kind} ${same ? 'same' : 'opposite'} direction — ${i.underlying} ${fmt(i.price)} ${where} the ${hhmm(i.exitAt)} exit point ${fmt(i.ref)} with the trend ${enter.toLowerCase()}`;
+  const head = i.reasons?.length
+    ? `Re-entry (paper): ${i.underlying} ${kind} ${same ? 'same' : 'opposite'} direction — ${i.reasons.join('; ')}`
+    : `Re-entry (paper): ${i.underlying} ${kind} ${same ? 'same' : 'opposite'} direction — ${i.underlying} ${fmt(i.price)} ${where} the ${hhmm(i.exitAt)} exit point ${fmt(i.ref)} with the trend ${enter.toLowerCase()}`;
   const tail = i.opened ? `bought ${i.opened.tradingsymbol} @ ${fmt(i.opened.price)}` : `not opened — ${i.note ?? 'no paper trade'}`;
   return `${head}; ${tail}`;
 }

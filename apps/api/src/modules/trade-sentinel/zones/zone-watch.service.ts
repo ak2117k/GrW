@@ -131,6 +131,7 @@ export class ZoneWatchService {
    * A stock's zones for the re-entry watch (2026-12-07, stock re-entry by zones): the same market `check` builds and
    * caches (bars, zones, OI, volume), loaded now when absent or older than REFRESH_MS. OI older than 30 min is unknown.
    */
+  /** `price` 0 = unknown: the last closed 15m close is used. */
   async marketFor(u: string, ex: 'NSE' | 'MCX', userId: string, price: number, now: Date): Promise<StockMarket | null> {
     const key = `${ex}:${u.toUpperCase()}`;
     let m = this.markets.get(key);
@@ -271,7 +272,8 @@ export class ZoneWatchService {
     // missing days from the broker and SAVE them, so the next load (60 s) has zones and a throttled day is not asked again.
     if (bars.length < MIN_CHART_BARS) this.startBackfill(key, chart.exchange, chart.token, userId, now);
     const [oi, volume] = await Promise.all([this.oi(u, now), this.volume(u, chart.exchange, chart.token)]);
-    const zones = markZones(bars, oi.now, price);
+    // No live price (the re-entry watch asks with 0): the last closed 15m bar's close places the OI strikes.
+    const zones = markZones(bars, oi.now, price > 0 ? price : bars[bars.length - 1]?.close ?? 0);
     if (!zones.length) this.noZones(key, bars.length, now);
     return { at: now.getTime(), bars, zones, oiNow: oi.now, oiBefore: oi.before, oiAt: oi.at, volume };
   }

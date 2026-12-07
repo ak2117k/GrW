@@ -1,3 +1,4 @@
+import type { Zone } from '../../trade-sentinel/zones/zones';
 import { trendReading, type Bar1m, type Direction } from '../../entry-engine/domain/entry-decision';
 import { bankNiftyBars, istTs, niftyBars, niftyReversalBars } from './reentry-fixtures';
 import {
@@ -205,7 +206,7 @@ describe('watchUnderlying', () => {
 });
 
 describe('stock re-entry by the owner zones (2026-12-07, paper)', () => {
-  const zone = (lo: number, hi: number) => ({ lo, hi, score: 10, sources: ['price'] as string[] });
+  const zone = (lo: number, hi: number): Zone => ({ lo, hi, score: 10, sources: ['price'] as Zone['sources'] });
   const setup = (kind: 'BOUNCE' | 'BREAK', z: ReturnType<typeof zone>, ahead: ReturnType<typeof zone> | null) => ({ kind, zone: z, stop: z, ahead, entry: 1606, barTs: 0, why: `${kind.toLowerCase()} at ${z.lo}-${z.hi}` });
   const stockFacts = (setups: { bull: ReturnType<typeof setup> | null; bear: ReturnType<typeof setup> | null } | null, o: Partial<ReentryFacts> = {}) =>
     facts({ inUniverse: false, noise: null, trend: { lean: 'NO_DATA', summary: 'not read' }, stock: { setups }, ...o });

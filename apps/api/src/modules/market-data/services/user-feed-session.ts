@@ -32,6 +32,7 @@ import type { OptionGreekRow } from '../../market-hub/chain/chain.types';
 import { describeUnfetched } from '../utils/quote-from-candles';
 import { depthFromSnapQuote } from '../utils/depth-levels';
 import { HISTORICAL_MIN_GAP_MS, fetchChunksResilient, rowsOrThrottle, throwForMissingData } from './angel-throttle';
+import { historyBudget, historyCaller, isThrottledHistoryResponse } from './angel-history-budget';
 import { OrderPriorityGate } from './order-priority-gate';
 
 /**
@@ -101,6 +102,9 @@ interface QueuedHistorical {
   reject: (err: Error) => void;
   queuedAt: number;
   maxWaitMs: number;
+  /** For the account-wide history budget: a live-trade call, and who asked. */
+  live: boolean;
+  caller: string;
 }
 
 /** The live login's tokens an order client is built with. Secrets: never log, never persist. */
@@ -606,12 +610,16 @@ export class UserFeedSession implements UserFeedSessionLike {
    */
   private paceHistorical<T>(call: () => Promise<T>): Promise<T> {
     const live = isLiveHistorical();
+    const caller = historyCaller();
     const tier = live ? this.historicalLive : this.historicalNormal;
     const released = new Promise<void>((release, reject) =>
-      tier.push({ release, reject, queuedAt: Date.now(), maxWaitMs: live ? HISTORICAL_LIVE_MAX_WAIT_MS : HISTORICAL_BACKGROUND_MAX_WAIT_MS }),
+      tier.push({ release, reject, queuedAt: Date.now(), maxWaitMs: live ? HISTORICAL_LIVE_MAX_WAIT_MS : HISTORICAL_BACKGROUND_MAX_WAIT_MS, live, caller }),
     );
     void this.pumpHistorical();
-    return released.then(call);
+    return released.then(call).then((r) => {
+      historyBudget.outcome(this.clientId ?? '', caller, isThrottledHistoryResponse(r));
+      return r;
+    });
   }
 
   /** Next call still worth making; expired ones are rejected on the way (no slot, no broker call). */
@@ -653,6 +661,8 @@ export class UserFeedSession implements UserFeedSessionLike {
           await this.orderPriority.wait();
           const wait = this.lastHistoricalAt + HISTORICAL_MIN_GAP_MS - Date.now();
           if (wait > 0) await this.delay(wait);
+          // One budget per Angel ACCOUNT (shared with the adapter on the same login): gap, minute and hour.
+          await historyBudget.acquire(this.clientId ?? '', { live: next.live, caller: next.caller });
         } catch {
           // A failed wait must not strand the queue: release the call anyway (the broker paces it).
         }

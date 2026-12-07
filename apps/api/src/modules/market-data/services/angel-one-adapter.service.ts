@@ -20,6 +20,7 @@ import {
   HISTORICAL_MIN_GAP_MS,
   HISTORICAL_THROTTLE_RETRY_DELAYS_MS,
 } from './angel-throttle';
+import { historyBudget, historyCaller, isThrottledHistoryResponse } from './angel-history-budget';
 
 // Re-exported for existing importers (and this file's own spec). Defined in
 // ./angel-throttle so the per-user UserFeedSession shares the SAME class —
@@ -131,6 +132,10 @@ const TIMEFRAME_MAX_RANGE_DAYS: Record<string, number> = {
 export type HistoricalPriority = 'interactive' | 'background' | 'bulk';
 
 interface HistoricalTask {
+  /** Who asked (for the account-wide history budget's counts). */
+  caller: string;
+  /** Interactive (a chart the owner is looking at) may use the whole budget, like a live trade. */
+  live: boolean;
   fn: () => Promise<unknown>;
   resolve: (value: unknown) => void;
   reject: (reason?: unknown) => void;
@@ -1875,6 +1880,8 @@ export class AngelOneAdapterService implements BrokerAdapter {
   ): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const task: HistoricalTask = {
+        caller: historyCaller(),
+        live: priority === 'interactive',
         fn: fn as () => Promise<unknown>,
         resolve: resolve as (value: unknown) => void,
         reject,
@@ -1904,9 +1911,22 @@ export class AngelOneAdapterService implements BrokerAdapter {
         const elapsed = Date.now() - this.lastHistoricalCallAt;
         const wait = Math.max(0, HISTORICAL_MIN_GAP_MS - elapsed);
         if (wait > 0) await this.sleep(wait);
+        let account = '';
+        try {
+          account = this.authService.getClientId?.() ?? '';
+        } catch {
+          // not logged in yet: booked under 'unknown'
+        }
+        try {
+          // The same budget as the owner's feed session: this adapter logs in with that same account.
+          await historyBudget.acquire(account, { live: task.live, caller: task.caller });
+        } catch {
+          // never strand the queue
+        }
         this.lastHistoricalCallAt = Date.now();
         try {
           const r = await task.fn();
+          historyBudget.outcome(account, task.caller, isThrottledHistoryResponse(r));
           task.resolve(r);
         } catch (e) {
           task.reject(e);

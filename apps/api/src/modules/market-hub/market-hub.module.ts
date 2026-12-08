@@ -3,6 +3,7 @@ import { MarketDataModule } from '../market-data/market-data.module';
 import { TradeTrackerModule } from '../trade-tracker/trade-tracker.module';
 import { HUB_CANDLE_SOURCE } from './hub-candle-source';
 import { HUB_PRICE_SOURCE } from './hub-prices';
+import { HUB_LIVE_CHAIN } from './hub-live-chain';
 import { MarketHubService } from './market-hub.service';
 import { MarketHubAdminController } from './market-hub-admin.controller';
 
@@ -21,7 +22,8 @@ import { MarketHubAdminController } from './market-hub-admin.controller';
     MarketHubService,
     { provide: HUB_CANDLE_SOURCE, useExisting: MarketHubService },
     { provide: HUB_PRICE_SOURCE, useExisting: MarketHubService },
+    { provide: HUB_LIVE_CHAIN, useExisting: MarketHubService },
   ],
-  exports: [MarketHubService, HUB_CANDLE_SOURCE, HUB_PRICE_SOURCE],
+  exports: [MarketHubService, HUB_CANDLE_SOURCE, HUB_PRICE_SOURCE, HUB_LIVE_CHAIN],
 })
 export class MarketHubModule {}

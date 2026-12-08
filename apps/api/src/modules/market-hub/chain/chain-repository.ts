@@ -208,6 +208,27 @@ export class PrismaChainRepo implements ChainRepo, OiCaptureRepo {
     return [...new Set(names)];
   }
 
+  /**
+   * Master names of the NFO stock/index option underlyings the owner's own positions (trade_trackers) traded
+   * since `since` — entered or exited today — or still hold. Resolved through contractsByTokens (tokens are
+   * reused across expiries). Indices are filtered out by addExtraTarget.
+   */
+  async tradedUnderlyings(since: Date): Promise<string[]> {
+    const rows = await this.prisma.tradeTracker.findMany({
+      where: {
+        exchange: 'NFO',
+        OR: [{ entryTime: { gte: since } }, { exitTime: { gte: since } }, { status: 'OPEN' }],
+      },
+      select: { token: true, symbol: true, entryTime: true },
+      orderBy: { entryTime: 'asc' },
+    });
+    const refs = rows.filter((r) => /(CE|PE)$/i.test(r.symbol));
+    if (refs.length === 0) return [];
+    const found = await contractsByTokens(this.prisma, refs.map((r) => ({ exchange: 'NFO', token: r.token, symbol: r.symbol, at: r.entryTime ?? since })));
+    const names = found.map((r) => (r && r.name && (r.optionType === 'CE' || r.optionType === 'PE') ? r.name.toUpperCase() : undefined));
+    return [...new Set(names.filter((n): n is string => !!n))];
+  }
+
   async writeChainSnapshot(chain: HubChain): Promise<void> {
     await this.prisma.optionChainSnapshot.create({
       data: {

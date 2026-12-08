@@ -1,9 +1,15 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
+import { ModuleRef } from '@nestjs/core';
+import { sendOpsAlert } from '../../common/utils/ops-alert';
+import { lookupHubLiveChain } from '../market-hub/hub-live-chain';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { sessionMinuteFilter } from '../market-hub/candles/session-sql';
 import type { Bar1m, ImpactRow } from './domain/entry-decision';
 import type { PreOpenBiasInput } from './domain/news-paths';
-import type { StrikeLiquidity } from './domain/engine-contract';
+import { ENGINE_LIQUIDITY, type StrikeLiquidity } from './domain/engine-contract';
+
+/** A strike-liquidity read whose newest snapshot is older than this asks the market for fresh prices. */
+export const LIQUIDITY_STALE_MS = 6 * 60_000;
 import { ENGINE_ENTRY_STRATEGY, ENGINE_UNDERLYING_TAG, type EntryEngineMode } from './entry-engine.config';
 
 export interface DecisionRow {
@@ -28,7 +34,12 @@ const num = (v: unknown): number => {
  */
 @Injectable()
 export class EntryEngineRepository {
-  constructor(private readonly prisma: PrismaService) {}
+  private readonly logger = new Logger('EntryEngineRepository');
+
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly moduleRef?: ModuleRef,
+  ) {}
 
   /**
    * Per-strike liquidity of one option series from the chain snapshots (oi_snapshots, ~3-min cadence): today's
@@ -38,16 +49,71 @@ export class EntryEngineRepository {
    */
   async strikeLiquidity(name: string, kind: 'CE' | 'PE', expiryYmd: string, strikes: readonly number[], dayStart: Date, recentFrom: Date): Promise<Map<number, StrikeLiquidity>> {
     if (strikes.length === 0) return new Map();
-    const rows = await this.prisma.$queryRaw<Array<{ strike: number; volume: unknown; moves: unknown }>>`
+    const rows = await this.prisma.$queryRaw<Array<{ strike: number; volume: unknown; moves: unknown; last_at: Date | null }>>`
       SELECT i.strike AS strike,
         COALESCE((array_agg(o.volume ORDER BY o."timestamp" DESC))[1], 0) AS volume,
-        COUNT(DISTINCT o.ltp) FILTER (WHERE o."timestamp" >= ${recentFrom}) AS moves
+        COUNT(DISTINCT o.ltp) FILTER (WHERE o."timestamp" >= ${recentFrom}) AS moves,
+        MAX(o."timestamp") AS last_at
       FROM "oi_snapshots" o JOIN "instruments" i ON i.id = o."instrumentId"
       WHERE UPPER(i.name) = ${name.toUpperCase()} AND i."optionType" = ${kind}
         AND (i.expiry::date = ${expiryYmd}::date OR (i.expiry + interval '5 hours 30 minutes')::date = ${expiryYmd}::date)
         AND i.strike = ANY(${[...strikes]}::float8[]) AND o."timestamp" >= ${dayStart}
       GROUP BY i.strike`;
-    return new Map(rows.map((r) => [Number(r.strike), { volume: num(r.volume), moves: num(r.moves) }]));
+    const liq = new Map(rows.map((r) => [Number(r.strike), { volume: num(r.volume), moves: num(r.moves) }]));
+    const lastAt = rows.reduce((m, r) => Math.max(m, r.last_at instanceof Date ? r.last_at.getTime() : 0), 0);
+    return this.freshenStale(name, kind, expiryYmd, strikes, recentFrom, liq, lastAt);
+  }
+
+  /**
+   * STALE SNAPSHOTS (2026-12-08). 7 Dec 13:00 the re-entry watch judged SYRMA's options at 09:18 numbers
+   * (the stock left the snapshot list at the 09:19 exit): ATM vol 0 while it had traded 1.1 lakh, so a
+   * real break was refused as "no liquid strike". Now, on a LIVE check whose newest snapshot is older than
+   * LIQUIDITY_STALE_MS (or there is none), the hub builds the chain from broker quotes now: a strike whose
+   * volume grew since the last snapshot (or is > 0 with none) has traded since, so it counts as moving. The
+   * stock then stays on the 3-minute snapshot list for the day. No fresh chain ⇒ the old read stands and the
+   * owner is told once per 30 min per stock. A replay (window not ending now) never asks the market.
+   */
+  private async freshenStale(
+    name: string,
+    kind: 'CE' | 'PE',
+    expiryYmd: string,
+    strikes: readonly number[],
+    recentFrom: Date,
+    liq: Map<number, StrikeLiquidity>,
+    lastAt: number,
+  ): Promise<Map<number, StrikeLiquidity>> {
+    const now = Date.now();
+    const live = now - recentFrom.getTime() <= (ENGINE_LIQUIDITY.recentMin + 5) * 60_000;
+    if (!live || (liq.size > 0 && now - lastAt < LIQUIDITY_STALE_MS)) return liq;
+    const hub = lookupHubLiveChain(this.moduleRef);
+    if (!hub) return liq;
+    const u = name.toUpperCase();
+    const age = lastAt > 0 ? `${Math.round((now - lastAt) / 60_000)} min old` : 'none today';
+    try {
+      const chain = await hub.liveChain(u, expiryYmd);
+      if (!chain) {
+        void sendOpsAlert(
+          `liquidity-stale:${u}`,
+          `Stale option data: ${u} ${kind} ${expiryYmd} snapshot ${age} and a fresh chain could not be read; the entry check used the old numbers.`,
+        );
+        return liq;
+      }
+      const out = new Map(liq);
+      for (const s of strikes) {
+        const e = chain.entries.find((x) => x.strikePrice === s);
+        const d = kind === 'CE' ? e?.ceData : e?.peData;
+        if (!d) continue;
+        const prev = liq.get(s);
+        const traded = prev ? d.volume > prev.volume : d.volume > 0;
+        out.set(s, { volume: d.volume, moves: traded ? Math.max(prev?.moves ?? 0, ENGINE_LIQUIDITY.minMoves) : (prev?.moves ?? 0) });
+      }
+      void hub.captureOptionChain(u);
+      this.logger.log(`[liquidity] ${u} ${kind} ${expiryYmd}: snapshot ${age} → read a fresh chain from the broker and kept the stock on the snapshot list`);
+      return out;
+    } catch (e) {
+      this.logger.warn(`[liquidity] ${u} fresh chain failed: ${(e as Error)?.message ?? e}`);
+      return liq;
+    }
   }
 
   /** Impacts the model read in (from, to], joined to their cluster. */

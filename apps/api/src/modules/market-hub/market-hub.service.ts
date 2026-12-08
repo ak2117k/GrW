@@ -13,6 +13,7 @@ import { GreeksCalculatorService } from '../options-chain/services/greeks-calcul
 import { PrismaCandleRepo } from './candles/candle-repository';
 import { PrismaChainRepo } from './chain/chain-repository';
 import type { ExtraTargetOutcome } from './chain/chain-service';
+import type { HubChain } from './chain/chain.types';
 import type { CandlesResult, Timeframe } from './candles/candle.types';
 import type { FixupReport } from './candles/candle-store';
 import { istDay, istMidnight } from './candles/trading-calendar';
@@ -198,6 +199,7 @@ export class MarketHubService implements OnModuleInit, OnModuleDestroy, HubCandl
                 maxPerDay: extraMax,
                 strikesAround: configInt(this.config.get<unknown>('hub.oiExtraStrikesAround'), 5, 1),
                 candidates: (since) => chainRepo.optionCallUnderlyings(since),
+                traded: (since) => chainRepo.tradedUnderlyings(since),
               }
             : undefined,
         futuresOi: this.config.get<boolean>('hub.oiFuturesEnabled') !== false ? { repo: chainRepo } : undefined,
@@ -299,6 +301,19 @@ export class MarketHubService implements OnModuleInit, OnModuleDestroy, HubCandl
     } catch (err) {
       this.logger.warn(`OI extra chain ${underlying} failed: ${(err as Error)?.message ?? err}`);
       return 'off';
+    }
+  }
+
+  /** A chain built from broker quotes now (market open only); null when the hub is off, closed or the build fails. Never throws. */
+  async liveChain(underlying: string, expiry: string): Promise<HubChain | null> {
+    const chains = this.engine?.chains;
+    if (!chains) return null;
+    try {
+      const r = await chains.chain(underlying, expiry);
+      return r.kind === 'fresh' ? r.chain : null;
+    } catch (err) {
+      this.logger.warn(`live chain ${underlying} ${expiry} failed: ${(err as Error)?.message ?? err}`);
+      return null;
     }
   }
 

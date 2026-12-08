@@ -357,6 +357,25 @@ describe('ChainService', () => {
       expect(candidates).toHaveBeenCalledTimes(2);
     });
 
+    it('stocks the owner traded today are admitted past the cap and stay for the day (SYRMA 2026-12-07)', async () => {
+      const candidates = jest.fn().mockResolvedValue(['KOTAKBANK', 'CIPLA']);
+      const traded = jest.fn().mockResolvedValueOnce([]).mockResolvedValue(['TVSMOTOR']);
+      const h = extraService('2026-10-12T10:00:00', { candidates, traded });
+      expect((await h.svc.snapshotTargets(h.now())).map((x) => x.underlying)).toEqual(['NIFTY', 'KOTAKBANK', 'CIPLA']);
+      h.advance(EXTRA_POLL_MS);
+      // The cap (2) is full, yet the traded stock joins.
+      expect((await h.svc.snapshotTargets(h.now())).map((x) => x.underlying)).toEqual(['NIFTY', 'KOTAKBANK', 'CIPLA', 'TVSMOTOR']);
+      expect(traded.mock.calls[0][0]).toEqual(new Date(IST('2026-10-12T00:00:00')));
+      expect(h.svc.status().extra.capped).toBe(0);
+    });
+
+    it('a failing traded source never stops the channel-call candidates', async () => {
+      const candidates = jest.fn().mockResolvedValue(['CIPLA']);
+      const traded = jest.fn().mockRejectedValue(new Error('db down'));
+      const h = extraService('2026-10-12T10:00:00', { candidates, traded });
+      expect((await h.svc.snapshotTargets(h.now())).map((x) => x.underlying)).toEqual(['NIFTY', 'CIPLA']);
+    });
+
     it('a chain another source already targets keeps the full width', async () => {
       const { svc, now } = extraService('2026-10-12T10:00:00');
       await svc.chain('CIPLA', E, { screen: true });

@@ -41,6 +41,12 @@ export interface ExtraTargetsConfig {
   strikesAround: number;
   /** Underlying names to admit, re-read every EXTRA_POLL_MS (oldest first). Absent ⇒ only addExtraTarget. */
   candidates?: (since: Date) => Promise<string[]>;
+  /**
+   * Stocks the owner TRADED today (his own positions, open or closed since `since`), re-read with the
+   * candidates and admitted PAST the daily cap: 2026-12-07 SYRMA was snapshotted only while held, so after
+   * the 09:19 exit the re-entry watch read 09:18 prices at 13:00 and refused a liquid strike as dead.
+   */
+  traded?: (since: Date) => Promise<string[]>;
 }
 
 export interface ChainServiceDeps {
@@ -295,7 +301,7 @@ export class ChainService implements HubChains {
    * or an open trade on that stock's options). Indices and the core list are refused (already
    * captured), and so is a name with no listed option expiry, which would otherwise burn a slot.
    */
-  async addExtraTarget(name: string, now: number = this.now()): Promise<ExtraTargetOutcome> {
+  async addExtraTarget(name: string, now: number = this.now(), pastCap = false): Promise<ExtraTargetOutcome> {
     const cfg = this.d.snapshots?.extra;
     if (!cfg || cfg.maxPerDay <= 0) return 'off';
     const u = name.trim().toUpperCase();
@@ -303,7 +309,7 @@ export class ChainService implements HubChains {
     const admit = (): ExtraTargetOutcome | null => {
       this.rollExtra(now);
       if (this.extra.names.includes(u)) return 'already';
-      if (this.extra.names.length < cfg.maxPerDay) return null;
+      if (pastCap || this.extra.names.length < cfg.maxPerDay) return null;
       this.extra.capped++;
       this.warnOnce('extra:capped', `OI extra chains: daily cap ${cfg.maxPerDay} reached; ${u} not captured`);
       return 'capped';
@@ -326,10 +332,20 @@ export class ChainService implements HubChains {
 
   /** Re-read the candidate source every EXTRA_POLL_MS; a failure is logged once a day and retried next poll. */
   private async pollExtra(now: number, cfg: ExtraTargetsConfig): Promise<void> {
-    if (!cfg.candidates || now - this.extraPolledAt < EXTRA_POLL_MS) return;
+    if ((!cfg.candidates && !cfg.traded) || now - this.extraPolledAt < EXTRA_POLL_MS) return;
     this.extraPolledAt = now;
+    const since = new Date(istMidnight(istDay(now)));
+    // Traded stocks first: they are admitted past the cap, so they never lose a slot to a channel call.
+    if (cfg.traded) {
+      try {
+        for (const name of await cfg.traded(since)) await this.addExtraTarget(name, now, true);
+      } catch (err) {
+        this.warnOnce('extra:traded', `OI traded-stock chains failed: ${(err as Error)?.message ?? err}`);
+      }
+    }
+    if (!cfg.candidates) return;
     try {
-      const names = await cfg.candidates(new Date(istMidnight(istDay(now))));
+      const names = await cfg.candidates(since);
       for (const name of names) await this.addExtraTarget(name, now);
     } catch (err) {
       this.warnOnce('extra:candidates', `OI extra-chain candidates failed: ${(err as Error)?.message ?? err}`);

@@ -47,7 +47,14 @@ export interface StockMarket {
 }
 
 interface Market { at: number; bars: ZoneBar[]; zones: Zone[]; oiNow: StrikeOi[]; oiBefore: StrikeOi[]; oiAt: Date | null; volume: Array<{ ts: number; v: number }> }
-interface Memory { behind: Zone | null; barTs: number; state: ZoneState | null; testedAt: number; turned: boolean; pending: TripwireFire | null; seenAt: number; record: 'none' | 'open' | 'done'; target: Zone | null }
+interface Memory {
+  behind: Zone | null; barTs: number; state: ZoneState | null; testedAt: number; turned: boolean; pending: TripwireFire | null; seenAt: number; record: 'none' | 'open' | 'done'; target: Zone | null;
+  /** LIVE wakes (owner 8 Dec): the 15m bar of the last zone-state wake, the zone ahead seen last pass, the last zone-ahead wake, the bar of the last in-profit look. */
+  wakeBar: number; lastAhead: Zone | null; aheadWoke: string | null; profitBar: number;
+}
+
+/** The tick fields the zone watch reads. */
+export type ZoneTick = Pick<TickSnapshot, 'structureSymbol' | 'underlyingLtp' | 'side' | 'segment' | 'ltp' | 'entryPrice'>;
 
 export interface ZoneView {
   state: ZoneState | 'NO_ZONE';
@@ -78,14 +85,16 @@ const HOW_LIVE_PLAN =
  * Live zone watch for every open trade (design 2026-12-04-zone-agent-design.md). `check` is synchronous and runs on the
  * sentinel's 30 s pass, which also carries the live exits: it only reads memory, and data is refreshed in the background.
  * PAPER trades: the view goes into the agent's packet and a change wakes the agent.
- * LIVE trades: since 7 Dec (owner) the agent sees its zones as the stop and the target on every look; it is woken only when
- * one has TURNED (4 Dec rule), and the instruction never lets a zone widen a stop or hold past the loss limit. The owner is told of both.
+ * LIVE trades: since 7 Dec (owner) the agent sees its zones as the stop and the target on every look. Since 8 Dec (owner) it is
+ * woken on TURNED, TESTED and BROKEN_UNCONFIRMED (one wake per 15m bar), when price reaches the zone ahead in profit, and at each
+ * closed 15m bar while in profit; the instruction never lets a zone widen a stop or hold past the loss limit.
  */
 @Injectable()
 export class ZoneWatchService {
   private readonly logger = new Logger(ZoneWatchService.name);
   private readonly markets = new Map<string, Market>();
-  private readonly loading = new Set<string>();
+  /** Running background loads per market, so a look can wait for one (ready). */
+  private readonly loading = new Map<string, Promise<void>>();
   private readonly memory = new Map<string, Memory>();
   private alert: typeof sendOpsAlert = sendOpsAlert;
   /** Symbol -> IST day it was last reported as having no zones. */
@@ -101,7 +110,7 @@ export class ZoneWatchService {
   ) {}
 
   /** Never throws, never waits. Null = no zones known yet for this trade. */
-  check(entry: RosterEntry, tick: Pick<TickSnapshot, 'structureSymbol' | 'underlyingLtp' | 'side' | 'segment' | 'ltp'>, now: Date): ZoneView | null {
+  check(entry: RosterEntry, tick: ZoneTick, now: Date): ZoneView | null {
     try {
       if ((process.env.ZONE_WATCH ?? 'on').trim().toLowerCase() === 'off' || entry.kind !== 'POSITION') return null;
       const paper = isPaperTracker(entry.trackerId);
@@ -114,17 +123,36 @@ export class ZoneWatchService {
       const key = `${ex}:${u}`;
       const m = this.markets.get(key);
       if ((!m || now.getTime() - m.at >= REFRESH_MS) && !this.loading.has(key)) {
-        this.loading.add(key);
-        void this.load(u, ex, entry.userId, price, now)
-          .then((x) => x && this.markets.set(key, x))
+        const p = this.load(u, ex, entry.userId, price, now)
+          .then((x) => {
+            if (x) this.markets.set(key, x);
+          })
           .catch((e) => this.logger.warn(`[zones] ${key}: ${e instanceof Error ? e.message : String(e)}`))
           .finally(() => this.loading.delete(key));
+        this.loading.set(key, p);
       }
-      return m ? this.evaluate(entry, m, price, exposureOf(entry.symbol, tick.side) === 'BULLISH', paper, now, tick.ltp) : null;
+      const inProfit = Number.isFinite(tick.entryPrice) && tick.entryPrice > 0 && (tick.side === 'SHORT' ? tick.ltp < tick.entryPrice : tick.ltp > tick.entryPrice);
+      return m ? this.evaluate(entry, m, price, exposureOf(entry.symbol, tick.side) === 'BULLISH', paper, now, tick.ltp, inProfit) : null;
     } catch (e) {
       this.logger.warn(`[zones] ${entry.symbol}: ${e instanceof Error ? e.message : String(e)}`);
       return null;
     }
+  }
+
+  /**
+   * Zones for a look that is about to be sent (owner 8 Dec): when none are known yet (a new trade, a restart), waits up to
+   * `waitMs` for the market's load, so the agent never decides without them. Never throws.
+   */
+  async ready(entry: RosterEntry, tick: ZoneTick, now: Date, waitMs = 5_000): Promise<ZoneView | null> {
+    const v = this.check(entry, tick, now);
+    if (v) return v;
+    const u = tick.structureSymbol?.trim().toUpperCase();
+    const p = u ? this.loading.get(`${entry.exchange === 'MCX' ? 'MCX' : 'NSE'}:${u}`) : undefined;
+    if (!p) return null;
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([p, new Promise<void>((r) => (timer = setTimeout(r, waitMs)))]).catch(() => undefined);
+    if (timer) clearTimeout(timer);
+    return this.check(entry, tick, now);
   }
 
   /**
@@ -170,12 +198,15 @@ export class ZoneWatchService {
     if (s) s.pending = null;
   }
 
-  private evaluate(entry: RosterEntry, m: Market, price: number, bull: boolean, paper: boolean, now: Date, ltp: number): ZoneView | null {
+  private evaluate(entry: RosterEntry, m: Market, price: number, bull: boolean, paper: boolean, now: Date, ltp: number, inProfit = false): ZoneView | null {
     const bar = m.bars[m.bars.length - 1];
     if (!bar) return null;
     for (const [id, s] of this.memory) if (now.getTime() - s.seenAt > 86_400_000) this.memory.delete(id);
     const first = !this.memory.has(entry.trackerId);
-    const s: Memory = this.memory.get(entry.trackerId) ?? { behind: null, barTs: 0, state: null, testedAt: 0, turned: false, pending: null, seenAt: 0, record: 'none', target: null };
+    const s: Memory = this.memory.get(entry.trackerId) ?? {
+      behind: null, barTs: 0, state: null, testedAt: 0, turned: false, pending: null, seenAt: 0, record: 'none', target: null,
+      wakeBar: 0, lastAhead: null, aheadWoke: null, profitBar: 0,
+    };
     this.memory.set(entry.trackerId, s);
     s.seenAt = now.getTime();
     // The remembered zone is replaced only while the last close is still on the trade's side of it: a broken one must be seen to break.
@@ -199,6 +230,7 @@ export class ZoneWatchService {
       if (state !== s.state) this.changed(entry, s, state, s.behind, ahead, price, paper, now, { oiChange, volumeX });
       s.state = state;
     }
+    if (!paper) this.profitWakes(s, { first, bar, price, bull, ahead, inProfit });
     if (first) void this.openRecord(entry, s, { agree: zonesAgree(s.behind, ahead, price, bull, m.bars), behind: s.behind, ahead, price }, now).catch((e) => this.logger.warn(`[zones] record ${entry.symbol}: ${e}`));
     else if (s.record === 'open') {
       const reached = s.target !== null && (bull ? price >= s.target.lo : price <= s.target.hi);
@@ -208,6 +240,10 @@ export class ZoneWatchService {
   }
 
   private changed(entry: RosterEntry, s: Memory, state: ZoneState, z: Zone, ahead: Zone | null, price: number, paper: boolean, now: Date, f: { oiChange: number | null; volumeX: number | null }): void {
+    // LIVE: a close beyond the zone without OI and volume agreeing wakes the agent (owner 8 Dec), once per 15m bar.
+    if (!paper && state === 'BROKEN_UNCONFIRMED') {
+      this.wakeLive(s, `a 15m close went beyond the zone protecting the trade (${z.lo.toFixed(1)}-${z.hi.toFixed(1)}) without OI and volume both agreeing; tighten exitTrigger, exit if it turns`);
+    }
     const turned = state === 'TURNED' && !s.turned;
     // Entering inside a zone is not a test of it. One "price is in the zone" warning an hour, so hovering at the edge is not a stream of them.
     const tested = state === 'TESTED' && s.state !== null && now.getTime() - s.testedAt >= 3_600_000;
@@ -220,9 +256,52 @@ export class ZoneWatchService {
       : `price ${price} reached the zone protecting the trade (${band}); no 15m close beyond it`;
     this.logger.log(`[zones] ${paper ? 'paper' : 'LIVE'} ${entry.symbol} (${entry.trackerId}): ${detail}`);
     if (paper || turned) s.pending = { name: ZONE_FIRE, detail };
+    else if (tested) this.wakeLive(s, `${detail}. Check the trade: a dip into the zone behind is not a reason to exit; tighten only if the structure has weakened.`);
     if (paper) return;
     const next = ahead ? ` Next zone ahead: ${ahead.lo.toFixed(1)}-${ahead.hi.toFixed(1)}.` : '';
     void this.alert(`zone:${entry.trackerId}:${state}`, `${turned ? 'ZONE TURNED' : 'ZONE BEING TESTED'}: ${entry.symbol}\n${detail}.${next}\n${turned ? "The trade's agent is looking now and can exit or tighten the stop." : 'Warning only: nothing has been changed.'}`);
+  }
+
+  /** A LIVE wake for a zone event, at most one per 15m bar; never replaces a TURNED wake still owed. */
+  private wakeLive(s: Memory, detail: string): void {
+    if (s.wakeBar === s.barTs || s.pending) return;
+    s.wakeBar = s.barTs;
+    s.pending = { name: ZONE_FIRE, detail };
+  }
+
+  /**
+   * LIVE trades in profit (owner 8 Dec, "secure the profit"): the agent is woken when price reaches the zone ahead (once per
+   * zone), and otherwise at each new closed 15m bar for a regular look with the zones. Nothing on the first pass (a restart
+   * must not wake every trade at once).
+   */
+  private profitWakes(s: Memory, c: { first: boolean; bar: ZoneBar; price: number; bull: boolean; ahead: Zone | null; inProfit: boolean }): void {
+    const prev = s.lastAhead;
+    s.lastAhead = c.ahead;
+    if (c.first) {
+      s.profitBar = c.bar.ts;
+      return;
+    }
+    if (!c.inProfit) return;
+    const band = (z: Zone) => `${z.lo.toFixed(1)}-${z.hi.toFixed(1)}`;
+    const behind = s.behind ? `zone behind ${band(s.behind)}` : 'no zone behind';
+    const reached = prev !== null && (c.bull ? c.price >= prev.lo : c.price <= prev.hi);
+    if (reached && s.aheadWoke !== band(prev) && !(s.pending && s.turned)) {
+      s.aheadWoke = band(prev);
+      s.profitBar = c.bar.ts;
+      s.pending = {
+        name: ZONE_FIRE,
+        detail: `price ${c.price} reached the zone ahead (${band(prev)}) with the trade in profit: book it, or tighten exitTrigger to the nearest zone behind price (${behind}) so the profit is kept`,
+      };
+      return;
+    }
+    if (s.profitBar !== c.bar.ts && !s.pending) {
+      s.profitBar = c.bar.ts;
+      const ahead = c.ahead ? `zone ahead ${band(c.ahead)}` : 'no zone ahead';
+      s.pending = {
+        name: ZONE_FIRE,
+        detail: `regular 15m zone check while in profit: last 15m close ${c.bar.close}, ${behind}, ${ahead}. Keep the stop at the zone behind or tighten it; never widen`,
+      };
+    }
   }
 
   // ---- Journal → Zones: what the zone rule would have made, at the contract's real price (paper_exit_shadows, rule ZONE) ----

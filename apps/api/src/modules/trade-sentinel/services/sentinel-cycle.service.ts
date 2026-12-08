@@ -1556,6 +1556,14 @@ export class SentinelCycleService {
       return null;
     }
 
+    // ZONES BEFORE A LOOK (owner 8 Dec): a new trade or a restart has no zones loaded yet, and the agent then decided
+    // without them (8 Dec 09:15-10:05: 4 of 7 live looks had none). A look that is going out waits up to 5 s for them.
+    if (this.zoneWatch && !tickF.zones) {
+      const ready = await this.zoneWatch.ready(entry, tick, now).catch(() => null);
+      const shownNow = this.zoneWatch.forAgent(entry.trackerId, ready);
+      if (shownNow) tickF.zones = shownNow as unknown as TickReading['zones'];
+    }
+
     // Placed AFTER the sensors and the OI capture, not before: those are free (or
     // already rate-limited) and keeping them running means the ratchet, the wall
     // series and the fire log stay continuous through an agent outage. What the

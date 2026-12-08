@@ -11,13 +11,13 @@ function setup(trackerId: string) {
   (svc as any).alert = alert;
   const entry = { trackerId, symbol: 'NIFTY15DEC26100CE', exchange: 'NFO', kind: 'POSITION', userId: 'u' } as never;
   /** One pass: the last closed bar is bar `i`, closing at `close`; the live price is `price`. */
-  const pass = (i: number, close: number, price: number, pe = 100, v = 100) => {
+  const pass = (i: number, close: number, price: number, pe = 100, v = 100, o: { ltp?: number; entryPrice?: number; zones?: unknown[] } = {}) => {
     const ts = T0 + i * BAR;
     const now = new Date(ts + BAR + 60_000);
     const bar = { ts, open: close, high: close, low: close, close };
     const volume = [4, 3, 2, 1].map((k) => ({ ts: ts - k * BAR, v: 100 })).concat({ ts, v });
-    (svc as any).markets.set('NSE:NIFTY', { at: now.getTime(), bars: [bar], zones: [zone], oiNow: oi(pe), oiBefore: oi(100), oiAt: now, volume });
-    return svc.check(entry, { structureSymbol: 'NIFTY', underlyingLtp: price, ltp: 42, side: 'LONG', segment: 'OPT' } as never, now);
+    (svc as any).markets.set('NSE:NIFTY', { at: now.getTime(), bars: [bar], zones: o.zones ?? [zone], oiNow: oi(pe), oiBefore: oi(100), oiAt: now, volume });
+    return svc.check(entry, { structureSymbol: 'NIFTY', underlyingLtp: price, ltp: o.ltp ?? 42, entryPrice: o.entryPrice ?? 0, side: 'LONG', segment: 'OPT' } as never, now);
   };
   return { svc, alert, pass };
 }
@@ -53,11 +53,12 @@ describe('ZoneWatchService', () => {
     expect(v.howToUse).toMatch(/loss limit/i);
   });
 
-  it('live: a test only tells the owner (no wake); a turned zone also wakes the agent', () => {
+  it('live (owner 8 Dec): a test tells the owner AND wakes the agent once; a turned zone also wakes the agent', () => {
     const { svc, alert, pass } = setup('live1');
     pass(0, 105, 105);
     expect(svc.forAgent('live1', pass(0, 105, 101))!.state).toBe('TESTED');
-    expect(svc.fireFor('live1')).toBeNull();
+    expect(svc.fireFor('live1')!.detail).toContain('reached the zone protecting the trade');
+    svc.delivered('live1');
     expect(alert).toHaveBeenCalledTimes(1);
     expect(alert.mock.calls[0][1]).toContain('ZONE BEING TESTED');
     pass(0, 105, 105);
@@ -66,6 +67,71 @@ describe('ZoneWatchService', () => {
     expect(svc.forAgent('live1', pass(1, 98, 98, 70, 200))!.state).toBe('TURNED');
     expect(alert.mock.calls[1][1]).toContain('ZONE TURNED');
     expect(svc.fireFor('live1')!.detail).toContain('turned against the trade');
+  });
+
+  describe('live wakes (owner 8 Dec: check the zones often and let the agent secure the profit)', () => {
+    const ahead = { lo: 110, hi: 112, score: 7, sources: ['price'] };
+    const zs = [zone, ahead];
+    const win = { ltp: 60, entryPrice: 40, zones: zs };
+    const lose = { ltp: 30, entryPrice: 40, zones: zs };
+
+    it('a close beyond the zone without OI and volume agreeing wakes the agent to tighten', () => {
+      const { svc, pass } = setup('live1');
+      pass(0, 105, 105);
+      expect(pass(1, 98, 98, 100, 200)!.state).toBe('BROKEN_UNCONFIRMED');
+      expect(svc.fireFor('live1')!.detail).toMatch(/without OI and volume both agreeing; tighten/);
+    });
+
+    it('in profit: reaching the zone ahead wakes the agent once to book or lock the profit', () => {
+      const { svc, pass } = setup('live1');
+      pass(0, 105, 105, 100, 100, win);
+      pass(0, 105, 108, 100, 100, win);
+      expect(svc.fireFor('live1')).toBeNull();
+      pass(0, 105, 110.5, 100, 100, win);
+      expect(svc.fireFor('live1')!.detail).toContain("reached the zone ahead (110.0-112.0) with the trade in profit");
+      svc.delivered('live1');
+      pass(0, 105, 111, 100, 100, win);
+      expect(svc.fireFor('live1')).toBeNull();
+    });
+
+    it('in profit: one regular look per new closed 15m bar; none when losing, none on the first pass', () => {
+      const { svc, pass } = setup('live1');
+      pass(0, 105, 105, 100, 100, win);
+      expect(svc.fireFor('live1')).toBeNull(); // first sight (a restart) wakes nothing
+      pass(1, 106, 106, 100, 100, win);
+      expect(svc.fireFor('live1')!.detail).toMatch(/regular 15m zone check while in profit: last 15m close 106, zone behind 100.0-102.0, zone ahead 110.0-112.0/);
+      svc.delivered('live1');
+      pass(1, 106, 106.5, 100, 100, win);
+      expect(svc.fireFor('live1')).toBeNull(); // same bar
+      pass(2, 106, 106, 100, 100, lose);
+      expect(svc.fireFor('live1')).toBeNull(); // losing: no regular look
+      pass(3, 107, 107, 100, 100, win);
+      expect(svc.fireFor('live1')).not.toBeNull();
+    });
+
+    it('paper trades get no regular in-profit looks', () => {
+      const { svc, pass } = setup('paper:1');
+      pass(0, 105, 105, 100, 100, win);
+      pass(1, 106, 106, 100, 100, win);
+      expect(svc.fireFor('paper:1')).toBeNull();
+    });
+
+    it('ready(): a look waits for the zones still loading, up to the limit', async () => {
+      const svc = new ZoneWatchService({} as never);
+      const entry = { trackerId: 'live1', symbol: 'NIFTY15DEC26100CE', exchange: 'NFO', kind: 'POSITION', userId: 'u' } as never;
+      const now = new Date(T0 + 2 * BAR);
+      const bar = { ts: T0, open: 105, high: 105, low: 105, close: 105 };
+      (svc as any).load = jest.fn(
+        () => new Promise((r) => setTimeout(() => r({ at: now.getTime(), bars: [bar], zones: [zone], oiNow: [], oiBefore: [], oiAt: null, volume: [] }), 20)),
+      );
+      const tick = { structureSymbol: 'NIFTY', underlyingLtp: 105, ltp: 42, entryPrice: 40, side: 'LONG', segment: 'OPT' } as never;
+      const v = await svc.ready(entry, tick, now, 1_000);
+      expect(v!.behind).toEqual(zone);
+      // never loaded: returns null after the wait, does not throw
+      (svc as any).load = jest.fn(() => new Promise(() => undefined));
+      const other = { ...(entry as object), trackerId: 'live2' } as never;
+      await expect(svc.ready(other, { ...(tick as object), structureSymbol: 'BANKNIFTY' } as never, now, 10)).resolves.toBeNull();
+    });
   });
 
   it('does nothing without an underlying price, and for a live cash short', () => {

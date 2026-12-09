@@ -356,6 +356,44 @@ describe('TradeTrackerService', () => {
       expect(prisma.tradeTracker.updateMany).not.toHaveBeenCalled();
     });
 
+    describe('sales of owned shares (owner 9 Dec: TALBROAUTO sold by Angel for a cash shortage)', () => {
+      const sale = { symboltoken: '13648', tradingsymbol: 'TALBROAUTO-EQ', exchange: 'NSE', netqty: '-15', sellavgprice: '413.21', ltp: '422.45' };
+      const holding = { symboltoken: '13648', tradingsymbol: 'TALBROAUTO', exchange: 'NSE', quantity: '61', averageprice: '407.77', ltp: '422.45' };
+
+      it('a cash sell of a held stock is never tracked as a trade (holding in this read)', async () => {
+        prisma.tradeTracker.findMany.mockResolvedValue([]);
+        await service.reconcile('user_1', [sale], [holding]);
+        expect(prisma.tradeTracker.create).toHaveBeenCalledTimes(1);
+        expect(prisma.tradeTracker.create.mock.calls[0][0].data).toMatchObject({ kind: 'HOLDING', token: '13648' });
+      });
+
+      it('positions-only pass: an OPEN HOLDING tracker is enough; one already tracked as a short is closed at once with P&L 0', async () => {
+        prisma.tradeTracker.findMany.mockResolvedValue([
+          tracker({ id: 'hold', token: '13648', symbol: 'TALBROAUTO', kind: 'HOLDING', entryPrice: 407.77, qty: 61 }),
+          tracker({ id: 'short', token: '13648', symbol: 'TALBROAUTO-EQ', exchange: 'NSE', kind: 'POSITION', entryPrice: 413.21, qty: -15, lastLtp: 422.45 }),
+        ]);
+        const r = await service.reconcile('user_1', [sale], null, { notRead: ['HOLDING'] });
+        expect(prisma.tradeTracker.create).not.toHaveBeenCalled();
+        expect(prisma.tradeTracker.updateMany).toHaveBeenCalledTimes(1);
+        expect(prisma.tradeTracker.updateMany.mock.calls[0][0]).toMatchObject({
+          where: { id: 'short', status: 'OPEN' },
+          data: { status: 'CLOSED', exitPrice: 413.21, pnl: 0, pnlPercent: 0 },
+        });
+        expect(r.closed).toBe(1);
+      });
+
+      it('a cash short of a stock NOT held, an F&O short, and a cash BUY are still tracked as before', async () => {
+        prisma.tradeTracker.findMany.mockResolvedValue([]);
+        await service.reconcile('user_1', [
+          { ...sale, symboltoken: '999', tradingsymbol: 'OTHER-EQ' },
+          { symboltoken: '55', tradingsymbol: 'TALBROAUTO26DECFUT', exchange: 'NFO', netqty: '-1', sellavgprice: '420', ltp: '422' },
+          { ...sale, netqty: '15', buyavgprice: '420' },
+        ], [holding]);
+        const made = prisma.tradeTracker.create.mock.calls.map((c) => `${c[0].data.kind}:${c[0].data.token}:${c[0].data.qty}`);
+        expect(made).toEqual(expect.arrayContaining(['POSITION:999:-15', 'POSITION:55:-1', 'POSITION:13648:15', 'HOLDING:13648:61']));
+      });
+    });
+
     it('closes an OPEN tracker whose instrument left the book', async () => {
       // A holding tracked last cycle that is no longer in the (empty) book.
       prisma.tradeTracker.findMany.mockResolvedValue([

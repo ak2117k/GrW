@@ -398,6 +398,35 @@ export function blinkCloseDue(kind: string, squaredOff: boolean, firstMissingMs:
   return nowMs - firstMissingMs >= (BLINK_GRACE_MS[kind] ?? 0);
 }
 
+/**
+ * SALES OF OWNED SHARES (owner, 9 Dec 2026). A cash-stock (NSE / BSE) sell of a stock the owner already holds is the
+ * sale of his own shares, not a short trade: Angel selling part of a holding to cover a cash shortage (TALBROAUTO, 61
+ * held: 1 sold 7 Dec, 11 on 8 Dec, 15 on 9 Dec) or the owner selling. Each showed in the day's positions as netqty -N, was
+ * tracked as a short, and the trade agent and the desk manager tried to "cover" it (buy it back) all day. Nothing can
+ * or should be done with it, so it is never tracked as a trade. A holding = one in this read or an OPEN HOLDING tracker,
+ * matched by token or by symbol without its -EQ style suffix.
+ */
+const CASH_EXCHANGES = new Set(['NSE', 'BSE']);
+const baseSymbol = (s: string) => String(s ?? '').trim().toUpperCase().replace(/-(EQ|BE|BZ|BL|SM|ST)$/, '');
+
+export function ownedShareSales(
+  book: readonly BookItem[],
+  openTrackers: ReadonlyArray<{ kind: string; token: string; symbol: string }>,
+): BookItem[] {
+  const held = new Set<string>();
+  for (const h of [...book.filter((i) => i.kind === 'HOLDING'), ...openTrackers.filter((t) => t.kind === 'HOLDING')]) {
+    if (h.token) held.add(`T:${h.token}`);
+    if (h.symbol) held.add(`S:${baseSymbol(h.symbol)}`);
+  }
+  return book.filter(
+    (i) =>
+      i.kind === 'POSITION' &&
+      i.qty < 0 &&
+      CASH_EXCHANGES.has(String(i.exchange ?? '').toUpperCase()) &&
+      (held.has(`T:${i.token}`) || held.has(`S:${baseSymbol(i.symbol)}`)),
+  );
+}
+
 export function normalizePositions(positions: unknown): BookItem[] {
   if (!Array.isArray(positions)) return [];
   const out: BookItem[] = [];
@@ -674,6 +703,23 @@ export class TradeTrackerService implements OnModuleDestroy {
 
     const now = new Date();
     const today = istDateString(now);
+
+    // Sales of owned shares are not trades (see ownedShareSales): never opened, and one already tracked as a short is
+    // closed now at its entry price (P&L 0: the money is the holding's), so no agent, alarm or exit acts on it again.
+    for (const sale of ownedShareSales(book, open)) {
+      const key = bookKey(sale.token, sale.kind);
+      bookByKey.delete(key);
+      const t = openByKey.get(key);
+      if (!t) continue;
+      openByKey.delete(key);
+      await this.prisma.tradeTracker.updateMany({
+        where: { id: t.id, userId, status: 'OPEN' },
+        data: { status: 'CLOSED', exitPrice: t.entryPrice, exitTime: now, pnl: 0, pnlPercent: 0 },
+      });
+      this.logger.warn(`[trade-tracker] ${t.symbol} ${t.qty} is a sale of held shares (not a trade): tracker ${t.id} closed, nothing will act on it`);
+      this.invalidateOpenTokens();
+      closed++;
+    }
 
     // Open a tracker for every first-seen book instrument.
     for (const [key, item] of bookByKey) {

@@ -11,6 +11,7 @@ import { findContract, listedExpiries } from '../../signal-intake/domain/contrac
 import { SIGNAL_INFO_BARS, type InfoBars } from '../../signal-intake/services/signal-outcome.service';
 import { DESK_MANAGER_CONFIG, type DeskManagerConfig } from '../desk-manager.config';
 import type { DeskMarketPort } from '../services/desk-state.service';
+import { chainUnderlying, volumeRatio, type EntryFlowRead, type OiPair } from '../domain/entry-flow';
 import { inVenueSession, istDayOf, rollToSessionBuckets, sessionOnlyBars, type OhlcBar } from '../../exit-discipline/session-bars';
 
 const MIN = 60_000;
@@ -481,6 +482,42 @@ export class DeskMarketAdapter implements DeskMarketPort, OnApplicationBootstrap
       return (rows ?? []).map((b) => ({ ts: b.ts, open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume ?? null }));
     }
     return this.market.bars15m(ref, from, to);
+  }
+
+  /**
+   * Volume + option-OI flow for the desk's live-entry gate (domain/entry-flow, 12-10 replay). Volume: the last closed
+   * 15m bar of the line that trades volume (an index's near-month future, else the line itself) vs its 20-bar mean.
+   * OI: near-ATM (±2% of each snapshot's spot) put / call OI at today's first and latest captured chain. Each part
+   * is null when it cannot be read; nothing here throws for missing data.
+   */
+  async flowRead(underlying: string, now: Date): Promise<EntryFlowRead> {
+    const u = underlying.toUpperCase();
+    const line = INDEX_UNDERLYINGS[u] ? await this.futureRef(u, now).catch(() => null) : await this.ref(u, now, false).catch(() => null);
+    let volRatio: number | null = null;
+    if (line) volRatio = volumeRatio(closedBy(await this.loadRefBars(line).catch(() => [] as DeskBar[]), now));
+    const oi = await this.oiPair(chainUnderlying(u), now).catch((err) => {
+      this.logger.warn(`[desk] OI read for ${u}: ${err instanceof Error ? err.message : err}`);
+      return null;
+    });
+    return { volRatio, volLine: line ? `${line.exchange}:${line.token}` : null, oi };
+  }
+
+  private async oiPair(chain: string, now: Date): Promise<OiPair | null> {
+    const rows = await this.prisma.$queryRaw<Array<{ at: Date; pe: number | null; ce: number | null }>>`
+      WITH s AS (
+        SELECT id, "capturedAt", "spotPrice", "chainJson" FROM option_chain_snapshots
+        WHERE underlying = ${chain} AND "capturedAt" >= ${istDayStart(now)} AND "capturedAt" <= ${now} AND "spotPrice" > 0
+      ), pick AS (
+        (SELECT * FROM s ORDER BY "capturedAt" ASC LIMIT 1) UNION (SELECT * FROM s ORDER BY "capturedAt" DESC LIMIT 1)
+      )
+      SELECT p."capturedAt" AS at,
+        SUM((e->'peData'->>'oi')::numeric) FILTER (WHERE abs((e->>'strikePrice')::numeric - p."spotPrice") <= p."spotPrice" * 0.02)::float8 AS pe,
+        SUM((e->'ceData'->>'oi')::numeric) FILTER (WHERE abs((e->>'strikePrice')::numeric - p."spotPrice") <= p."spotPrice" * 0.02)::float8 AS ce
+      FROM pick p, jsonb_array_elements(p."chainJson"::jsonb) e
+      GROUP BY p.id, p."capturedAt" ORDER BY p."capturedAt"`;
+    if (!rows || rows.length < 2) return null;
+    const [a, b] = [rows[0], rows[rows.length - 1]];
+    return { pe0: Number(a.pe ?? 0), ce0: Number(a.ce ?? 0), pe1: Number(b.pe ?? 0), ce1: Number(b.ce ?? 0), firstAt: new Date(a.at), lastAt: new Date(b.at) };
   }
 
   private readonly futures = new Map<string, { day: string; ref: WatchRef | null }>();

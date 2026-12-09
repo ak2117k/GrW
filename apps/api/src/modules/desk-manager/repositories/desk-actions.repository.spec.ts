@@ -54,12 +54,15 @@ describe('DeskActionsRepository scopes (news engine C1: paper news leads never c
     { decisionId: 'n1', underlying: 'NIFTY', mode: 'paper-news', status: 'FILLED', tradeId: 'pt1', createdAt: NOW },
     { decisionId: 'n2', underlying: 'GOLD', mode: 'paper-news', status: 'PENDING', tradeId: null, createdAt: NOW },
     { decisionId: 'm1', underlying: 'SENSEX', mode: 'live', status: 'PENDING', tradeId: null, createdAt: NOW },
+    // 12-10: a live-desk BREAKOUT on paper — its own bucket, never a live slot.
+    { decisionId: 'b1', underlying: 'CRUDEOILM', mode: 'paper-desk', status: 'PENDING', tradeId: null, createdAt: NOW },
   ];
+const modeOk = (r: Row, m: any) => m === undefined || (typeof m === 'string' ? r.mode === m : m.notIn ? !m.notIn.includes(r.mode) : r.mode !== m.not);
   const matches = (r: Row, w: any) =>
     r.status === w.status &&
-    (w.mode === undefined || (typeof w.mode === 'string' ? r.mode === w.mode : r.mode !== w.mode.not)) &&
+    modeOk(r, w.mode) &&
     (w.tradeId === undefined || r.tradeId !== null);
-  const countOf = (w: any) => rows.filter((r) => w.status.in.includes(r.status) && (typeof w.mode === 'string' ? r.mode === w.mode : r.mode !== w.mode.not)).length;
+  const countOf = (w: any) => rows.filter((r) => w.status.in.includes(r.status) && modeOk(r, w.mode)).length;
   const prisma = () => ({
     tradeTracker: { findMany: jest.fn(async () => [{ id: 'paper:pt1', symbol: 'NIFTY02DEC2626000CE', exchange: 'NFO', token: '502' }]) },
     signalOrder: { findMany: jest.fn(async () => []) },
@@ -83,6 +86,16 @@ describe('DeskActionsRepository scopes (news engine C1: paper news leads never c
     await new DeskActionsRepository(p as never).busyUnderlyings('u', NOW);
     expect(p.deskManagerPendingEntry.findMany).toHaveBeenCalledTimes(2);
     expect(p.tradeTracker.findMany).toHaveBeenCalledTimes(1);
+  });
+
+  it('desk-paper scope (12-10): only paper breakout rows; live and news rows never count, and it never blocks a live entry', async () => {
+    const p = prisma();
+    const repo = new DeskActionsRepository(p as never);
+    expect(await repo.entriesToday('u', NOW, undefined, 'desk-paper')).toBe(1);
+    const busy = await repo.busyUnderlyings('u', NOW, undefined, 'desk-paper');
+    expect([...busy.keys()]).toEqual(['CRUDEOILM']);
+    expect(busy.get('CRUDEOILM')).toContain('pending paper breakout entry');
+    expect([...(await repo.busyUnderlyings('u', NOW)).keys()]).not.toContain('CRUDEOILM');
   });
 
   it('news-paper scope: only the paper news-lead rows (own cap, own one-per-underlying)', async () => {

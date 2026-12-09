@@ -301,6 +301,9 @@ export const NEWS_LEAD_TAG = 'news-lead';
 export const newsThreadTag = (threadId: string) => `thread:${threadId}`;
 /** desk_manager_pending_entries.mode of a paper news-lead entry: its own cap and one-per-underlying, never the live caps. */
 export const NEWS_PAPER_MODE = 'paper-news';
+/** desk_manager_pending_entries.mode of a live-desk BREAKOUT sent to paper (12-10 replay, domain/entry-flow): its own cap, never a live slot. */
+export const DESK_PAPER_MODE = 'paper-desk';
+export const DESK_PAPER_TAG = 'desk-breakout-paper';
 /** Paper news-lead entries per IST day (NEWS_LEAD_MAX_ENTRIES). */
 export const NEWS_LEAD_MAX_ENTRIES_DEFAULT = 3;
 

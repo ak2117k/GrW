@@ -24,7 +24,7 @@ import { DeskTradeChartAdapter } from './adapters/desk-trade-chart.adapter';
 import { DeskActionsRepository } from './repositories/desk-actions.repository';
 import { DeskManagerRepository } from './repositories/desk-manager.repository';
 import { DeskStateRepository } from './repositories/desk-state.repository';
-import { DESK_EXIT_ACTIONS, DESK_MARKET as DESK_ACTIONS_MARKET, DESK_OPEN_GUARD, DESK_RUNNER_HEALTH } from './services/desk-actions.ports';
+import { DESK_ENTRY_FLOW, DESK_EXIT_ACTIONS, DESK_MARKET as DESK_ACTIONS_MARKET, DESK_OPEN_GUARD, DESK_RUNNER_HEALTH } from './services/desk-actions.ports';
 import { DeskActionsService } from './services/desk-actions.service';
 import { DeskExitActions } from './services/desk-exit-actions.service';
 import { DESK_GRADE_MARKET, DeskGradeCron } from './services/desk-grade.cron';
@@ -109,6 +109,8 @@ import { DESK_WAKE as TARGET_WATCH_WAKE, TargetWatchService } from './services/t
     { provide: DESK_ACTIONS, useExisting: DeskActionsService },
     { provide: DESK_ACTIONS_MARKET, useExisting: SETUP_WATCH_MARKET },
     { provide: DESK_OPEN_GUARD, useExisting: DeskGuardService },
+    // 12-10 replay: volume + option-OI flow gate before a live OPEN (DESK_FLOW_GATE=off disables).
+    { provide: DESK_ENTRY_FLOW, useExisting: DeskMarketAdapter },
     DeskExitActions,
     { provide: DESK_EXIT_ACTIONS, useExisting: DeskExitActions },
     PendingEntryWatchService,

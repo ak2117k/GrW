@@ -5,15 +5,18 @@ import { contractsByTokens } from '../../../common/instruments/contract-by-token
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { istDayStart } from '../../signal-trader/domain/execution';
 import { PAPER_TRACKER_PREFIX } from '../../trade-sentinel/paper/paper-tracker';
-import { NEWS_PAPER_MODE } from '../domain/desk.types';
+import { DESK_PAPER_MODE, NEWS_PAPER_MODE } from '../domain/desk.types';
 
 /**
  * Which entries a check counts (news engine, Task 7 C1): 'desk' = every manager entry except paper news-lead ones
  * (they never count against the live caps); 'news-paper' = only paper news-lead entries (their own cap and
  * one-per-underlying).
  */
-export type EntryScope = 'desk' | 'news-paper';
-const modeWhere = (scope: EntryScope) => (scope === 'news-paper' ? { mode: NEWS_PAPER_MODE } : { mode: { not: NEWS_PAPER_MODE } });
+export type EntryScope = 'desk' | 'news-paper' | 'desk-paper';
+const PAPER_MODES: Record<Exclude<EntryScope, 'desk'>, string> = { 'news-paper': NEWS_PAPER_MODE, 'desk-paper': DESK_PAPER_MODE };
+const modeWhere = (scope: EntryScope) => (scope === 'desk' ? { mode: { notIn: [NEWS_PAPER_MODE, DESK_PAPER_MODE] } } : { mode: PAPER_MODES[scope] });
+/** The scope a row's mode belongs to (a paper bucket, else the desk's own). */
+export const scopeOfMode = (mode: string | null | undefined): EntryScope => (mode === NEWS_PAPER_MODE ? 'news-paper' : mode === DESK_PAPER_MODE ? 'desk-paper' : 'desk');
 
 /** A desk_manager_pending_entries row as the actions read it. */
 export interface PendingEntryRow {
@@ -81,7 +84,8 @@ export class DeskActionsRepository {
       const k = up(u);
       if (k && !out.has(k)) out.set(k, what);
     };
-    const news = scope === 'news-paper';
+    const news = scope !== 'desk'; // a paper bucket: no live trackers / orders
+    const label = scope === 'news-paper' ? 'paper news-lead' : scope === 'desk-paper' ? 'paper breakout' : null;
     const [trackers, orders, pending, filledAll] = await Promise.all([
       news ? Promise.resolve([]) : this.db.tradeTracker.findMany({ where: { userId, status: 'OPEN', kind: 'POSITION' }, select: { id: true, symbol: true, exchange: true, token: true } }),
       news
@@ -100,9 +104,9 @@ export class DeskActionsRepository {
         select: { underlying: true, tradeId: true, mode: true },
       }),
     ]);
-    const isNews = (r: { mode?: string | null }) => r.mode === NEWS_PAPER_MODE;
+    const isNews = (r: { mode?: string | null }) => scopeOfMode(r.mode) !== 'desk'; // any paper bucket
     const filledRows = filledAll as Array<{ underlying: string; tradeId: string; mode?: string | null }>;
-    const filled = filledRows.filter((r) => isNews(r) === news);
+    const filled = filledRows.filter((r) => scopeOfMode(r.mode) === scope);
     // desk scope: a paper news-lead trade's paper tracker (if one exists) is not a desk position either.
     const newsTrackers = new Set(news ? [] : filledRows.filter(isNews).map((r) => `${PAPER_TRACKER_PREFIX}${r.tradeId}`));
     const refs = [
@@ -113,12 +117,12 @@ export class DeskActionsRepository {
       const rows = await contractsByTokens(this.db, refs.map((r) => ({ exchange: r.exchange, token: r.token, symbol: r.symbol })));
       refs.forEach((r, i) => add(rows[i]?.name || nameOf(r.symbol), r.what));
     }
-    for (const p of pending as Array<{ decisionId: string; underlying: string }>) add(p.underlying, `pending ${news ? 'paper news-lead' : 'manager'} entry (decision ${p.decisionId})`);
+    for (const p of pending as Array<{ decisionId: string; underlying: string }>) add(p.underlying, `pending ${label ?? 'manager'} entry (decision ${p.decisionId})`);
     const paper = filled as Array<{ underlying: string; tradeId: string }>;
     if (paper.length > 0) {
       const open = (await this.db.trade.findMany({ where: { id: { in: paper.map((p) => p.tradeId) }, status: { in: ['OPEN', 'PARTIALLY_FILLED', 'PENDING'] } }, select: { id: true } })) as Array<{ id: string }>;
       const ids = new Set(open.map((t) => t.id));
-      for (const p of paper) if (ids.has(p.tradeId)) add(p.underlying, `open ${news ? 'paper news-lead' : 'manager paper'} trade ${p.tradeId}`);
+      for (const p of paper) if (ids.has(p.tradeId)) add(p.underlying, `open ${label ?? 'manager paper'} trade ${p.tradeId}`);
     }
     return out;
   }

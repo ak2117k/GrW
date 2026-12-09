@@ -28,6 +28,12 @@ export interface DeskMarket {
   minutesToClose(exchange: string, now: Date): number | null;
 }
 
+/** Optional: volume + option-OI flow at entry time (domain/entry-flow; DeskMarketAdapter). Absent = no flow gate. */
+export const DESK_ENTRY_FLOW = Symbol('DESK_ENTRY_FLOW');
+export interface DeskEntryFlow {
+  flowRead(underlying: string, now: Date): Promise<import('../domain/entry-flow').EntryFlowRead>;
+}
+
 /** Optional: the option's delta from the captured chain / greeks; null = not captured (policy default used). */
 export const DESK_OPTION_DELTA = Symbol('DESK_OPTION_DELTA');
 export interface DeskOptionDelta {

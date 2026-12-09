@@ -38,19 +38,20 @@ function open(over: Partial<OpenDecision> = {}): OpenDecision {
   } as OpenDecision;
 }
 
-function setup(o: { mode?: 'live' | 'shadow' | 'off'; spot?: number; premium?: number; guard?: Partial<GuardState>; entries?: number; busy?: Map<string, string>; minutesToClose?: number | null; health?: boolean; place?: jest.Mock; authority?: boolean; news?: { actsNow: jest.Mock }; planDesk?: Partial<PlanDeskPort>; scoped?: boolean; env?: Record<string, string> } = {}) {
+const scopeOf = (mode: string) => (mode === 'paper-news' ? 'news-paper' : mode === 'paper-desk' ? 'desk-paper' : 'desk');
+function setup(o: { mode?: 'live' | 'shadow' | 'off'; spot?: number; premium?: number; guard?: Partial<GuardState>; entries?: number; busy?: Map<string, string>; minutesToClose?: number | null; health?: boolean; place?: jest.Mock; authority?: boolean; news?: { actsNow: jest.Mock }; planDesk?: Partial<PlanDeskPort>; flow?: { flowRead: jest.Mock } | null; scoped?: boolean; env?: Record<string, string> } = {}) {
   const cfg = cfgOf(o.mode ?? 'live');
   const rows = new Map<string, PendingEntryRow>();
   let seq = 0;
   const store = {
     // scoped: the rows themselves answer, by scope (paper news-lead rows vs every other manager entry), like the repository.
-    entriesToday: jest.fn(async (_u: string, _n: Date, exclude?: string, scope: 'desk' | 'news-paper' = 'desk') =>
-      o.scoped ? [...rows.values()].filter((r) => r.decisionId !== exclude && ['PENDING', 'FILLED'].includes(r.status) && (r.mode === 'paper-news') === (scope === 'news-paper')).length : (o.entries ?? 0),
+    entriesToday: jest.fn(async (_u: string, _n: Date, exclude?: string, scope: string = 'desk') =>
+      o.scoped ? [...rows.values()].filter((r) => r.decisionId !== exclude && ['PENDING', 'FILLED'].includes(r.status) && scopeOf(r.mode) === scope).length : (o.entries ?? 0),
     ),
-    busyUnderlyings: jest.fn(async (_u: string, _n: Date, exclude?: string, scope: 'desk' | 'news-paper' = 'desk') => {
+    busyUnderlyings: jest.fn(async (_u: string, _n: Date, exclude?: string, scope: string = 'desk') => {
       if (!o.scoped) return o.busy ?? new Map<string, string>();
       const m = new Map<string, string>();
-      for (const r of rows.values()) if (r.decisionId !== exclude && ['PENDING', 'FILLED'].includes(r.status) && (r.mode === 'paper-news') === (scope === 'news-paper')) m.set(r.underlying.toUpperCase(), `entry ${r.decisionId}`);
+      for (const r of rows.values()) if (r.decisionId !== exclude && ['PENDING', 'FILLED'].includes(r.status) && scopeOf(r.mode) === scope) m.set(r.underlying.toUpperCase(), `entry ${r.decisionId}`);
       return m;
     }),
     insertPending: jest.fn(async (r: Omit<PendingEntryRow, 'id' | 'createdAt' | 'orderRowId' | 'tradeId'> & { result?: unknown }) => {
@@ -104,7 +105,7 @@ function setup(o: { mode?: 'live' | 'shadow' | 'off'; spot?: number; premium?: n
   const briefs = { write: jest.fn(async () => undefined) };
   const authority = o.authority === undefined ? undefined : { isLive: () => o.authority as boolean };
   const briefPort = o.authority === undefined ? undefined : briefs;
-  const svc = new DeskActionsService(cfg, traderCfg, store as never, market, { place } as never, paper as never, quotes, funds, guard, exits, undefined, moduleRef as never, { ...ENV, ...o.env }, briefPort, authority, o.news, o.planDesk as PlanDeskPort | undefined);
+  const svc = new DeskActionsService(cfg, traderCfg, store as never, market, { place } as never, paper as never, quotes, funds, guard, exits, undefined, moduleRef as never, { ...ENV, ...o.env }, briefPort, authority, o.news, o.planDesk as PlanDeskPort | undefined, o.flow ?? null);
   const ctx = (decisionId = 'dec-1'): ActionContext => ({ runId: 'run-1', decisionId, now: NOW, packet: watchPacket(NOW, cfg.mode), cfg });
   const watch = new PendingEntryWatchService(cfg, store as never, market, svc, exits, briefPort, authority);
   return { svc, store, market, place, paper, guard, exits, moduleRef, rows, ctx, watch, cfg, briefs };
@@ -269,8 +270,8 @@ describe('pending entries', () => {
     expect(t.store.updateDecision).toHaveBeenCalledWith('dec-1', expect.objectContaining({ status: 'REFUSED' }));
   });
 
-  it('BREAKOUT fires at the trigger', async () => {
-    const t = setup({ spot: 26020 });
+  it('BREAKOUT fires at the trigger (DESK_BREAKOUT_LIVE=on: live, as before 12-10)', async () => {
+    const t = setup({ spot: 26020, env: { DESK_BREAKOUT_LIVE: 'on' } });
     await t.svc.execute(open({ entry: { type: 'BREAKOUT', triggerAbove: 26030, validMin: 15 } }), t.ctx());
     t.market.prices.set('NSE:26000', 26035);
     await t.watch.pass(new Date(NOW.getTime() + 5_000));
@@ -725,5 +726,81 @@ describe('DISPATCH_PLAN and plan-owned trades (M1 Task 15)', () => {
     const t = setup({ planDesk: p });
     expect(await t.svc.execute({ action: 'EXIT', trackerId: 'trk-1', ...why } as ManagerDecision, t.ctx())).toMatchObject({ status: 'DONE' });
     expect(p.ownsTracker).not.toHaveBeenCalled();
+  });
+});
+
+describe('12-10 replay rules: breakouts on paper, volume + OI flow gate', () => {
+  const brk = () => open({ entry: { type: 'BREAKOUT', triggerAbove: 26030, validMin: 15 } });
+  const fire = async (t: ReturnType<typeof setup>) => {
+    t.market.prices.set('NSE:26000', 26035);
+    await t.watch.pass(new Date(NOW.getTime() + 5_000));
+  };
+
+  it('a live-desk BREAKOUT waits in the paper bucket and fires a PAPER trade, never a live order', async () => {
+    const t = setup({ spot: 26020 });
+    const r = await t.svc.execute(brk(), t.ctx());
+    expect(r.status).toBe('PENDING');
+    expect(r.detail).toMatch(/breakout entries run on paper/);
+    expect([...t.rows.values()][0].mode).toBe('paper-desk');
+    await fire(t);
+    expect(t.place).not.toHaveBeenCalled();
+    expect(t.paper.open).toHaveBeenCalledTimes(1);
+    const arg = (t.paper.open.mock.calls[0] as any[])[0];
+    expect(arg.brand.tags).toContain('desk-breakout-paper');
+    expect(arg.brand.label).toBe('Desk manager (breakout, paper)');
+    expect([...t.rows.values()][0]).toMatchObject({ status: 'FILLED', tradeId: 'trade-1' });
+  });
+
+  it('a paper breakout uses no live slot: with the live cap full of paper breakouts a live ZONE entry still goes', async () => {
+    const t = setup({ spot: 26020, scoped: true });
+    // Paper breakouts up to the cap (the paper bucket's own one-per-underlying refuses the later NIFTY ones).
+    for (let i = 1; i <= t.cfg.maxEntries; i++) await t.svc.execute(brk(), t.ctx(`b${i}`));
+    expect(await t.store.entriesToday(OWNER, NOW, undefined, 'desk-paper')).toBe(1);
+    expect(await t.store.entriesToday(OWNER, NOW, undefined, 'desk')).toBe(0);
+    const busyNifty = await t.svc.execute(open(), t.ctx('live-1'));
+    expect(busyNifty.status).toBe('DONE');
+    expect(t.place).toHaveBeenCalledTimes(1);
+  });
+
+  it('a ZONE / NOW entry stays live', async () => {
+    const t = setup();
+    const r = await t.svc.execute(open(), t.ctx());
+    expect(r.status).toBe('DONE');
+    expect(t.place).toHaveBeenCalledTimes(1);
+    expect([...t.rows.values()][0].mode).toBe('live');
+  });
+
+  it('shadow desk: unchanged (paper as always, no paper-desk bucket)', async () => {
+    const t = setup({ mode: 'shadow', spot: 26020 });
+    await t.svc.execute(brk(), t.ctx());
+    expect([...t.rows.values()][0].mode).toBe('shadow');
+  });
+
+  it('flow against (volume under average) → live OPEN refused with the numbers, nothing sent', async () => {
+    const flow = { flowRead: jest.fn(async () => ({ volRatio: 0.4, volLine: 'NFO:58875', oi: null })) };
+    const t = setup({ flow });
+    const r = await t.svc.execute(open(), t.ctx());
+    expect(r.status).toBe('REFUSED');
+    expect(r.detail).toMatch(/flow gate: volume below average — last 15m volume 0.40×/);
+    expect(t.place).not.toHaveBeenCalled();
+    expect(flow.flowRead).toHaveBeenCalledWith('NIFTY', NOW);
+  });
+
+  it('flow fine, flow unreadable, or DESK_FLOW_GATE=off → the live OPEN is sent', async () => {
+    const ok = setup({ flow: { flowRead: jest.fn(async () => ({ volRatio: 1.3, oi: null })) } });
+    expect((await ok.svc.execute(open(), ok.ctx())).status).toBe('DONE');
+    const broken = setup({ flow: { flowRead: jest.fn(async () => { throw new Error('db down'); }) } });
+    expect((await broken.svc.execute(open(), broken.ctx())).status).toBe('DONE');
+    const off = setup({ flow: { flowRead: jest.fn(async () => ({ volRatio: 0.1, oi: null })) }, env: { DESK_FLOW_GATE: 'off' } });
+    expect((await off.svc.execute(open(), off.ctx())).status).toBe('DONE');
+  });
+
+  it('a paper breakout is not flow-gated (paper keeps the sample)', async () => {
+    const flow = { flowRead: jest.fn(async () => ({ volRatio: 0.1, oi: null })) };
+    const t = setup({ spot: 26020, flow });
+    await t.svc.execute(brk(), t.ctx());
+    await fire(t);
+    expect(t.paper.open).toHaveBeenCalledTimes(1);
+    expect(flow.flowRead).not.toHaveBeenCalled();
   });
 });

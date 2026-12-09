@@ -1,7 +1,7 @@
 import { istYmd } from '../../mbm/domain/chain-snapshot';
 import { BAR_15M_MS, type Bar15m } from '../../ai-setups/domain/setup-watch';
 import { segmentFor } from '../../signal-trader/domain/contract-resolver';
-import { NEWS_PAPER_MODE, type Proposal } from './desk.types';
+import { DESK_PAPER_MODE, NEWS_PAPER_MODE, type Proposal } from './desk.types';
 
 /**
  * Nightly grade of one desk-manager decision (plan 2026-11-26 Task 6, spec §5.8). Pure.
@@ -49,7 +49,7 @@ export interface DeskGrade {
   /** PAUSE: automatic entries blocked by the pause while it was in force. */
   blocked?: number;
   /** 'paper-news': an OPEN on a paper-kind news lead (news engine) — its own bucket, never in the manager's scorecard. */
-  bucket?: 'paper-news';
+  bucket?: 'paper-news' | 'paper-breakout';
   version: number;
   at: string;
 }
@@ -362,7 +362,8 @@ export function gradeDecision(i: GradeInput): DeskGrade | null {
   switch (gradeKindOf(i.row.action)) {
     case 'OPEN': {
       const g = gradeOpen(i);
-      return g && i.pendingMode === NEWS_PAPER_MODE ? { ...g, bucket: 'paper-news' } : g;
+      if (g && i.pendingMode === NEWS_PAPER_MODE) return { ...g, bucket: 'paper-news' };
+      return g && i.pendingMode === DESK_PAPER_MODE ? { ...g, bucket: 'paper-breakout' } : g;
     }
     case 'EXIT':
       return gradeExit(i);

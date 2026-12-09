@@ -104,12 +104,12 @@ describe('ManagerLlmService.decide', () => {
     const a = make();
     const outA = await a.svc.decide('owner-1', packet);
     expect(a.req().system[0].text).toBe(managerSystemPrompt(a.cfg));
-    expect(outA.promptVersion).toBe('desk-manager-v4');
+    expect(outA.promptVersion).toBe('desk-manager-v6');
     const b = make();
     const withNews = { ...packet, news: { status: 'present', value: { views: [], eventRisk: [] }, source: 'x' } } as unknown as DeskPacket;
     const outB = await b.svc.decide('owner-1', withNews);
     expect(b.req().system[0].text).toBe(managerSystemPrompt(b.cfg, { news: true }));
-    expect(outB.promptVersion).toBe('desk-manager-v5');
+    expect(outB.promptVersion).toBe('desk-manager-v7');
     expect(b.svc.systemPrompt()).toBe(managerSystemPrompt(b.cfg));
   });
 });

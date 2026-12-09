@@ -12,7 +12,7 @@ import { minutesToClose } from '../../trade-sentinel/market-sessions';
 import { isPaperTracker } from '../../trade-sentinel/paper/paper-tracker';
 import type { DeskManagerConfig } from '../desk-manager.config';
 import { authorityLive } from '../domain/authority';
-import { BRIEF_MAX_CHARS, DESK_NEWS, DESK_OPS, type DeskNewsBlock, type DeskNewsPort, type DeskOpsPort } from '../domain/desk.types';
+import { BRIEF_MAX_CHARS, DESK_NEWS, DESK_OPS, DESK_TRADE_CHART, type DeskNewsBlock, type DeskNewsPort, type DeskOpsPort, type DeskTradeChartPort, type PositionChart } from '../domain/desk.types';
 import type { PlanDeskBlock, PlanView } from '../../trade-plans/domain/plan.types';
 import { PLAN_DESK, type PlanDeskPort } from '../../trade-plans/trade-plans.tokens';
 
@@ -173,6 +173,8 @@ export function capPlanBlock(block: PlanDeskBlock | null | undefined): PlanDeskB
  * timed out at 3 s in 30 runs), the block itself a small margin over it.
  */
 const SLOW_BLOCK_MS = DESK_SLOW_BLOCK_MS + 500;
+/** A position's chart read (in-memory zones + cached trend): well inside the positions block's own time box. */
+const CHART_MS = 1_000;
 const INSTRUMENTS_BLOCK_MS = SLOW_BLOCK_MS;
 /** Funds: the RMS read gets the 3 s box, the lot pricing its own 4 s, the block both plus a margin. */
 const LOT_PRICING_MS = 4_000;
@@ -233,6 +235,8 @@ export class DeskStateService {
     @Optional() @Inject(PLAN_DESK) private readonly planDesk?: PlanDeskPort | null,
     // The ops manager's open trading incidents. Absent or disabled, or TRADE_PLANS off ⇒ no `health.incidents` key.
     @Optional() @Inject(DESK_OPS) private readonly ops?: DeskOpsPort | null,
+    // Each position's chart (owner 8 Dec): the zones + 15m/30m/1h/1d trend its trade agent sees. Absent ⇒ no `chart` key.
+    @Optional() @Inject(DESK_TRADE_CHART) private readonly charts?: DeskTradeChartPort | null,
   ) {}
 
   private fundsCfg(): { fundsBufferPct: number; futMarginPct: number } {
@@ -471,7 +475,12 @@ export class DeskStateService {
     if (rows.length === 0) return [];
     const ids = rows.map((r) => r.trackerId);
     const openIds = rows.map((r) => r.openDecisionId).filter((x): x is string => !!x);
-    const [sentinel, levelRows, briefs] = await Promise.all([this.repo.latestSentinel(ids), this.repo.managerLevelRows(ids, openIds), this.briefsOf(ids)]);
+    const [sentinel, levelRows, briefs, charts] = await Promise.all([
+      this.repo.latestSentinel(ids),
+      this.repo.managerLevelRows(ids, openIds),
+      this.briefsOf(ids),
+      this.chartsOf(rows, userId, now),
+    ]);
     return rows.map((r) => {
       const s = sentinel.get(r.trackerId);
       const mine = levelRows.filter((d) => d.trackerId === r.trackerId || (r.openDecisionId != null && d.id === r.openDecisionId));
@@ -492,8 +501,40 @@ export class DeskStateService {
         managerStop: lv.stop,
         managerTargets: lv.targets,
         ...(briefs?.has(r.trackerId) ? { brief: briefs.get(r.trackerId) ?? null, hasBrief: briefs.get(r.trackerId) != null } : {}),
+        ...(charts ? { chart: charts.get(r.trackerId) ?? null } : {}),
       };
     });
+  }
+
+  /**
+   * One open position's chart, for the supreme confirm call (owner 8 Dec). undefined = the chart port is not wired;
+   * null = no such open position or nothing known. At most CHART_MS for the chart itself.
+   */
+  async chartOf(userId: string, trackerId: string, now: Date): Promise<PositionChart | null | undefined> {
+    const port = this.charts;
+    if (!port) return undefined;
+    const r = (await this.repo.openPositions(userId, now)).find((x) => x.trackerId === trackerId);
+    if (!r) return null;
+    const c = await timedValue(() => port.chartFor(r, userId, now), CHART_MS);
+    return c.ok ? c.value : null;
+  }
+
+  /** tracker → its chart; null when the chart port is not wired (the positions carry no `chart` key). 1 s per position. */
+  private async chartsOf(
+    rows: Array<{ trackerId: string; symbol: string; exchange: string; underlying: string | null; qty: number }>,
+    userId: string,
+    now: Date,
+  ): Promise<Map<string, PositionChart | null> | null> {
+    const port = this.charts;
+    if (!port) return null;
+    const out = new Map<string, PositionChart | null>();
+    await Promise.all(
+      rows.map(async (r) => {
+        const c = await timedValue(() => port.chartFor(r, userId, now), CHART_MS);
+        out.set(r.trackerId, c.ok ? c.value : null);
+      }),
+    );
+    return out;
   }
 
   /**

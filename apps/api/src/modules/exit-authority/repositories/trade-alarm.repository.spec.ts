@@ -48,7 +48,7 @@ describe('TradeAlarmRepository.latestAgentVerdict — only the sentinel judge an
       { ...base, id: 'vodd', createdAt: at(40), promptVersion: 'vertex-something' },
     ]);
     const repo = new TradeAlarmRepository(prisma as unknown as PrismaService);
-    await expect(repo.latestAgentVerdict('trk1', at(10))).resolves.toEqual({ id: 'agent', verdict: 'EXIT_NOW', createdAt: at(20) });
+    await expect(repo.latestAgentVerdict('trk1', at(10))).resolves.toMatchObject({ id: 'agent', verdict: 'EXIT_NOW', createdAt: at(20) });
     await expect(repo.latestAgentVerdict('trk1', at(25))).resolves.toBeNull();
   });
 
@@ -59,9 +59,9 @@ describe('TradeAlarmRepository.latestAgentVerdict — only the sentinel judge an
       { ...base, id: 'drill-hold', createdAt: at(40), promptVersion: 'v12/t2', reason: '[advisory: authority drill] holding' },
     ]);
     const repo = new TradeAlarmRepository(prisma as unknown as PrismaService);
-    await expect(repo.latestAgentVerdict('trk1', at(10))).resolves.toEqual({ id: 'real-look', verdict: 'HOLD', createdAt: at(20) });
+    await expect(repo.latestAgentVerdict('trk1', at(10))).resolves.toEqual({ id: 'real-look', verdict: 'HOLD', createdAt: at(20), reason: 'thesis intact' });
     await expect(repo.latestAgentVerdict('trk1', at(25))).resolves.toBeNull();
-    await expect(repo.latestAgentVerdict('trk1', at(25), { includeDrill: true })).resolves.toEqual({ id: 'drill-hold', verdict: 'HOLD', createdAt: at(40) });
+    await expect(repo.latestAgentVerdict('trk1', at(25), { includeDrill: true })).resolves.toMatchObject({ id: 'drill-hold', verdict: 'HOLD', createdAt: at(40) });
   });
 });
 

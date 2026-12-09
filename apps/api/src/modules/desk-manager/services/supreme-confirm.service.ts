@@ -7,7 +7,7 @@ import type { ConfirmRequest, ConfirmResult, SupremeConfirmPort } from '../../ex
 import type { TransportRequest } from '../../ai-gateway/transport.types';
 import { DESK_MANAGER_CONFIG, type DeskManagerConfig } from '../desk-manager.config';
 import { CONFIRM_PROMPT_VERSION, confirmSystemPrompt, confirmUserMessage, parseConfirmReply, type ConfirmReply } from '../domain/confirm-prompt';
-import type { MemoryView } from '../domain/desk.types';
+import type { MemoryView, PositionChart } from '../domain/desk.types';
 import { DeskStateService } from './desk-state.service';
 import { ManagerLlmService } from './manager-llm.service';
 
@@ -20,7 +20,7 @@ export const SUPREME_CONFIRM_ACTION = 'CONFIRM';
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 type Llm = Pick<ManagerLlmService, 'send'>;
-type Memory = Pick<DeskStateService, 'memory'>;
+type Memory = Pick<DeskStateService, 'memory'> & Partial<Pick<DeskStateService, 'chartOf'>>;
 
 /**
  * THE SUPREME CONFIRM (trade agent exit authority, spec §4.3 / §4.4). A trade agent's EXIT / BOOK on a live trade
@@ -47,13 +47,13 @@ export class SupremeConfirmService implements SupremeConfirmPort {
     let reply: ConfirmReply;
     let raw: string | null = null;
     try {
-      const memory = await this.memory(req.userId);
+      const [memory, chart] = await Promise.all([this.memory(req.userId), this.chart(req)]);
       const request: TransportRequest = {
         model: this.cfg.model,
         max_tokens: CONFIRM_MAX_TOKENS,
         output_config: { effort: 'medium' },
         system: [{ type: 'text', text: (this.system ??= confirmSystemPrompt(this.cfg)), cache_control: { type: 'ephemeral' } }],
-        messages: [{ role: 'user', content: confirmUserMessage(req, memory) }],
+        messages: [{ role: 'user', content: confirmUserMessage(req, memory, chart) }],
         cli: { effort: 'medium' },
       };
       raw = await this.llm.send(req.userId, request, CONFIRM_TIMEOUT_MS);
@@ -78,6 +78,17 @@ export class SupremeConfirmService implements SupremeConfirmPort {
       return await this.state.memory(userId, new Date());
     } catch (err) {
       this.logger.warn(`[supreme-confirm] memory unavailable: ${errText(err)}`);
+      return null;
+    }
+  }
+
+  /** The trade's chart (owner 8 Dec); undefined when the desk cannot give one (no key in the facts). Never throws. */
+  private async chart(req: ConfirmRequest): Promise<PositionChart | null | undefined> {
+    if (!this.state.chartOf) return undefined;
+    try {
+      return await this.state.chartOf(req.userId, req.trackerId, new Date());
+    } catch (err) {
+      this.logger.warn(`[supreme-confirm] chart unavailable: ${errText(err)}`);
       return null;
     }
   }

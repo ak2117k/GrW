@@ -31,7 +31,7 @@ export interface ManagerLlmReply {
   text: string;
   ms: number;
   model: string;
-  /** The system prompt version sent: desk-manager-v4 without the NEWS section, v5 with it (final fix M3). */
+  /** The system prompt version sent: desk-manager-v6 without the NEWS section, v7 with it (final fix M3). */
   promptVersion?: string;
 }
 

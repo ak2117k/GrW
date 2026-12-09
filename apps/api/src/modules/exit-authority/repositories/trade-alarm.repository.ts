@@ -17,6 +17,8 @@ export interface AgentVerdictRef {
   id: string;
   verdict: string;
   createdAt: Date;
+  /** The agent's own reason for the verdict (owner 8 Dec: the supreme confirm reads it). */
+  reason?: string | null;
 }
 
 /** Newest sentinel-judge-prefixed rows read per lookup (the regex then picks the first agent stamp). */
@@ -132,7 +134,7 @@ export class TradeAlarmRepository {
     // Authority drill (domain/drill.ts): a drill look's row (its reason carries the drill tag, whatever the verdict)
     // never answers a REAL alarm — only the drill alarm itself (`includeDrill`).
     const r = rows.find((x) => isAgentVerdictStamp(x.promptVersion) && (opts.includeDrill === true || !isDrillReason(x.reason)));
-    return r ? { id: r.id, verdict: r.verdict, createdAt: r.createdAt } : null;
+    return r ? { id: r.id, verdict: r.verdict, createdAt: r.createdAt, reason: r.reason ?? null } : null;
   }
 
   /**

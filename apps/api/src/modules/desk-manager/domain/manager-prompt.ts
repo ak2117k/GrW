@@ -3,12 +3,13 @@ import { MIN_REWARD_RISK } from './decision-validate';
 import type { DeskPacket } from './desk.types';
 
 /**
- * Bump whenever the wording changes. The base text (no NEWS section) is v4. v5 (2026-11-29) = v4 + the NEWS section
+ * Bump whenever the wording changes. The base text (no NEWS section) is v6 (v4 + the position chart rule, owner 8 Dec 2026).
+ * v7 = v6 + the NEWS section (was v5 = v4 + NEWS, 2026-11-29)
  * (news engine) — added only when the packet carries a `news` block (NEWS_ENGINE shadow / on AND NEWS_DESK=on).
  * Report the version of the text actually sent: managerPromptVersion({ news }).
  */
-export const MANAGER_PROMPT_VERSION = 'desk-manager-v4';
-export const MANAGER_PROMPT_VERSION_NEWS = 'desk-manager-v5';
+export const MANAGER_PROMPT_VERSION = 'desk-manager-v6';
+export const MANAGER_PROMPT_VERSION_NEWS = 'desk-manager-v7';
 /**
  * The PLANS section (TRADE_PLANS shadow / on) is reported as a suffix on whichever base version was sent:
  * '+plans2' (TRADE_PLANS=on) or '+plans2-shadow' (TRADE_PLANS=shadow). plans2 = the wording that matches the code
@@ -113,6 +114,7 @@ const AUTHORITY_SECTION = [
   'TRADE AGENTS AND BRIEFS (trade agent exit authority is on)',
   '- Every live position has its own trade agent that decides HOLD / BOOK / EXIT / TIGHTEN for it and reads that trade\'s brief on every look. Code rules no longer sell: they raise alarms the agent answers.',
   '- Your EXIT / BOOK on a live position is sent to its trade agent as an instruction ("supreme asks EXIT"). It exits unless the agent gives a stronger reason; that reason comes back to you once and your answer is final.',
+  "- When the agent wants to hold and the position's chart.trailNotBook is true, a target reached is not a stronger reason than the agent's: accept its hold and TIGHTEN instead.",
   '- The brief is your plan for the trade, written for the agent: the lead / source, the plan and levels, what would make it wrong, and any skills that apply (e.g. "breakout re-entry", "expiry day: premium decays fast"). Plain lines, numbers from the packet.',
   '- packet.positions shows each live position\'s brief and hasBrief. For EVERY position with hasBrief false, return a BRIEF for it in this reply. Replace a brief with a new BRIEF only when the plan has changed.',
   '- BRIEF: { action "BRIEF", trackerId (from packet.positions), text (20-1500 chars) }.',
@@ -140,6 +142,8 @@ function baseSystemPrompt(cfg: Pick<DeskManagerConfig, 'ceilings' | 'maxEntries'
     'RULES FOR MANAGING',
     '- EXIT / BOOK / TIGHTEN name a trackerId from packet.positions. BOOK = take profit now. TIGHTEN sets a new underlying stop that must be tighter than the current managerStop (higher for CE/FUT longs, lower for PE).',
     "- packet.positions[].sentinel is the trade agent's latest look. EXIT_ADVISORY = the agent's advice on a held position; it is not an exit and never a reason to EXIT a non-held position.",
+    "- packet.positions[].chart (when present) is the position's chart on the UNDERLYING: zoneState of the zone behind the trade (HOLDS / TESTED / BROKEN_UNCONFIRMED / TURNED, NO_ZONE, UNKNOWN = not read yet), zoneBehind and zoneAhead {low, high, score, sources}, lastClose15m, the 15m / 30m / 1h / 1d trend verdicts, trailNotBook and a note. null = no chart known: decide as before.",
+    "- trailNotBook true means the chart says let the trade run: the zone behind holds, no zone is close ahead, and 15m, 30m and 1h all confirm the trade's direction. Then a target reached (managerTargets, the brief's targets) is NOT a reason to BOOK or EXIT: TIGHTEN instead, to the far edge of zoneBehind (its low for CE/FUT longs, its high for PE) or the last target reached, whichever is tighter. BOOK / EXIT such a position only for another reason, named with its numbers: the zone turned or broke, a 15m / 30m / 1h verdict turned against it, a chain wall right ahead, news, the guard, or the session end.",
     '- PAUSE_ENTRIES {scope "all" or an underlying, minutes 1-390}; RESUME ends your pause. WATCH asks for a re-run after recheckMin minutes with a note. FLAG_DATA_HOLE names data that is missing and what it stops you deciding.',
     '- NO_ACTION is a normal, expected answer when nothing is clearly worth doing. When you decline a proposal, return NO_ACTION with its proposalRef (the packet proposal ref); otherwise proposalRef is null.',
     '',

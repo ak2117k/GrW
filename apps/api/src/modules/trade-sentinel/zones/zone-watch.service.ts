@@ -102,6 +102,8 @@ export class ZoneWatchService {
   /** Running broker backfill per symbol, and when the last one started. */
   private readonly backfills = new Map<string, Promise<void>>();
   private readonly backfilledAt = new Map<string, number>();
+  /** Each trade's last zone view, for the desk manager (owner 8 Dec): it sees the same zones the trade's agent sees. */
+  private readonly lastViews = new Map<string, { at: number; view: ZoneView }>();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -132,7 +134,9 @@ export class ZoneWatchService {
         this.loading.set(key, p);
       }
       const inProfit = Number.isFinite(tick.entryPrice) && tick.entryPrice > 0 && (tick.side === 'SHORT' ? tick.ltp < tick.entryPrice : tick.ltp > tick.entryPrice);
-      return m ? this.evaluate(entry, m, price, exposureOf(entry.symbol, tick.side) === 'BULLISH', paper, now, tick.ltp, inProfit) : null;
+      const v = m ? this.evaluate(entry, m, price, exposureOf(entry.symbol, tick.side) === 'BULLISH', paper, now, tick.ltp, inProfit) : null;
+      if (v) this.remember(entry.trackerId, v, now);
+      return v;
     } catch (e) {
       this.logger.warn(`[zones] ${entry.symbol}: ${e instanceof Error ? e.message : String(e)}`);
       return null;
@@ -191,6 +195,18 @@ export class ZoneWatchService {
   /** The wake owed to the trade's agent; stays owed until `delivered`. */
   fireFor(trackerId: string): TripwireFire | null {
     return this.memory.get(trackerId)?.pending ?? null;
+  }
+
+  /** The trade's last zone view if it is at most `maxAgeMs` old (the sentinel checks every 30 s). Never throws, never loads. */
+  latest(trackerId: string, now: Date, maxAgeMs = 3 * 60_000): ZoneView | null {
+    const r = this.lastViews.get(trackerId);
+    return r && now.getTime() - r.at <= maxAgeMs ? r.view : null;
+  }
+
+  private remember(trackerId: string, view: ZoneView, now: Date): void {
+    this.lastViews.set(trackerId, { at: now.getTime(), view });
+    if (this.lastViews.size <= 300) return;
+    for (const [k, r] of this.lastViews) if (now.getTime() - r.at > 60 * 60_000) this.lastViews.delete(k);
   }
 
   delivered(trackerId: string): void {

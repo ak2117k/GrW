@@ -35,6 +35,16 @@ describe('ZoneWatchService', () => {
     expect(alert).not.toHaveBeenCalled();
   });
 
+  it('latest (desk manager, owner 8 Dec): the last view check returned, for 3 min; never another trade', () => {
+    const { svc, pass } = setup('live1');
+    const v = pass(0, 105, 105)!;
+    const seen = new Date(T0 + BAR + 60_000);
+    expect(svc.latest('live1', seen)).toEqual(v);
+    expect(svc.latest('live1', new Date(seen.getTime() + 3 * 60_000))).toEqual(v);
+    expect(svc.latest('live1', new Date(seen.getTime() + 3 * 60_000 + 1))).toBeNull();
+    expect(svc.latest('other', seen)).toBeNull();
+  });
+
   it('a close beyond the zone without OI leaving is not a turn', () => {
     const { svc, pass } = setup('paper:1');
     pass(0, 105, 105);

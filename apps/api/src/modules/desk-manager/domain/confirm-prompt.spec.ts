@@ -1,6 +1,6 @@
 import type { AlarmRow, ConfirmRequest } from '../../exit-authority/exit-authority.tokens';
 import { parseDeskManagerConfig } from '../desk-manager.config';
-import { confirmSystemPrompt, confirmUserMessage, parseConfirmReply } from './confirm-prompt';
+import { CONFIRM_PROMPT_VERSION, confirmSystemPrompt, confirmUserMessage, parseConfirmReply } from './confirm-prompt';
 
 const alarm = {
   id: 'a1', userId: 'owner', trackerId: 't1', symbol: 'BSE30DEC253900CE', rule: 'HARD_LOSS', urgency: 'urgent', reason: 'net -2100 past the 2000 limit',
@@ -61,5 +61,15 @@ describe('confirm prompt', () => {
     const m = confirmUserMessage(req({ agentDisagrees: true, agentReason: 'still above VWAP' }), null);
     expect(m).toMatch(/DISAGREED with your own request to EXIT/);
     expect(m).toMatch(/your answer is final/);
+  });
+
+  it('owner 8 Dec: the chart goes in the facts when given; no chart key when not wired; the system prompt has the trail rule', () => {
+    const chart = { zoneState: 'HOLDS', zoneBehind: { low: 84500, high: 84600, score: 6, sources: ['price'] }, zoneAhead: null, lastClose15m: 84950, trend: { '15m': 'BULLISH_CONFIRMED', '30m': 'BULLISH_CONFIRMED', '1h': 'BULLISH_CONFIRMED', '1d': 'MIXED' }, trailNotBook: true, note: 'n' } as const;
+    const facts = (m: string) => JSON.parse(m.slice(m.indexOf('{')));
+    expect(facts(confirmUserMessage(req(), null, chart)).chart).toMatchObject({ trailNotBook: true, zoneBehind: { low: 84500 } });
+    expect(facts(confirmUserMessage(req(), null, null)).chart).toBeNull();
+    expect('chart' in facts(confirmUserMessage(req(), null))).toBe(false);
+    expect(confirmSystemPrompt({ ceilings: {} } as never)).toMatch(/trailNotBook is true and the exit rests only on a target reached/);
+    expect(CONFIRM_PROMPT_VERSION).toBe('supreme-confirm-v2');
   });
 });

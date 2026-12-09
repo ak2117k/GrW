@@ -69,6 +69,33 @@ export interface PositionView {
    */
   brief?: string | null;
   hasBrief?: boolean;
+  /**
+   * The position's chart (owner 8 Dec): the zones its trade agent watches and the 15m/30m/1h/1d trend reads, plus
+   * `trailNotBook`. Absent when the chart port is not wired (packet unchanged); null when nothing is known yet.
+   */
+  chart?: PositionChart | null;
+}
+
+export interface ChartZone {
+  low: number;
+  high: number;
+  score: number;
+  sources: string[];
+}
+
+export type ChartTrend = 'BULLISH_CONFIRMED' | 'BEARISH_CONFIRMED' | 'BULLISH_WEAKENING' | 'BEARISH_WEAKENING' | 'MIXED' | 'UNAVAILABLE';
+
+export interface PositionChart {
+  /** HOLDS | TESTED | BROKEN_UNCONFIRMED | TURNED of the zone behind the trade; NO_ZONE; UNKNOWN = no zone read yet. */
+  zoneState: string;
+  zoneBehind: ChartZone | null;
+  zoneAhead: ChartZone | null;
+  /** Underlying's last closed 15m close the zone read used. */
+  lastClose15m: number | null;
+  trend: { '15m': ChartTrend; '30m': ChartTrend; '1h': ChartTrend; '1d': ChartTrend };
+  /** True: the chart says let it run (trail, do not book at a target). See positionChart. */
+  trailNotBook: boolean;
+  note: string;
 }
 
 export interface RecentExit {
@@ -257,6 +284,13 @@ export interface DeskNewsPort {
   actsNow(viewId: string): Promise<DeskNewsAct>;
 }
 export const DESK_NEWS = Symbol('DESK_NEWS');
+
+/** Each live position's chart (zones + 15m/30m/1h/1d trend) from the trade sentinel's own in-memory reads (owner 8 Dec). */
+export const DESK_TRADE_CHART = Symbol('DESK_TRADE_CHART');
+export interface DeskTradeChartPort {
+  /** Never throws. Null = nothing known yet. */
+  chartFor(p: { trackerId: string; symbol: string; exchange: string; underlying: string | null; qty: number }, userId: string, now: Date): Promise<PositionChart | null>;
+}
 
 /** The paper brand of an OPEN on a news lead whose kind is in `paper` (news engine; its own ledger). */
 export const NEWS_LEAD_STRATEGY = 'NEWS_LEAD';

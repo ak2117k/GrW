@@ -332,6 +332,29 @@ describe('DeskStateService.build', () => {
     expect(a.ageMin).toBe(20);
   });
 
+  it('owner 8 Dec: each position carries its chart when the chart port is wired; a slow or failing read is null; unwired: no chart key', async () => {
+    const repo = repoMock({ openPositions: jest.fn(async () => [pos(1), pos(2), pos(3)]) });
+    const guard = { state: jest.fn(async () => guardState) };
+    const chart = { zoneState: 'HOLDS', zoneBehind: null, zoneAhead: null, lastClose15m: 100, trend: { '15m': 'MIXED', '30m': 'MIXED', '1h': 'MIXED', '1d': 'MIXED' }, trailNotBook: false, note: 'n' } as const;
+    const charts = {
+      chartFor: jest.fn(async (p: { trackerId: string }) => {
+        if (p.trackerId === 'trk2') throw new Error('boom');
+        if (p.trackerId === 'trk3') return new Promise<never>(() => undefined); // never answers
+        return chart;
+      }),
+    };
+    const svc = new DeskStateService(repo as never, guard, market(), undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, charts as never);
+    const [a, b, c] = (await svc.build('owner', NOW, cfg)).positions.value ?? [];
+    expect(a.chart).toEqual(chart);
+    expect(b.chart).toBeNull();
+    expect(c.chart).toBeNull();
+    expect(await svc.chartOf('owner', 'trk1', NOW)).toEqual(chart);
+    expect(await svc.chartOf('owner', 'nope', NOW)).toBeNull();
+    const off = new DeskStateService(repo as never, guard, market(), undefined);
+    for (const p of (await off.build('owner', NOW, cfg)).positions.value ?? []) expect('chart' in p).toBe(false);
+    expect(await off.chartOf('owner', 'trk1', NOW)).toBeUndefined();
+  });
+
   it('authority live: live positions carry brief / hasBrief (paper none); off: no brief fields at all', async () => {
     const repo = repoMock({ openPositions: jest.fn(async () => [pos(1), pos(2), pos(3, { trackerId: 'paper:tr3', paper: true })]) });
     const briefs = { briefFor: jest.fn(async (id: string) => (id === 'trk1' ? 'Plan: hold for 1100 above 1000.' : null)), write: jest.fn() };

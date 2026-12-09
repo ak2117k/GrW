@@ -38,7 +38,7 @@ class FakeDb {
     const v = this.verdicts
       .filter((x) => x.trackerId === trackerId && x.createdAt.getTime() > since.getTime())
       .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0];
-    return v ? { id: v.id, verdict: v.verdict, createdAt: v.createdAt } : null;
+    return v ? { id: v.id, verdict: v.verdict, createdAt: v.createdAt, reason: v.reason ?? null } : null;
   }
   // EscalationRepository subset
   async findForRunner(): Promise<AlarmRow[]> {
@@ -662,6 +662,26 @@ describe('EscalationRunner.pass', () => {
         expect(db.alarms[0].payload?.roundTrip).toBe(true);
       },
     );
+
+    it('owner 8 Dec: the confirm reads the agent own reason, and the owner is told when the supreme overrules its hold', async () => {
+      const { db, ownerExit, supreme, telegram, runner } = setup({ confirm: 'CONFIRM' });
+      db.alarms.push(supremeAlarm());
+      db.verdicts.push({ id: 'v1', verdict: 'HOLD', createdAt: at(20_000), trackerId: 'trk1', reason: 'zone 84500-84600 holds, 30m and 1h bullish, nothing ahead: trail' });
+      await runner.pass(at(30_000));
+      expect(supreme.confirm.mock.calls[0][0].agentReason).toMatch(/its reason: zone 84500-84600 holds, 30m and 1h bullish/);
+      expect(ownerExit.exitAsOwner).toHaveBeenCalledTimes(1);
+      const sent = telegram.sendMessage.mock.calls.map((c: unknown[]) => String(c[0]));
+      expect(sent.some((t: string) => /^Desk manager overruled the trade agent on .+: the agent wanted to HOLD \(zone 84500-84600 holds/.test(t))).toBe(true);
+    });
+
+    it('owner 8 Dec: no overrule message when the supreme accepts the hold', async () => {
+      const { db, supreme, telegram, runner } = setup({ confirm: 'OVERRIDE_HOLD' });
+      db.alarms.push(supremeAlarm());
+      db.verdicts.push({ id: 'v1', verdict: 'HOLD', createdAt: at(20_000), trackerId: 'trk1', reason: 'trail' });
+      await runner.pass(at(30_000));
+      expect(supreme.confirm).toHaveBeenCalledTimes(1);
+      expect(telegram.sendMessage.mock.calls.map((c: unknown[]) => String(c[0])).some((t: string) => /overruled/.test(t))).toBe(false);
+    });
 
     it('agent EXIT_ARMED → confirm OVERRIDE_HOLD → no exit; the call is never repeated', async () => {
       const { db, ownerExit, supreme, runner, make } = setup({ confirm: 'OVERRIDE_HOLD' });

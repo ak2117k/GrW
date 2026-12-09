@@ -489,13 +489,17 @@ export class EscalationRunner {
     // and the next pass exits; only OVERRIDE_HOLD clears it.
     const reason = `SUPREME_EXIT (final): ${a.reason}`;
     await this.markRoundTrip(a, { agent: verdict.verdict, exitPending: true, exitReason: reason });
-    const result = await this.confirmOnce(a, verdict);
+    const agentWhy = await this.agentReasonOf(a, verdict);
+    const result = await this.confirmOnce(a, verdict, agentWhy);
     this.log.warn(`${LOG} SUPREME_EXIT ${a.symbol}: agent ${verdict.verdict} → supreme ${result.decision} (${result.reason})`);
     if (result.decision === 'OVERRIDE_HOLD') {
       await this.markRoundTrip(a, { supreme: result.decision, exitPending: false });
       return;
     }
     await this.markRoundTrip(a, { supreme: result.decision });
+    // Owner 8 Dec: tell the owner every time the supreme's exit goes ahead over the agent's hold, with both reasons.
+    const why = result.decision === 'CONFIRM' ? `desk manager: ${result.reason}` : `the confirm call gave ${result.decision} (${result.reason}), so the exit stands`;
+    await this.send(`Desk manager overruled the trade agent on ${a.symbol}: the agent wanted to ${verdict.verdict}${agentWhy ? ` (${agentWhy.slice(0, 300)})` : ''}; exiting now. Why: ${why.slice(0, 400)}`);
     await this.supremeExitNow(a, reason, now);
   }
 
@@ -536,7 +540,17 @@ export class EscalationRunner {
     await this.supremeExitNow(a, reason, now);
   }
 
-  private async confirmOnce(a: AlarmRow, verdict: { id: string; verdict: string }): Promise<ConfirmResult> {
+  /** The agent's own reason for `verdict` (owner 8 Dec: the confirm used to see only "the agent answered HOLD"). Never throws. */
+  private async agentReasonOf(a: AlarmRow, verdict: { id: string }): Promise<string | null> {
+    try {
+      const v = await this.alarmRepo.latestAgentVerdict(a.trackerId, a.raisedAt);
+      return v && v.id === verdict.id && typeof v.reason === 'string' && v.reason.trim() ? v.reason.trim().slice(0, 800) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async confirmOnce(a: AlarmRow, verdict: { id: string; verdict: string }, agentWhy: string | null = null): Promise<ConfirmResult> {
     if (!this.supreme) return { decision: 'ERROR', reason: 'SUPREME_CONFIRM not bound: the supreme exit stands', latencyMs: 0 };
     let brief: string | null = null;
     try {
@@ -550,7 +564,7 @@ export class EscalationRunner {
         trackerId: a.trackerId,
         symbol: a.symbol,
         agentDecision: 'EXIT',
-        agentReason: `the trade agent answered ${verdict.verdict} (verdict ${verdict.id}) to the supreme's exit request`,
+        agentReason: `the trade agent answered ${verdict.verdict} (verdict ${verdict.id}) to the supreme's exit request${agentWhy ? `; its reason: ${agentWhy}` : ''}`,
         alarm: a,
         brief,
         packetSummary: `Supreme asked EXIT: ${a.reason}. The trade agent disagrees (${verdict.verdict}). Confirm the exit or hold.`,

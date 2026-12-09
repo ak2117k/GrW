@@ -45,11 +45,11 @@ describe('manager system prompt (audit 2026-11-27 packet blocks)', () => {
   });
 
   it('final fix M3: the version reports the text actually sent — v4 without the NEWS section, v5 with it', () => {
-    expect(MANAGER_PROMPT_VERSION).toBe('desk-manager-v4');
-    expect(MANAGER_PROMPT_VERSION_NEWS).toBe('desk-manager-v5');
-    expect(managerPromptVersion()).toBe('desk-manager-v4');
-    expect(managerPromptVersion({ news: false })).toBe('desk-manager-v4');
-    expect(managerPromptVersion({ news: true })).toBe('desk-manager-v5');
+    expect(MANAGER_PROMPT_VERSION).toBe('desk-manager-v6');
+    expect(MANAGER_PROMPT_VERSION_NEWS).toBe('desk-manager-v7');
+    expect(managerPromptVersion()).toBe('desk-manager-v6');
+    expect(managerPromptVersion({ news: false })).toBe('desk-manager-v6');
+    expect(managerPromptVersion({ news: true })).toBe('desk-manager-v7');
   });
 
   it('fix 8: a position-screenshot view is context only (maybe a client or closed; never a lead, level, proposalRef or OPEN evidence)', () => {
@@ -63,13 +63,13 @@ describe('manager system prompt (audit 2026-11-27 packet blocks)', () => {
 describe('manager system prompt v5: news (news engine, plan Task 7)', () => {
   const sha = (s: string) => createHash('sha256').update(s).digest('hex');
   // The v4 text as it ran on prod before the news engine (captured 2026-11-29 from 71dbbee8 + this cfg).
-  const V4_SHA = '5fda94ddfaede036aec12ac61c89074d387a55950d616177dabf0e443cb4b91f';
-  const V4_AUTHORITY_SHA = 'de20aa412db259af03f6dd81206ebab7a72fb7563f8dedc69521ae05e2d93825';
+  const V6_SHA = '719515de2aafe3953cec1dd6f173c52c1a3985e5115488b49123c59c9e363b03';
+  const V6_AUTHORITY_SHA = '832cfe4c68284241c9415b072b6f094f4026f5263003388296070729a5966ebe';
 
   it('NEWS_ENGINE off (no news option): byte-identical to v4, with and without authority', () => {
-    expect(sha(managerSystemPrompt(cfg))).toBe(V4_SHA);
-    expect(sha(managerSystemPrompt(cfg, { news: false }))).toBe(V4_SHA);
-    expect(sha(managerSystemPrompt(cfg, { authority: true }))).toBe(V4_AUTHORITY_SHA);
+    expect(sha(managerSystemPrompt(cfg))).toBe(V6_SHA);
+    expect(sha(managerSystemPrompt(cfg, { news: false }))).toBe(V6_SHA);
+    expect(sha(managerSystemPrompt(cfg, { authority: true }))).toBe(V6_AUTHORITY_SHA);
     expect(managerSystemPrompt(cfg)).not.toMatch(/packet\.news|news lead/i);
   });
 
@@ -112,16 +112,16 @@ describe('manager system prompt v5: news (news engine, plan Task 7)', () => {
 
 describe('manager system prompt: plans (Supreme M1, Task 10)', () => {
   const sha = (s: string) => createHash('sha256').update(s).digest('hex');
-  const V4_SHA = '5fda94ddfaede036aec12ac61c89074d387a55950d616177dabf0e443cb4b91f';
-  const V4_AUTHORITY_SHA = 'de20aa412db259af03f6dd81206ebab7a72fb7563f8dedc69521ae05e2d93825';
+  const V6_SHA = '719515de2aafe3953cec1dd6f173c52c1a3985e5115488b49123c59c9e363b03';
+  const V6_AUTHORITY_SHA = '832cfe4c68284241c9415b072b6f094f4026f5263003388296070729a5966ebe';
 
   it('managerSystemPrompt(cfg, {authority, news}) is byte-identical to before (plans absent or false)', () => {
-    expect(sha(managerSystemPrompt(cfg, { plans: false }))).toBe(V4_SHA);
-    expect(sha(managerSystemPrompt(cfg, { authority: true, plans: false }))).toBe(V4_AUTHORITY_SHA);
+    expect(sha(managerSystemPrompt(cfg, { plans: false }))).toBe(V6_SHA);
+    expect(sha(managerSystemPrompt(cfg, { authority: true, plans: false }))).toBe(V6_AUTHORITY_SHA);
     expect(managerSystemPrompt(cfg, { authority: true, news: true, plans: false })).toBe(managerSystemPrompt(cfg, { authority: true, news: true }));
     expect(managerSystemPrompt(cfg)).not.toMatch(/DISPATCH_PLAN|packet\.plans/);
     expect(managerSystemPrompt(cfg, { authority: true, news: true })).not.toMatch(/DISPATCH_PLAN|packet\.plans/);
-    expect(managerPromptVersion({ news: true, plans: false })).toBe('desk-manager-v5');
+    expect(managerPromptVersion({ news: true, plans: false })).toBe('desk-manager-v7');
   });
 
   it("with plans 'on' the prompt mentions DISPATCH_PLAN, the plans block, reports and LIVE-plan ownership", () => {
@@ -162,10 +162,10 @@ describe('manager system prompt: plans (Supreme M1, Task 10)', () => {
   });
 
   it('the version reports the plans section and its mode', () => {
-    expect(MANAGER_PROMPT_VERSION_PLANS).toBe('desk-manager-v4+plans2');
+    expect(MANAGER_PROMPT_VERSION_PLANS).toBe('desk-manager-v6+plans2');
     expect(managerPromptVersion({ plans: 'on' })).toBe(MANAGER_PROMPT_VERSION_PLANS);
     expect(managerPromptVersion({ plans: true })).toBe(MANAGER_PROMPT_VERSION_PLANS);
     expect(managerPromptVersion({ news: true, plans: 'on' })).toBe(`${MANAGER_PROMPT_VERSION_NEWS}+plans2`);
-    expect(managerPromptVersion({ plans: 'shadow' })).toBe('desk-manager-v4+plans2-shadow');
+    expect(managerPromptVersion({ plans: 'shadow' })).toBe('desk-manager-v6+plans2-shadow');
   });
 });

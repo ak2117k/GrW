@@ -19,7 +19,8 @@ import { DeskMarketAdapter } from './adapters/desk-market.adapter';
 import { DeskManagerController } from './controllers/desk-manager.controller';
 import { DESK_MANAGER_CONFIG, type DeskManagerConfig } from './desk-manager.config';
 import { DeskGuardModule } from './desk-guard.module';
-import { DESK_ACTIONS, DESK_NEWS, DESK_WAKE } from './domain/desk.types';
+import { DESK_ACTIONS, DESK_NEWS, DESK_TRADE_CHART, DESK_WAKE } from './domain/desk.types';
+import { DeskTradeChartAdapter } from './adapters/desk-trade-chart.adapter';
 import { DeskActionsRepository } from './repositories/desk-actions.repository';
 import { DeskManagerRepository } from './repositories/desk-manager.repository';
 import { DeskStateRepository } from './repositories/desk-state.repository';
@@ -83,6 +84,9 @@ import { DESK_WAKE as TARGET_WATCH_WAKE, TargetWatchService } from './services/t
     { provide: DESK_STATUS, useFactory: (ref: ModuleRef) => DeskStatusAdapter.fromModuleRef(ref), inject: [ModuleRef] },
     // The news block + news leads (DeskStateRepository, DeskStateService) and act/fire-time acts (DeskActionsService).
     { provide: DESK_NEWS, useExisting: NewsDeskProvider },
+    // Each position's zones + 15m/30m/1h/1d trend (owner 8 Dec): the trade sentinel's own in-memory reads.
+    DeskTradeChartAdapter,
+    { provide: DESK_TRADE_CHART, useExisting: DeskTradeChartAdapter },
     // The manager (Task 4).
     DeskManagerRepository,
     ManagerLlmService,

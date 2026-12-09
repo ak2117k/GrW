@@ -7,6 +7,7 @@ import { HistoricalPriority } from '../../market-data/services/angel-one-adapter
 import type { CandleSource } from './candle-source';
 import { TIMEFRAMES } from '@td/shared/constants';
 import { SESSION_LOOKBACK_DAYS, mostRecentSessionBars } from './session-window';
+import { inVenueSession } from '../../exit-discipline/session-bars';
 
 // Use the literal injection token string instead of importing
 // BROKER_ADAPTER_TOKEN from market-feed.service — that import creates
@@ -213,6 +214,13 @@ export class LevelBookService {
     if (!this.rollSession(book, tick.timestamp)) return; // a late tick from an older session
 
     book.spot = tick.ltp;
+    book.lastTickAt = tick.timestamp;
+    book.roundNumbers = this.computeRoundNumbers(book.symbol, tick.ltp);
+    // Day high / low / VWAP come from session ticks only. NSE's pre-open (09:00-09:08) prints indicative prices that
+    // were never traded: 9 Dec its 25,707.3 became NIFTY's "day low" (real low 25,840), the desk manager's target, and
+    // a losing put. The 24 Nov fix filtered stored-candle reads; this live tick path was never covered.
+    const t = tick.timestamp instanceof Date ? tick.timestamp.getTime() : NaN;
+    if (Number.isFinite(t) && !inVenueSession(t, book.exchange)) return;
     if (book.todayHigh === 0 || tick.ltp > book.todayHigh) book.todayHigh = tick.ltp;
     if (book.todayLow === 0 || tick.ltp < book.todayLow) book.todayLow = tick.ltp;
 
@@ -221,9 +229,6 @@ export class LevelBookService {
       book.cumV += tick.volume;
       book.vwap = book.cumPV / book.cumV;
     }
-
-    book.lastTickAt = tick.timestamp;
-    book.roundNumbers = this.computeRoundNumbers(book.symbol, tick.ltp);
   }
 
   /** `at` = when the opening-range bar starts; with it, a range from a newer session replaces an older locked one. */

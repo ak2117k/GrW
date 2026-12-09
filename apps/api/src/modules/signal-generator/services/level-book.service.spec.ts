@@ -59,6 +59,8 @@ describe('LevelBookService', () => {
   });
 
   describe('updateFromTick', () => {
+    // 10:00 IST, inside the NSE session (ticks outside it no longer move the day high / low).
+    const inSession = () => new Date('2026-04-27T04:30:00Z');
     beforeEach(() => {
       service.seedSession({
         token: '99926000', symbol: 'NIFTY', exchange: 'NSE',
@@ -67,27 +69,51 @@ describe('LevelBookService', () => {
     });
 
     it('rolls VWAP across multiple ticks (volume-weighted)', () => {
-      service.updateFromTick({ token: '99926000', ltp: 24100, volume: 100, timestamp: new Date() });
-      service.updateFromTick({ token: '99926000', ltp: 24150, volume: 100, timestamp: new Date() });
+      service.updateFromTick({ token: '99926000', ltp: 24100, volume: 100, timestamp: inSession() });
+      service.updateFromTick({ token: '99926000', ltp: 24150, volume: 100, timestamp: inSession() });
       const lb = service.getLevels('99926000')!;
       // (24100*100 + 24150*100) / 200 = 24125
       expect(lb.vwap).toBeCloseTo(24125, 1);
     });
 
     it('updates spot, todayHigh, todayLow', () => {
-      service.updateFromTick({ token: '99926000', ltp: 24050, volume: 50, timestamp: new Date() });
-      service.updateFromTick({ token: '99926000', ltp: 24200, volume: 50, timestamp: new Date() });
-      service.updateFromTick({ token: '99926000', ltp: 23990, volume: 50, timestamp: new Date() });
+      service.updateFromTick({ token: '99926000', ltp: 24050, volume: 50, timestamp: inSession() });
+      service.updateFromTick({ token: '99926000', ltp: 24200, volume: 50, timestamp: inSession() });
+      service.updateFromTick({ token: '99926000', ltp: 23990, volume: 50, timestamp: inSession() });
       const lb = service.getLevels('99926000')!;
       expect(lb.spot).toBe(23990);
       expect(lb.todayHigh).toBe(24200);
       expect(lb.todayLow).toBe(23990);
     });
 
+    it('9 Dec: NSE pre-open ticks (09:00-09:08) never set the day low / high / VWAP; session ticks do', () => {
+      const at = (hm: string) => new Date(`2026-12-09T${hm}:00+05:30`);
+      service.updateFromTick({ token: '99926000', ltp: 25707.3, volume: 0, timestamp: at('09:00') });
+      service.updateFromTick({ token: '99926000', ltp: 26000.5, volume: 10, timestamp: at('09:07') });
+      let lb = service.getLevels('99926000')!;
+      expect(lb.spot).toBe(26000.5);
+      expect([lb.todayLow, lb.todayHigh, lb.vwap]).toEqual([0, 0, 0]);
+      service.updateFromTick({ token: '99926000', ltp: 25913.3, volume: 0, timestamp: at('09:15') });
+      service.updateFromTick({ token: '99926000', ltp: 25840.2, volume: 0, timestamp: at('13:50') });
+      service.updateFromTick({ token: '99926000', ltp: 26041.85, volume: 0, timestamp: at('09:50') });
+      lb = service.getLevels('99926000')!;
+      expect(lb.todayLow).toBe(25840.2);
+      expect(lb.todayHigh).toBe(26041.85);
+      // after the 15:30 close too
+      service.updateFromTick({ token: '99926000', ltp: 25600, volume: 0, timestamp: at('15:45') });
+      expect(service.getLevels('99926000')!.todayLow).toBe(25840.2);
+    });
+
+    it('MCX ticks from 09:00 count (its session opens at 09:00)', () => {
+      service.seedSession({ token: '488', symbol: 'CRUDEOILM', exchange: 'MCX', recentDailyCandles: [candle('2026-12-08', 7600, 7700, 7580, 7650)] });
+      service.updateFromTick({ token: '488', ltp: 7595, volume: 0, timestamp: new Date('2026-12-09T09:02:00+05:30') });
+      expect(service.getLevels('488')!.todayLow).toBe(7595);
+    });
+
     it('ignores ticks for tokens not yet seeded', () => {
       // No throw, no side effects
       expect(() =>
-        service.updateFromTick({ token: 'unknown', ltp: 100, volume: 1, timestamp: new Date() }),
+        service.updateFromTick({ token: 'unknown', ltp: 100, volume: 1, timestamp: inSession() }),
       ).not.toThrow();
       expect(service.getLevels('unknown')).toBeNull();
     });

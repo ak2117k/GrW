@@ -270,8 +270,8 @@ describe('pending entries', () => {
     expect(t.store.updateDecision).toHaveBeenCalledWith('dec-1', expect.objectContaining({ status: 'REFUSED' }));
   });
 
-  it('BREAKOUT fires at the trigger (DESK_BREAKOUT_LIVE=on: live, as before 12-10)', async () => {
-    const t = setup({ spot: 26020, env: { DESK_BREAKOUT_LIVE: 'on' } });
+  it('BREAKOUT fires at the trigger, LIVE by default (owner 12-10)', async () => {
+    const t = setup({ spot: 26020 });
     await t.svc.execute(open({ entry: { type: 'BREAKOUT', triggerAbove: 26030, validMin: 15 } }), t.ctx());
     t.market.prices.set('NSE:26000', 26035);
     await t.watch.pass(new Date(NOW.getTime() + 5_000));
@@ -729,15 +729,16 @@ describe('DISPATCH_PLAN and plan-owned trades (M1 Task 15)', () => {
   });
 });
 
-describe('12-10 replay rules: breakouts on paper, volume + OI flow gate', () => {
+describe('12-10 replay rules: breakouts on paper only with DESK_BREAKOUT_PAPER=on, volume + OI flow gate', () => {
+  const P = { DESK_BREAKOUT_PAPER: 'on' };
   const brk = () => open({ entry: { type: 'BREAKOUT', triggerAbove: 26030, validMin: 15 } });
   const fire = async (t: ReturnType<typeof setup>) => {
     t.market.prices.set('NSE:26000', 26035);
     await t.watch.pass(new Date(NOW.getTime() + 5_000));
   };
 
-  it('a live-desk BREAKOUT waits in the paper bucket and fires a PAPER trade, never a live order', async () => {
-    const t = setup({ spot: 26020 });
+  it('DESK_BREAKOUT_PAPER=on: a live-desk BREAKOUT waits in the paper bucket and fires a PAPER trade, never a live order', async () => {
+    const t = setup({ spot: 26020, env: P });
     const r = await t.svc.execute(brk(), t.ctx());
     expect(r.status).toBe('PENDING');
     expect(r.detail).toMatch(/breakout entries run on paper/);
@@ -752,7 +753,7 @@ describe('12-10 replay rules: breakouts on paper, volume + OI flow gate', () => 
   });
 
   it('a paper breakout uses no live slot: with the live cap full of paper breakouts a live ZONE entry still goes', async () => {
-    const t = setup({ spot: 26020, scoped: true });
+    const t = setup({ spot: 26020, scoped: true, env: P });
     // Paper breakouts up to the cap (the paper bucket's own one-per-underlying refuses the later NIFTY ones).
     for (let i = 1; i <= t.cfg.maxEntries; i++) await t.svc.execute(brk(), t.ctx(`b${i}`));
     expect(await t.store.entriesToday(OWNER, NOW, undefined, 'desk-paper')).toBe(1);
@@ -771,7 +772,7 @@ describe('12-10 replay rules: breakouts on paper, volume + OI flow gate', () => 
   });
 
   it('shadow desk: unchanged (paper as always, no paper-desk bucket)', async () => {
-    const t = setup({ mode: 'shadow', spot: 26020 });
+    const t = setup({ mode: 'shadow', spot: 26020, env: P });
     await t.svc.execute(brk(), t.ctx());
     expect([...t.rows.values()][0].mode).toBe('shadow');
   });
@@ -795,9 +796,14 @@ describe('12-10 replay rules: breakouts on paper, volume + OI flow gate', () => 
     expect((await off.svc.execute(open(), off.ctx())).status).toBe('DONE');
   });
 
-  it('a paper breakout is not flow-gated (paper keeps the sample)', async () => {
+  it('a live breakout (default) IS flow-gated; a paper one is not', async () => {
+    const gated = setup({ spot: 26020, flow: { flowRead: jest.fn(async () => ({ volRatio: 0.1, oi: null })) } });
+    await gated.svc.execute(brk(), gated.ctx());
+    await fire(gated);
+    expect(gated.place).not.toHaveBeenCalled();
+    expect([...gated.rows.values()][0].status).toBe('REFUSED');
     const flow = { flowRead: jest.fn(async () => ({ volRatio: 0.1, oi: null })) };
-    const t = setup({ spot: 26020, flow });
+    const t = setup({ spot: 26020, flow, env: P });
     await t.svc.execute(brk(), t.ctx());
     await fire(t);
     expect(t.paper.open).toHaveBeenCalledTimes(1);

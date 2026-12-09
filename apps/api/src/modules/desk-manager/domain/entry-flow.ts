@@ -2,7 +2,8 @@
  * Desk-manager entry rules from the 10 Dec 2026 replay of all 87 desk OPEN setups (27 Nov – 9 Dec, outcome in R on
  * the underlying's real 1m bars; 54 would have entered):
  *   - BREAKOUT entries ("buy if it breaks X"): 31 trades, 32% win, −9.1R. ZONE pullbacks: 20 trades, 55% win, +3.5R.
- *     → a live BREAKOUT runs on PAPER (its own bucket, never a live slot). DESK_BREAKOUT_LIVE=on restores live.
+ *     → DESK_BREAKOUT_PAPER=on runs a live BREAKOUT on PAPER (its own bucket, never a live slot). Default off: the
+ *       owner kept breakouts live (12-10); the flow gate checks them like any live entry.
  *   - Volume of the last closed 15m bar under its 20-bar average, or near-ATM option OI added against the side:
  *     the 23 such entries lost −7.0R; the 31 others made +1.1R. → a live entry with either is refused, numbers kept.
  *     DESK_FLOW_GATE=off turns the check off. Missing data never blocks (as in the replay).

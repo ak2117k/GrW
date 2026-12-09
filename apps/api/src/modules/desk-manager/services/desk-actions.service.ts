@@ -375,9 +375,12 @@ export class DeskActionsService implements DeskActionsPort {
     return this.actAndSettle(id, d, ctx.decisionId, mode, ctx.cfg, ctx.now, lead, deskPaper);
   }
 
-  /** A live-desk BREAKOUT runs on paper (12-10 replay: breakouts −9.1R, zone pullbacks +3.5R). DESK_BREAKOUT_LIVE=on restores live. */
+  /**
+   * DESK_BREAKOUT_PAPER=on sends a live-desk BREAKOUT to paper (12-10 replay: breakouts −9.1R, zone pullbacks +3.5R).
+   * Default OFF: the owner kept breakouts live (12-10); the flow gate below still checks every live entry.
+   */
   private breakoutToPaper(d: OpenDecision, mode: DeskMode): boolean {
-    return mode === 'live' && d.entry?.type === 'BREAKOUT' && String(this.env.DESK_BREAKOUT_LIVE ?? '').trim().toLowerCase() !== 'on';
+    return mode === 'live' && d.entry?.type === 'BREAKOUT' && String(this.env.DESK_BREAKOUT_PAPER ?? '').trim().toLowerCase() === 'on';
   }
 
   /** The flow gate's refusal for a live OPEN (null = sent). Off / not wired / no answer in 4 s ⇒ null (never blocks on missing data). */

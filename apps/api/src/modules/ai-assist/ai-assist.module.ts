@@ -11,6 +11,7 @@ import { AdvisorMemoryRepository } from './advisor-memory';
 import { AssistContextService } from './assist-context.service';
 import { AssistLlmService } from './assist-llm.service';
 import { NewsInsightProcessor } from './news-insight.processor';
+import { NseMcpClient } from './nse/nse-mcp.client';
 
 /**
  * User-facing Claude calls (News "Ask Claude to analyze", AI Trading Advisor).
@@ -22,7 +23,7 @@ import { NewsInsightProcessor } from './news-insight.processor';
  */
 @Module({
   imports: [PrismaModule, AiGatewayModule, InsightsModule, TradeSentinelModule, NightReportModule, MarketDataModule],
-  providers: [AssistLlmService, AssistContextService, NewsInsightProcessor, AdvisorChatService, AdvisorMemoryRepository, AdvisorResearchService],
+  providers: [AssistLlmService, AssistContextService, NewsInsightProcessor, AdvisorChatService, AdvisorMemoryRepository, AdvisorResearchService, NseMcpClient],
   exports: [AdvisorChatService, AssistLlmService],
 })
 export class AiAssistModule {}

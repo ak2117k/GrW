@@ -7,6 +7,7 @@ import { AssistLlmService, type AssistPrincipal } from './assist-llm.service';
 import { ASSIST_BUSY_MESSAGE, AssistBusyError } from './assist-slot';
 import { renderResearch } from './research/research-data';
 import { AdvisorResearchService } from './research/research.service';
+import { NseMcpClient } from './nse/nse-mcp.client';
 
 /** Same shape as `AIAdvisorService`'s `AIResponse`, so the web chat is unchanged. */
 export interface AdvisorChatAnswer {
@@ -37,6 +38,8 @@ export class AdvisorChatService {
     private readonly memory: AdvisorMemoryRepository,
     @Optional() private readonly nightReport?: NightReportSummaryService,
     @Optional() private readonly research?: AdvisorResearchService,
+    // NSE's public MCP servers (owner 9 Dec): market / index / sector / stock questions get NSE data. Research only.
+    @Optional() private readonly nse?: NseMcpClient,
   ) {}
 
   /** "New chat": forget the user's advisor conversation. */
@@ -56,11 +59,12 @@ export class AdvisorChatService {
     if (blocked) return blocked;
     if (!user || !this.llm.allowed(user)) return null;
     try {
-      const [ctx, history, night, research] = await Promise.all([
+      const [ctx, history, night, research, nse] = await Promise.all([
         this.context.forUser(user.userId),
         this.memory.recent(user.userId),
         this.nightReport ? this.nightReport.summaryFor(user.userId) : Promise.resolve(null),
         this.researchFor(question, user.userId),
+        this.nseFor(question),
       ]);
       const reply = await this.llm.complete(
         'assist.advisor',
@@ -69,6 +73,7 @@ export class AdvisorChatService {
           nightReport: night,
           history: history.length ? renderAdvisorHistory(history) : null,
           research,
+          nse,
         }),
         { userId: user.userId },
       );
@@ -85,6 +90,18 @@ export class AdvisorChatService {
         return { answer: ASSIST_BUSY_MESSAGE, confidence: 0, relatedInsights: [], suggestedActions: [], source: 'busy' };
       }
       this.logger.warn(`advisor Claude call failed, falling back: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    }
+  }
+
+  /** NSE data for a market / index / sector / stock question (null otherwise). Never throws. */
+  private async nseFor(question: string): Promise<string | null> {
+    if (!this.nse) return null;
+    try {
+      const intent = this.research ? await this.research.intentOf(question) : null;
+      return await this.nse.forQuestion(question, intent?.symbol ?? null);
+    } catch (err) {
+      this.logger.warn(`[nse-mcp] ${err instanceof Error ? err.message : String(err)}`);
       return null;
     }
   }

@@ -43,6 +43,8 @@ describe('ZoneWatchService', () => {
     expect(svc.latest('live1', new Date(seen.getTime() + 3 * 60_000))).toEqual(v);
     expect(svc.latest('live1', new Date(seen.getTime() + 3 * 60_000 + 1))).toBeNull();
     expect(svc.latest('other', seen)).toBeNull();
+    expect(svc.lastBar('live1', seen)).toEqual({ low: 105, high: 105 });
+    expect(svc.lastBar('live1', new Date(seen.getTime() + 3 * 60_000 + 1))).toBeNull();
   });
 
   it('a close beyond the zone without OI leaving is not a turn', () => {

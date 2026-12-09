@@ -335,7 +335,7 @@ describe('DeskStateService.build', () => {
   it('owner 8 Dec: each position carries its chart when the chart port is wired; a slow or failing read is null; unwired: no chart key', async () => {
     const repo = repoMock({ openPositions: jest.fn(async () => [pos(1), pos(2), pos(3)]) });
     const guard = { state: jest.fn(async () => guardState) };
-    const chart = { zoneState: 'HOLDS', zoneBehind: null, zoneAhead: null, lastClose15m: 100, trend: { '15m': 'MIXED', '30m': 'MIXED', '1h': 'MIXED', '1d': 'MIXED' }, trailNotBook: false, note: 'n' } as const;
+    const chart = { zoneState: 'HOLDS', zoneBehind: null, zoneAhead: null, lastClose15m: 100, trend: { '15m': 'MIXED', '30m': 'MIXED', '1h': 'MIXED', '1d': 'MIXED' }, trailNotBook: false, trailStop: null, note: 'n' } as const;
     const charts = {
       chartFor: jest.fn(async (p: { trackerId: string }) => {
         if (p.trackerId === 'trk2') throw new Error('boom');

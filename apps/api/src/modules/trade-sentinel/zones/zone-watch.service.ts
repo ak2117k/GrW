@@ -103,7 +103,7 @@ export class ZoneWatchService {
   private readonly backfills = new Map<string, Promise<void>>();
   private readonly backfilledAt = new Map<string, number>();
   /** Each trade's last zone view, for the desk manager (owner 8 Dec): it sees the same zones the trade's agent sees. */
-  private readonly lastViews = new Map<string, { at: number; view: ZoneView }>();
+  private readonly lastViews = new Map<string, { at: number; view: ZoneView; bar: { low: number; high: number } | null }>();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -135,7 +135,7 @@ export class ZoneWatchService {
       }
       const inProfit = Number.isFinite(tick.entryPrice) && tick.entryPrice > 0 && (tick.side === 'SHORT' ? tick.ltp < tick.entryPrice : tick.ltp > tick.entryPrice);
       const v = m ? this.evaluate(entry, m, price, exposureOf(entry.symbol, tick.side) === 'BULLISH', paper, now, tick.ltp, inProfit) : null;
-      if (v) this.remember(entry.trackerId, v, now);
+      if (v && m) this.remember(entry.trackerId, v, now, m.bars[m.bars.length - 1] ?? null);
       return v;
     } catch (e) {
       this.logger.warn(`[zones] ${entry.symbol}: ${e instanceof Error ? e.message : String(e)}`);
@@ -203,8 +203,14 @@ export class ZoneWatchService {
     return r && now.getTime() - r.at <= maxAgeMs ? r.view : null;
   }
 
-  private remember(trackerId: string, view: ZoneView, now: Date): void {
-    this.lastViews.set(trackerId, { at: now.getTime(), view });
+  /** The underlying's last closed 15m bar the trade's last view used (same freshness as `latest`): the 15m-low trail. */
+  lastBar(trackerId: string, now: Date, maxAgeMs = 3 * 60_000): { low: number; high: number } | null {
+    const r = this.lastViews.get(trackerId);
+    return r && now.getTime() - r.at <= maxAgeMs ? r.bar : null;
+  }
+
+  private remember(trackerId: string, view: ZoneView, now: Date, bar: { low: number; high: number } | null): void {
+    this.lastViews.set(trackerId, { at: now.getTime(), view, bar: bar ? { low: bar.low, high: bar.high } : null });
     if (this.lastViews.size <= 300) return;
     for (const [k, r] of this.lastViews) if (now.getTime() - r.at > 60 * 60_000) this.lastViews.delete(k);
   }

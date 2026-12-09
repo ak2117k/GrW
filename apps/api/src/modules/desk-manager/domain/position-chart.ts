@@ -4,7 +4,8 @@
  * On 8 Dec the manager booked SENSEX 84700CE at its first target (₹664.95) while the trade agent, which sees the
  * zones and every timeframe, wanted to hold; the option then ran to ₹817.8. The manager saw neither the zones nor the
  * 30m/1h trend. This gives it both, plus one flag: `trailNotBook` — the chart says let it run, so a target reached is a
- * reason to tighten the stop, not to book.
+ * reason to tighten the stop, not to book. The trail (owner 9 Dec): the stop under each closed 15m bar's low (above its high
+ * for a bearish trade), never loosened. On the 8 Dec SENSEX replay it exits ~85,095 at 11:45 vs the 84,990 booking.
  */
 import type { MultiTimeframeView, TimeframeResult } from '../../trade-sentinel/services/multi-timeframe';
 import type { ZoneView } from '../../trade-sentinel/zones/zone-watch.service';
@@ -31,7 +32,12 @@ function dailyAtr(mtf: MultiTimeframeView | null): number | null {
 }
 
 /** Null when neither zones nor trend reads are known (nothing to show). */
-export function positionChart(zone: ZoneView | null, mtf: MultiTimeframeView | null, bullish: boolean): PositionChart | null {
+export function positionChart(
+  zone: ZoneView | null,
+  mtf: MultiTimeframeView | null,
+  bullish: boolean,
+  lastBar: { low: number; high: number } | null = null,
+): PositionChart | null {
   if (!zone && !mtf) return null;
   const trend = {} as PositionChart['trend'];
   for (const tf of TFS) trend[tf] = trendOf(mtf?.timeframes?.[tf]);
@@ -52,8 +58,10 @@ export function positionChart(zone: ZoneView | null, mtf: MultiTimeframeView | n
   if (against.length) no.push(`${against.map((tf) => `${tf} ${trend[tf]}`).join(', ')} (not ${want})`);
 
   const trailNotBook = no.length === 0;
+  const edge = lastBar ? (bullish ? lastBar.low : lastBar.high) : null;
+  const trailStop = trailNotBook && edge !== null && Number.isFinite(edge) && edge > 0 ? edge : null;
   const note = trailNotBook
-    ? `Let it run: zone behind ${zone?.state}, ${zone?.ahead ? 'zone ahead is far' : 'no zone ahead'}, 15m/30m/1h all ${want}. At a target, tighten the stop; do not book for the target alone.`
+    ? `Let it run: zone behind ${zone?.state}, ${zone?.ahead ? 'zone ahead is far' : 'no zone ahead'}, 15m/30m/1h all ${want}. At a target, do not book for the target alone: trail the stop to the last closed 15m bar's ${bullish ? 'low' : 'high'}${trailStop !== null ? ` (${trailStop})` : ''}.`
     : `Normal target rules: ${no.join('; ')}.`;
   return {
     zoneState: zone ? zone.state : 'UNKNOWN',
@@ -62,6 +70,7 @@ export function positionChart(zone: ZoneView | null, mtf: MultiTimeframeView | n
     lastClose15m: close,
     trend,
     trailNotBook,
+    trailStop,
     note,
   };
 }

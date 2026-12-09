@@ -63,8 +63,8 @@ describe('manager system prompt (audit 2026-11-27 packet blocks)', () => {
 describe('manager system prompt v5: news (news engine, plan Task 7)', () => {
   const sha = (s: string) => createHash('sha256').update(s).digest('hex');
   // The v4 text as it ran on prod before the news engine (captured 2026-11-29 from 71dbbee8 + this cfg).
-  const V6_SHA = '719515de2aafe3953cec1dd6f173c52c1a3985e5115488b49123c59c9e363b03';
-  const V6_AUTHORITY_SHA = '832cfe4c68284241c9415b072b6f094f4026f5263003388296070729a5966ebe';
+  const V6_SHA = 'ec050aaa94a6f5bd88d79454d0402a259fb65321c3122440a777e485ad82da27';
+  const V6_AUTHORITY_SHA = '5b54f7910aea2d07e812d4edebb2ace5a5060663f6c16cc6467cb71cdfce64d9';
 
   it('NEWS_ENGINE off (no news option): byte-identical to v4, with and without authority', () => {
     expect(sha(managerSystemPrompt(cfg))).toBe(V6_SHA);
@@ -112,8 +112,8 @@ describe('manager system prompt v5: news (news engine, plan Task 7)', () => {
 
 describe('manager system prompt: plans (Supreme M1, Task 10)', () => {
   const sha = (s: string) => createHash('sha256').update(s).digest('hex');
-  const V6_SHA = '719515de2aafe3953cec1dd6f173c52c1a3985e5115488b49123c59c9e363b03';
-  const V6_AUTHORITY_SHA = '832cfe4c68284241c9415b072b6f094f4026f5263003388296070729a5966ebe';
+  const V6_SHA = 'ec050aaa94a6f5bd88d79454d0402a259fb65321c3122440a777e485ad82da27';
+  const V6_AUTHORITY_SHA = '5b54f7910aea2d07e812d4edebb2ace5a5060663f6c16cc6467cb71cdfce64d9';
 
   it('managerSystemPrompt(cfg, {authority, news}) is byte-identical to before (plans absent or false)', () => {
     expect(sha(managerSystemPrompt(cfg, { plans: false }))).toBe(V6_SHA);

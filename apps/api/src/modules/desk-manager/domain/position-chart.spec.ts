@@ -81,9 +81,20 @@ describe('positionChart', () => {
 
   it('replay, SENSEX 84700CE 8 Dec 10:22 (prod packet): trail, do not book', () => {
     const z = zone({ state: 'HOLDS', behind: { lo: 84439.14, hi: 84551.74, score: 12, sources: ['price', 'OI'] }, ahead: null, lastClose15m: 84751.07 });
-    const c = positionChart(z, mtf({ '15m': 'BULLISH_CONFIRMED', '30m': 'BULLISH_CONFIRMED', '1h': 'BULLISH_CONFIRMED', '1d': null }, 1122.06), true)!;
+    // The last closed 15m bar at 10:22 was 10:00-10:15 (prod candles_1m): low 84648.03, high 84751.07.
+    const c = positionChart(z, mtf({ '15m': 'BULLISH_CONFIRMED', '30m': 'BULLISH_CONFIRMED', '1h': 'BULLISH_CONFIRMED', '1d': null }, 1122.06), true, { low: 84648.03, high: 84751.07 })!;
     expect(c.trailNotBook).toBe(true);
+    expect(c.trailStop).toBe(84648.03);
+    expect(c.note).toMatch(/trail the stop to the last closed 15m bar's low \(84648.03\)/);
     expect(c.trend['1d']).toBe('UNAVAILABLE');
+  });
+
+  it('trailStop (owner 9 Dec): the last closed 15m low for a long, high for a bearish trade; null when not trailing or no bar', () => {
+    const bear = { '15m': 'BEARISH_CONFIRMED', '30m': 'BEARISH_CONFIRMED', '1h': 'BEARISH_CONFIRMED' } as const;
+    expect(positionChart(zone(), mtf(allBull), true, { low: 84900, high: 85000 })!.trailStop).toBe(84900);
+    expect(positionChart(zone(), mtf(bear), false, { low: 84900, high: 85000 })!.trailStop).toBe(85000);
+    expect(positionChart(zone(), mtf(allBull), true)!.trailStop).toBeNull();
+    expect(positionChart(zone({ state: 'TURNED' }), mtf(allBull), true, { low: 84900, high: 85000 })!.trailStop).toBeNull();
   });
 
   it('nothing known → null', () => {

@@ -29,7 +29,7 @@ export class DeskTradeChartAdapter implements DeskTradeChartPort {
       const u = p.underlying?.trim().toUpperCase();
       // Same cache key the sentinel and the zone watch use: SYMBOL with MCX or NSE.
       const mtf = u && this.charts ? await this.charts.read(u, p.exchange === 'MCX' ? 'MCX' : 'NSE', userId).catch(() => null) : null;
-      return positionChart(zone, mtf, bullishExposure(p.symbol, p.qty));
+      return positionChart(zone, mtf, bullishExposure(p.symbol, p.qty), this.zones?.lastBar(p.trackerId, now) ?? null);
     } catch (e) {
       this.logger.warn(`[desk-chart] ${p.symbol}: ${e instanceof Error ? e.message : String(e)}`);
       return null;

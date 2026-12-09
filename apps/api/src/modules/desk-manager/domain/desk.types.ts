@@ -95,6 +95,8 @@ export interface PositionChart {
   trend: { '15m': ChartTrend; '30m': ChartTrend; '1h': ChartTrend; '1d': ChartTrend };
   /** True: the chart says let it run (trail, do not book at a target). See positionChart. */
   trailNotBook: boolean;
+  /** With trailNotBook: the underlying stop to trail to = the last closed 15m bar's low (CE/FUT longs) or high (PE); else null. */
+  trailStop: number | null;
   note: string;
 }
 

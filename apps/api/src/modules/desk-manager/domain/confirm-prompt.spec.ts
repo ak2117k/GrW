@@ -64,7 +64,7 @@ describe('confirm prompt', () => {
   });
 
   it('owner 8 Dec: the chart goes in the facts when given; no chart key when not wired; the system prompt has the trail rule', () => {
-    const chart = { zoneState: 'HOLDS', zoneBehind: { low: 84500, high: 84600, score: 6, sources: ['price'] }, zoneAhead: null, lastClose15m: 84950, trend: { '15m': 'BULLISH_CONFIRMED', '30m': 'BULLISH_CONFIRMED', '1h': 'BULLISH_CONFIRMED', '1d': 'MIXED' }, trailNotBook: true, note: 'n' } as const;
+    const chart = { zoneState: 'HOLDS', zoneBehind: { low: 84500, high: 84600, score: 6, sources: ['price'] }, zoneAhead: null, lastClose15m: 84950, trend: { '15m': 'BULLISH_CONFIRMED', '30m': 'BULLISH_CONFIRMED', '1h': 'BULLISH_CONFIRMED', '1d': 'MIXED' }, trailNotBook: true, trailStop: 84640.5, note: 'n' } as const;
     const facts = (m: string) => JSON.parse(m.slice(m.indexOf('{')));
     expect(facts(confirmUserMessage(req(), null, chart)).chart).toMatchObject({ trailNotBook: true, zoneBehind: { low: 84500 } });
     expect(facts(confirmUserMessage(req(), null, null)).chart).toBeNull();

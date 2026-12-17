@@ -98,3 +98,6 @@ apps/api/data/
 
 # Self-review fix queue, pulled from prod at session start (scripts/ops/pull-fix-queue.sh)
 docs/self-review/fix-queue.md
+
+# Raw NSE daily files for scripts/swing-plan-replay.ts (293 MB)
+research/anand-swing/days/

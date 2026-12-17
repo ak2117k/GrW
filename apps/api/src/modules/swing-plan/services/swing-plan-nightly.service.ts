@@ -44,8 +44,9 @@ export class SwingPlanNightlyService {
     const processed: string[] = [];
     if (!swingPlanOn(this.env) || this.running) return { processed };
     this.running = true;
+    let last: string | null = null;
     try {
-      let last = await this.repo.lastDay();
+      last = await this.repo.lastDay();
       if (last === null) {
         this.log.warn('[swing-plan] no starting data loaded (scripts/swing-plan-seed.ts); nothing to do');
         return { processed };
@@ -66,10 +67,10 @@ export class SwingPlanNightlyService {
         processed.push(d);
         last = d;
       }
-      await this.warnIfMissing(last, now);
       return { processed };
     } finally {
       this.running = false;
+      if (last !== null) await this.warnIfMissing(last, now);
     }
   }
 

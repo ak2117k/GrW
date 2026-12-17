@@ -38,6 +38,10 @@ export class SwingPlanRepository {
     return { last, today: today.map(toSignal), skipped: skipped.map(toSignal), trades: trades.map(toTrade) };
   }
 
+  openTrades(): Promise<SwingTrade[]> {
+    return new PrismaStore(this.prisma).openTrades();
+  }
+
   async report(day: string): Promise<EveningReport> {
     const version = PLAN_VERSION;
     const [row, signals, sold, open] = await Promise.all([

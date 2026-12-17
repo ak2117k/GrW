@@ -119,6 +119,12 @@ describe('SwingPlanNightlyService', () => {
     await job.run(at('2026-12-14T23:00'));
     expect(sent).toEqual(['SWING PLAN (PAPER) - NSE has no price file for 14 Dec 2026 yet. The app will try again at 07:30.']);
   });
+  it('also warns when the download fails', async () => {
+    const { job, nse, sent } = setup({});
+    nse.dayFile = async () => { throw new Error('NSE refused'); };
+    await expect(job.run(at('2026-12-14T23:00'))).rejects.toThrow('NSE refused');
+    expect(sent).toHaveLength(1);
+  });
   it('does not warn on a holiday', async () => {
     const { job, sent } = setup({}, '20261224');
     await job.run(at('2026-12-25T23:00'));

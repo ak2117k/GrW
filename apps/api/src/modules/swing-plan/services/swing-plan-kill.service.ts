@@ -10,11 +10,12 @@ export class SwingPlanKillService {
     private readonly prices: SwingPricesService,
   ) {}
 
-  squareOffAll(now = new Date()): Promise<{ attempted: number; closed: number; skipped: number }> {
+  async squareOffAll(now = new Date()): Promise<{ attempted: number; closed: number; skipped: number }> {
     const exitDay = new Date(now.getTime() + 5.5 * 3600_000).toISOString().slice(0, 10).replace(/-/g, '');
+    // Prices first: a slow broker must not hold the database transaction open.
+    const quotes = await this.prices.quotes((await this.repo.openTrades()).map((t) => t.symbol));
     return this.repo.inTransaction(async (store) => {
       const open = await store.openTrades();
-      const quotes = await this.prices.quotes(open.map((t) => t.symbol));
       let closed = 0;
       for (const t of open) {
         const ltp = quotes.get(t.symbol)?.ltp;

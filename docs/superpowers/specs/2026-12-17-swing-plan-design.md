@@ -161,7 +161,7 @@ Ten years of daily rows would be over 5 million rows. The rules don't need that.
 - the last 400 daily bars;
 - all weekly bars back to the start of the research data, needed for the 200-week average.
 
-Estimated size is about 40 MB in total. Monthly closes are stored the same way. Process stocks in batches of 100 so the job's extra memory stays under about 60 MB.
+Measured size is about 45 MB of data, and about 170 MB on disk after a few days of updates. Monthly closes are stored the same way. Process stocks in batches of 100 so the job's extra memory stays under about 60 MB.
 
 ### 5.3 Splits and bonuses
 

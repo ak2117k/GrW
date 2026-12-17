@@ -4662,3 +4662,72 @@ model AgentInstance {
   @@unique([kind, subjectId])
   @@map("agent_instances")
 }
+
+/// Swing plan (ARYAN_TEST4, paper): one row per NSE stock, the gzipped JSON of swing-plan/domain/types.ts `Series`.
+model SwingPlanSeries {
+  symbol    String   @id
+  data      Bytes
+  lastDay   String   @map("last_day") // YYYYMMDD
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("swing_plan_series")
+}
+
+/// One row per processed trading day, with the market strength (above / total).
+model SwingPlanDay {
+  version     String
+  day         String // YYYYMMDD
+  above       Int
+  total       Int
+  signals     Int
+  processedAt DateTime @default(now()) @map("processed_at") @db.Timestamptz(6)
+
+  @@id([version, day])
+  @@map("swing_plan_days")
+}
+
+/// Every stock that passed the rules on a day, and what the plan did about it.
+model SwingPlanSignal {
+  id        String   @id @default(cuid())
+  version   String
+  day       String
+  symbol    String
+  close     Float
+  result    String // BUY | WEAK_MARKET | ALREADY_HOLDING | PROFIT_UNKNOWN | WEAK_OPEN | NOT_TRADED
+  settled   Boolean
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@unique([version, day, symbol])
+  @@map("swing_plan_signals")
+}
+
+/// Paper trades of the swing plan.
+model SwingPlanTrade {
+  id        String   @id @default(cuid())
+  version   String
+  signalId  String   @unique @map("signal_id")
+  symbol    String
+  buyDay    String   @map("buy_day")
+  buy       Float
+  held      Int
+  lastClose Float    @map("last_close")
+  exitDay   String?  @map("exit_day")
+  exitPrice Float?   @map("exit_price")
+  reason    String? // STOP | DAY_120 | KILL_SWITCH
+  split     Boolean
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([version, exitDay])
+  @@map("swing_plan_trades")
+}
+
+/// Yearly net profit in crore, usable from 61 days after the year ends.
+model SwingPlanProfit {
+  symbol     String
+  usableFrom String @map("usable_from")
+  crore      Float
+
+  @@id([symbol, usableFrom])
+  @@map("swing_plan_profit")
+}

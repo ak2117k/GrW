@@ -28,17 +28,21 @@ function isLate(day: string, now: Date): boolean {
   return now >= open;
 }
 
-export function eveningText(r: EveningReport, now: Date): string {
+/** `buying` is false while the kill switch is on. */
+export function eveningText(r: EveningReport, now: Date, buying = true): string {
   const { above, total, day } = r.day;
   const ratio = total ? above / total : 0;
   const strong = ratio > MIN_STRENGTH;
   const names = (result: string) => r.signals.filter((s) => s.result === result).map((s) => s.symbol);
   const lines = [
     `${TITLE} - ${dayText(day)}`,
-    `Market strength ${percent(ratio)} (${above.toLocaleString('en-IN')} of ${total.toLocaleString('en-IN')}) - ${strong ? 'BUY allowed' : "DON'T BUY"}`,
+    `Market strength ${percent(ratio)} (${above.toLocaleString('en-IN')} of ${total.toLocaleString('en-IN')}) - ${strong && buying ? 'BUY allowed' : "DON'T BUY"}`,
   ];
-  if (strong) {
-    const buys = r.signals.filter((s) => s.result === 'BUY');
+  const buys = r.signals.filter((s) => s.result === 'BUY');
+  if (!buying) {
+    lines.push('The kill switch is on. Do not buy.');
+    if (buys.length) lines.push(`${buys.length} ${buys.length === 1 ? 'stock' : 'stocks'} passed the rules: ${names('BUY').join(', ')}`);
+  } else if (strong) {
     lines.push(buys.length ? 'Buy at the next open:' : 'No new stocks to buy.');
     if (buys.length && isLate(day, now)) lines.push('LATE - too late to buy at the open');
     for (const s of buys) lines.push(`  ${s.symbol.padEnd(6)} close ${price(s.close)}`);

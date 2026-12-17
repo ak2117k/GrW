@@ -9,6 +9,7 @@ const closed = { ...open, id: 'b', symbol: 'PQR', exitDay: '20261216', reason: '
 const data: SwingPlanOverview = {
   on: true,
   last: { day: '20261216', above: 593, total: 1319, processedAt: '2026-12-16T13:05:00Z' },
+  killSwitch: false,
   strong: false,
   stale: false,
   today: [{ id: 's', day: '20261216', symbol: 'STYLEBAAZA', close: 719, result: 'WEAK_MARKET' }],
@@ -41,6 +42,11 @@ describe('SwingPlanView', () => {
   it('says it is too early to judge until 30 trades have closed', () => {
     expect(html()).toContain('Too early to judge');
     expect(html({ trades: Array.from({ length: 30 }, (_, i) => ({ ...closed, id: String(i) })) })).not.toContain('Too early to judge');
+  });
+  it('says do not buy while the kill switch is on', () => {
+    const text = html({ killSwitch: true, strong: true, today: [{ ...data.today[0], result: 'BUY' }] });
+    expect(text).toContain('The kill switch is on');
+    expect(text).not.toMatch(/BUY allowed|Buy at/);
   });
   it('says so when the plan is off', () => expect(html({ on: false })).toContain('switched off'));
 });

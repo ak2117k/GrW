@@ -28,7 +28,10 @@ export class MemoryStore implements SwingStore {
   async addSignal(s: Omit<SwingSignal, 'id'>) { this.signals.push({ ...s, id: `${s.day} ${s.symbol}` }); }
   async saveSignal(s: SwingSignal) { Object.assign(this.signals.find((x) => x.id === s.id)!, s); }
   async addTrade(t: Omit<SwingTrade, 'id'>) { this.trades.push({ ...t, id: t.signalId }); }
-  async saveTrade(t: SwingTrade) { Object.assign(this.trades.find((x) => x.id === t.id)!, t); }
+  async saveTrade(t: SwingTrade) {
+    const saved = this.trades.find((x) => x.id === t.id)!;
+    if (!saved.exitDay) Object.assign(saved, t);
+  }
   async addDay(d: SwingDay) { this.days.push(d); }
   async report(day: string): Promise<EveningReport> {
     return {

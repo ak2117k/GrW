@@ -106,10 +106,11 @@ describe('SwingPlanNightlyService', () => {
     expect(sent.map((t) => t.split('\n')[0])).toEqual(['SWING PLAN (PAPER) - 14 Dec 2026', 'SWING PLAN (PAPER) - 15 Dec 2026']);
   });
   it('opens no paper trade while the kill switch is on', async () => {
-    const { job, repo } = setup({ '20261214': ok('ABC') }, '20261211', 'paper', false);
+    const { job, repo, sent } = setup({ '20261214': ok('ABC') }, '20261211', 'paper', false);
     await repo.store.addSignal({ day: '20261211', symbol: 'ABC', close: 100, result: 'BUY', settled: false });
     await job.run(at('2026-12-14T19:00'));
     expect(repo.store.trades).toEqual([]);
+    expect(sent[0]).toContain('The kill switch is on. Do not buy.');
     expect(repo.store.signals[0]).toMatchObject({ result: 'NOT_TRADED', settled: true });
   });
   it('warns once late in the evening when a trading day has no file', async () => {

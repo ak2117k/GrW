@@ -4,10 +4,12 @@ import type { SwingQuote } from './swing-prices.service';
 const MORNING = new Date('2026-12-18T09:16:00+05:30'); // Friday
 const signal = (symbol: string, close: number) => ({ id: symbol, day: '20261217', symbol, close, result: 'BUY' as const, settled: false });
 
+const quote = (open: number, over: Partial<SwingQuote> = {}): SwingQuote => ({ open, ltp: 99, prevClose: 100, volume: 500, ...over });
+
 function setup(opts: { quotes?: [string, SwingQuote][]; last?: string; mode?: string; allowed?: boolean; signals?: ReturnType<typeof signal>[] } = {}) {
   const sent: string[] = [];
   const repo = { lastDay: async () => opts.last ?? '20261217', waitingSignals: async () => opts.signals ?? [signal('ABC', 100), signal('XYZ', 100)] };
-  const prices = { quotes: jest.fn(async () => new Map(opts.quotes ?? [['ABC', { open: 98, ltp: 99 }], ['XYZ', { open: 97.9, ltp: 99 }]])) };
+  const prices = { quotes: jest.fn(async () => new Map(opts.quotes ?? [['ABC', quote(98)], ['XYZ', quote(97.9)]])) };
   const job = new SwingPlanMorningService(repo as never, prices as never, { SWING_PLAN: opts.mode ?? 'paper' }, {
     send: async (_key, text) => { sent.push(text); return true; },
     entryAllowed: async () => opts.allowed ?? true,
@@ -22,8 +24,16 @@ describe('SwingPlanMorningService', () => {
     expect(sent).toHaveLength(1);
   });
   it('gives UNKNOWN for a price it could not read', async () => {
-    const { job } = setup({ quotes: [['ABC', { open: 0, ltp: 99 }]] });
+    const { job } = setup({ quotes: [['ABC', quote(0)]] });
     expect((await job.check(MORNING)).map((c) => c.verdict)).toEqual(['UNKNOWN', 'UNKNOWN']);
+  });
+  it.each([
+    ['has not traded yet today', quote(101, { volume: 0 })],
+    ['shows a different previous close, so it is from another day', quote(101, { prevClose: 97 })],
+  ])('gives UNKNOWN when the quote %s', async (_n, q) => {
+    const { job, sent } = setup({ quotes: [['ABC', q]], signals: [signal('ABC', 100)] });
+    expect((await job.check(MORNING)).map((c) => c.verdict)).toEqual(['UNKNOWN']);
+    expect(sent[0]).not.toContain('BUY');
   });
   it('gives UNKNOWN when last evening was not processed', async () => {
     const { job, sent } = setup({ last: '20261216' });

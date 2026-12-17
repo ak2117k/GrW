@@ -39,8 +39,8 @@ export const SILO_TARGETS = [
   'sell-futures-track',
   'anand-dual-track',
   'breakout-swing-track',
-  'swing-plan',
   'trade-engine',
+  'swing-plan',
 ] as const;
 export type SiloTarget = (typeof SILO_TARGETS)[number];
 export type SiloStatus = 'OK' | 'FAILED' | 'SKIPPED' | 'UNAVAILABLE';
@@ -130,14 +130,6 @@ const STEPS: readonly SiloStep[] = [
     },
   },
   {
-    target: 'swing-plan',
-    ownerOnly: true,
-    async run(resolve) {
-      const r = await resolve(SwingPlanKillService).squareOffAll();
-      return { ok: r.skipped === 0, detail: `closed ${r.closed} of ${r.attempted}, ${r.skipped} skipped (no fresh price)` };
-    },
-  },
-  {
     target: 'trade-engine',
     ownerOnly: true,
     async run(resolve, _actor, reason) {
@@ -149,6 +141,15 @@ const STEPS: readonly SiloStep[] = [
         ok: remaining === 0,
         detail: `closed ${r.closed} open trades; ${remaining} still open; the trade-engine kill switch is now on in memory for every user until the API restarts, and auto-trade mode is OFF`,
       };
+    },
+  },
+  // Last: paper trades in their own table, so nothing real waits for their prices.
+  {
+    target: 'swing-plan',
+    ownerOnly: true,
+    async run(resolve) {
+      const r = await resolve(SwingPlanKillService).squareOffAll();
+      return { ok: r.skipped === 0, detail: `closed ${r.closed} of ${r.attempted}, ${r.skipped} skipped (no fresh price)` };
     },
   },
 ];

@@ -29,6 +29,7 @@ export interface SwingPlanTrade {
 export interface SwingPlanOverview {
   on: boolean;
   last: { day: string; above: number; total: number; processedAt: string } | null;
+  killSwitch: boolean;
   strong: boolean;
   stale: boolean;
   today: SwingPlanSignal[];

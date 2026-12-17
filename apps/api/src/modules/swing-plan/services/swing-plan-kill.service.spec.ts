@@ -18,12 +18,20 @@ describe('SwingPlanKillService', () => {
     const prices = {
       quotes: async () => {
         expect(inTransaction).toBe(false); // a slow broker must not hold the database
-        return new Map([['ABC', { open: 100, ltp: 105 }]]);
+        return new Map([['ABC', { open: 100, ltp: 105, prevClose: 100, volume: 1 }]]);
       },
     };
     const svc = new SwingPlanKillService(repo as never, prices as never);
     expect(await svc.squareOffAll(new Date('2026-12-17T11:00:00+05:30'))).toEqual({ attempted: 2, closed: 1, skipped: 1 });
     expect(store.trades[0]).toMatchObject({ exitDay: '20261217', exitPrice: 105, reason: 'KILL_SWITCH' });
     expect(store.trades[1].exitDay).toBeNull();
+  });
+  it('a closed trade stays closed when the evening job saves its older copy', async () => {
+    const store = new MemoryStore();
+    await store.addTrade({ signalId: 'A', symbol: 'A', buyDay: '20261201', buy: 100, held: 3, lastClose: 100, exitDay: null, exitPrice: null, reason: null, split: false });
+    const older = { ...(await store.openTrades())[0] };
+    await store.saveTrade({ ...older, exitDay: '20261217', exitPrice: 105, reason: 'KILL_SWITCH' });
+    await store.saveTrade({ ...older, held: 4 });
+    expect(store.trades[0]).toMatchObject({ exitDay: '20261217', held: 3 });
   });
 });

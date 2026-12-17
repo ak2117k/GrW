@@ -6,7 +6,10 @@ import { MAX_OPEN_DROP } from '../domain/process-day';
 import { SwingPlanRepository } from '../repositories/swing-plan.repository';
 import { type MorningCheck, morningText, TITLE } from './swing-plan-messages';
 import { type Env, LIVE_DEPS, type SwingDeps, swingPlanOn } from './swing-plan.deps';
-import { SwingPricesService } from './swing-prices.service';
+import { type SwingQuote, SwingPricesService } from './swing-prices.service';
+
+/** Today's quote has traded, and its previous close is last evening's close. An old quote, or a split, fails this. */
+const isToday = (q: SwingQuote, close: number) => q.volume > 0 && Math.abs(q.prevClose / close - 1) <= 0.005;
 
 const compact = (ymd: string | null) => (ymd ?? '').replace(/-/g, '');
 
@@ -40,7 +43,8 @@ export class SwingPlanMorningService {
     const upToDate = (await this.repo.lastDay()) === previous;
     const quotes = await this.prices.quotes(signals.map((s) => s.symbol));
     const checks = signals.map((s): MorningCheck => {
-      const open = quotes.get(s.symbol)?.open || null;
+      const q = quotes.get(s.symbol);
+      const open = q && isToday(q, s.close) ? q.open || null : null;
       const verdict = !upToDate || open === null ? 'UNKNOWN' : open / s.close - 1 < -MAX_OPEN_DROP - 1e-9 ? 'SKIP' : 'BUY';
       return { symbol: s.symbol, close: s.close, open, verdict };
     });

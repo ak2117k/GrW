@@ -64,6 +64,7 @@ type Tab = 'today' | 'open' | 'closed' | 'skipped';
 export function SwingPlanView({ data, initialTab = 'today' }: { data: SwingPlanOverview; initialTab?: Tab }) {
   const [tab, setTab] = useState<Tab>(initialTab);
   const { last } = data;
+  const buying = data.strong && !data.killSwitch;
   const open = data.trades.filter((t) => !t.exitDay);
   const closed = data.trades.filter((t) => t.exitDay);
   const total = data.trades.reduce((sum, t) => sum + t.profit, 0);
@@ -92,10 +93,14 @@ export function SwingPlanView({ data, initialTab = 'today' }: { data: SwingPlanO
         </div>
       )}
 
+      {data.killSwitch && (
+        <div role="alert" className="rounded-lg bg-red-600/20 px-4 py-2 text-sm text-red-300">The kill switch is on. Don&apos;t buy.</div>
+      )}
+
       <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
         <Tile label="Market strength" note={last ? `${last.above.toLocaleString('en-IN')} of ${last.total.toLocaleString('en-IN')} stocks` : undefined}>
           {last && last.total ? `${Math.round((last.above / last.total) * 100)}%` : '—'}{' '}
-          {last && <span className={clsx('text-sm', data.strong ? 'text-emerald-400' : 'text-red-400')}>{data.strong ? 'BUY allowed' : "DON'T BUY"}</span>}
+          {last && <span className={clsx('text-sm', buying ? 'text-emerald-400' : 'text-red-400')}>{buying ? 'BUY allowed' : "DON'T BUY"}</span>}
         </Tile>
         <Tile label="Open" note={`${rupees(open.length * PER_TRADE)} in use`}>{open.length}</Tile>
         <Tile label="Closed">{closed.length}</Tile>
@@ -119,7 +124,7 @@ export function SwingPlanView({ data, initialTab = 'today' }: { data: SwingPlanO
       </div>
 
       {tab === 'today' && (
-        <Table heads={['Stock', 'Close', 'What to do']} empty="No stocks passed the rules." rows={data.today.map((s) => ({ key: s.id, cells: [name(s.symbol), rupees(s.close, 2), RESULTS[s.result]] }))} />
+        <Table heads={['Stock', 'Close', 'What to do']} empty="No stocks passed the rules." rows={data.today.map((s) => ({ key: s.id, cells: [name(s.symbol), rupees(s.close, 2), s.result === 'BUY' && data.killSwitch ? 'Kill switch is on' : RESULTS[s.result]] }))} />
       )}
       {tab === 'open' && (
         <Table

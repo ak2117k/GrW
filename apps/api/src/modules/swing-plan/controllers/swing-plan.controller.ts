@@ -1,16 +1,19 @@
-import { Controller, Get } from '@nestjs/common';
+import { Controller, Get, Inject, Optional } from '@nestjs/common';
 import { AdminOnly } from '../../../common/decorators';
 import { lastDueTradingDay } from '../../ops-manager/contracts/window';
 import { paperProfit, STOP } from '../domain/exits';
 import { MIN_STRENGTH } from '../domain/strength';
 import { SwingPlanRepository } from '../repositories/swing-plan.repository';
-import { swingPlanOn } from '../services/swing-plan.deps';
+import { LIVE_DEPS, type SwingDeps, swingPlanOn } from '../services/swing-plan.deps';
 
 /** Everything the Swing Plan page shows. Saved results only, no live prices. */
 @AdminOnly()
 @Controller('api/swing-plan')
 export class SwingPlanController {
-  constructor(private readonly repo: SwingPlanRepository) {}
+  constructor(
+    private readonly repo: SwingPlanRepository,
+    @Optional() @Inject('SWING_PLAN_DEPS') private readonly deps: SwingDeps = LIVE_DEPS,
+  ) {}
 
   @Get()
   get() {
@@ -23,6 +26,7 @@ export class SwingPlanController {
     return {
       on: swingPlanOn(),
       last,
+      killSwitch: !(await this.deps.entryAllowed()),
       strong: !!last && last.total > 0 && last.above / last.total > MIN_STRENGTH,
       stale: !last || last.day < due,
       today,

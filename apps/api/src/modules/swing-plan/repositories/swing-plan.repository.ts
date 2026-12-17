@@ -118,7 +118,8 @@ class PrismaStore implements SwingStore {
     await this.db.swingPlanTrade.create({ data: { ...t, version: PLAN_VERSION } });
   }
   async saveTrade({ id, ...data }: SwingTrade) {
-    await this.db.swingPlanTrade.update({ where: { id }, data });
+    // Only while open: the evening job must not reopen a trade the kill switch has just closed.
+    await this.db.swingPlanTrade.updateMany({ where: { id, exitDay: null }, data });
   }
   async addDay(d: SwingDay) {
     await this.db.swingPlanDay.create({ data: { ...d, version: PLAN_VERSION } });

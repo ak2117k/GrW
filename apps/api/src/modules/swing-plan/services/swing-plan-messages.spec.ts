@@ -34,6 +34,12 @@ describe('eveningText', () => {
       ['SWING PLAN (PAPER) - 17 Dec 2026', "Market strength 47% (629 of 1,336) - DON'T BUY", '3 stocks passed the rules and were skipped.', 'Open: 1 trade, +Rs 38,200'].join('\n'),
     );
   });
+  it('never tells the owner to buy while the kill switch is on', () => {
+    const text = eveningText(strong, EVENING, false);
+    expect(text).toContain('The kill switch is on. Do not buy.');
+    expect(text).toContain('2 stocks passed the rules: ABC, XYZ');
+    expect(text).not.toMatch(/BUY allowed|Buy at/);
+  });
   it('never rounds a weak 59.9% up to 60%', () => expect(eveningText({ ...strong, day: { ...strong.day, above: 599, total: 1000 } }, EVENING)).toContain("59.9% (599 of 1,000) - DON'T BUY"));
   it('names stocks not bought because they are held or their profit is not known', () => {
     const text = eveningText({ ...strong, signals: [signal('H', 1, 'ALREADY_HOLDING'), signal('P', 1, 'PROFIT_UNKNOWN')] }, EVENING);

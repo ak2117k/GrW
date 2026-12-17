@@ -63,7 +63,7 @@ export class SwingPlanNightlyService {
         const buying = await this.deps.entryAllowed();
         const day = await this.repo.inTransaction((store) => processDay(store, { day: d, rows: file.rows, renames: recent, shares, buying }));
         this.log.log(`[swing-plan] ${d}: strength ${day.above}/${day.total}, ${day.signals} signals`);
-        await this.deps.send(`swing-plan:${d}`, eveningText(await this.repo.report(d), now));
+        await this.deps.send(`swing-plan:${d}`, eveningText(await this.repo.report(d), now, buying));
         processed.push(d);
         last = d;
       }

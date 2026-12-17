@@ -71,7 +71,7 @@ function setup() {
 }
 
 describe('SiloSquareOffAdapter', () => {
-  it('for the owner, calls every silo entry point once, in order, auto-execution first and trade-engine last', async () => {
+  it('for the owner, calls every silo entry point once, in order, auto-execution first, then trade-engine, and the paper-only swing plan last', async () => {
     const { calls, moduleRef, adapter, watch, autoExec } = setup();
     const results = await adapter.squareOffAll(OWNER, 'panic');
     expect(results.map((r) => r.target)).toEqual([...SILO_TARGETS]);
@@ -79,8 +79,8 @@ describe('SiloSquareOffAdapter', () => {
     expect(calls).toEqual([
       'auto-exec:usr_owner:INTRADAY', 'auto-exec:usr_owner:SWING',
       'watch', 'adaptive', 'ungated', 'sell-futures',
-      'anand:core kill switch: panic', 'breakout:core kill switch: panic', 'swing-plan',
-      'trade-engine:core kill switch: panic',
+      'anand:core kill switch: panic', 'breakout:core kill switch: panic',
+      'trade-engine:core kill switch: panic', 'swing-plan',
     ]);
     expect(autoExec.update).toHaveBeenCalledWith('usr_owner', 'INTRADAY', { killSwitch: true });
     expect(watch.squareOffAll).toHaveBeenCalledWith('manual');
@@ -100,8 +100,8 @@ describe('SiloSquareOffAdapter', () => {
       ['sell-futures-track', 'SKIPPED'],
       ['anand-dual-track', 'SKIPPED'],
       ['breakout-swing-track', 'SKIPPED'],
-      ['swing-plan', 'SKIPPED'],
       ['trade-engine', 'SKIPPED'],
+      ['swing-plan', 'SKIPPED'],
     ]);
     expect(calls).toEqual(['auto-exec:user_A:INTRADAY', 'auto-exec:user_A:SWING']);
     expect(moduleRef.get.mock.calls.map((c) => c[0])).toEqual([AutoExecSettingsService]);

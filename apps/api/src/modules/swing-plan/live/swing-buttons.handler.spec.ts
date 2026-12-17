@@ -24,13 +24,15 @@ function setup(opts: { mode?: 'OFF' | 'BUTTON' | 'AUTO'; allowed?: string; readi
   const orders = {
     buy: jest.fn(async (id: string, _via: string) => ({ result: 'PLACED', text: `sent ${id}` })),
     sell: jest.fn(async (id: string, _via: string) => ({ result: 'PLACED', text: `selling ${id}` })),
+    follow: jest.fn(async () => undefined),
     sellAll: jest.fn(async () => ({ attempted: 2, sent: 1 })),
     check: jest.fn(async (): Promise<unknown> => ({ ok: true, plan: { symbol: 'ABC', qty: 48, limitPrice: 415, stop: 332 } })),
   };
+  const checks = { answer: jest.fn(async (_id: string, code: string): Promise<{ text: string; buttons?: { text: string; data: string }[][] }> => ({ text: `did ${code}` })) };
   const env = { SWING_PLAN: 'paper', SWING_PLAN_LIVE_ALLOWED: opts.allowed ?? 'true' };
-  const handler = new SwingButtonsHandler(repo as never, new LiveSettingsService(repo as never, env), orders as never, telegram as never, { isLive: () => opts.reading ?? true }, env, { send: async () => true, entryAllowed: async () => !opts.kill });
+  const handler = new SwingButtonsHandler(repo as never, new LiveSettingsService(repo as never, env), orders as never, checks as never, telegram as never, { isLive: () => opts.reading ?? true }, env, { send: async () => true, entryAllowed: async () => !opts.kill });
   const tap = (d: string, now: Date) => handler.tap({ id: 'cb', data: d, message: { message_id: 7, chat: { id: 1 } } }, now);
-  return { repo, sent, edits, answers, orders, handler, tap, confirm: () => edits[edits.length - 1].buttons[0] };
+  return { repo, sent, edits, answers, orders, checks, handler, tap, confirm: () => edits[edits.length - 1].buttons[0] };
 }
 
 describe('evening message', () => {
@@ -130,6 +132,23 @@ describe('morning', () => {
     await t.handler.morning([open(), open({ id: 'sig2', symbol: 'XYZ' })]);
     expect(t.orders.buy.mock.calls).toEqual([['sig2', 'AUTO'], ['sig1', 'AUTO']]);
   });
+  it('waits for one buy and its stop before the next, so a missing stop blocks the next buy', async () => {
+    const t = setup({ mode: 'AUTO' });
+    t.repo.signals.push({ ...t.repo.signals[0], id: 'sig2', symbol: 'XYZ' });
+    const steps: string[] = [];
+    t.orders.buy.mockImplementation(async (id) => { steps.push(id); return { result: 'PLACED', text: '' }; });
+    t.orders.follow.mockImplementation(async () => { steps.push('settled'); return undefined; });
+    await t.handler.morning([open(), open({ id: 'sig2', symbol: 'XYZ' })]);
+    expect(steps).toEqual(['sig1', 'settled', 'sig2', 'settled']);
+  });
+  it('goes on with the next stock when one message cannot be sent', async () => {
+    const t = setup();
+    t.repo.signals[0].choice = 'BUY';
+    t.repo.signals.push({ ...t.repo.signals[0], id: 'sig2', symbol: 'XYZ' });
+    t.orders.buy.mockRejectedValueOnce(new Error('telegram down'));
+    await t.handler.morning([open(), open({ id: 'sig2', symbol: 'XYZ' })]);
+    expect(t.orders.buy).toHaveBeenCalledTimes(2);
+  });
   it('buys nothing when real buying is Off', async () => {
     const t = setup({ mode: 'OFF' });
     t.repo.signals[0].choice = 'BUY';
@@ -168,7 +187,7 @@ describe('Buy now', () => {
     await t.tap('sw:b:sig1', at('10:00:00'));
     expect(t.edits).toEqual([{ text: 'ABC - not bought: the kill switch is on.', buttons: ['sw:b:sig1', 'sw:s:sig1'] }]);
   });
-  it.each(['sw:b:nope', 'sw:c:sig1', 'sw:c:sig1:zzzzzzzzzz', 'sw:c:sig1:0', 'sw:q:sig1', 'sw:'])('ignores a bad button %s', async (d) => {
+  it.each(['sw:b:nope', 'sw:c:sig1', 'sw:c:sig1:zzzzzzzzzz', 'sw:c:sig1:0', 'sw:a:sig1', 'sw:q:sig1', 'sw:'])('ignores a bad button %s', async (d) => {
     const t = setup();
     await t.tap(d, at('10:00:00'));
     expect(t.orders.buy).not.toHaveBeenCalled();
@@ -207,5 +226,11 @@ describe('Sell now', () => {
     expect(t.orders.sell).not.toHaveBeenCalled();
     expect(t.answers[t.answers.length - 1]).toContain('closed');
   });
+});
+it('passes an answer on, and shows its text', async () => {
+  const t = setup();
+  await t.tap('sw:a:sig1:sold', at('11:00:00'));
+  expect(t.checks.answer).toHaveBeenCalledWith('sig1', 'sold');
+  expect(t.edits).toEqual([{ text: 'did sold', buttons: [] }]);
 });
 it('passes the kill switch on to the real orders', async () => expect(await setup().handler.killSwitch()).toEqual({ attempted: 2, sent: 1 }));

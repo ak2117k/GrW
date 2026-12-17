@@ -205,6 +205,10 @@ describe('OwnerButtonsService', () => {
       expect(swing.tap).toHaveBeenCalledWith(cq, NOW);
       expect(ownerExit.exitAsOwner).not.toHaveBeenCalled();
     });
+    it('never hold up the Exit button of another trade', async () => {
+      const { svc } = setup({ swing: { tap: () => new Promise<undefined>(() => undefined) } as never });
+      await svc.handleCallback(tap('sw:y:sig1:1'), NOW);
+    });
     it('are refused from anyone but the owner', async () => {
       const swing = { tap: jest.fn(async () => undefined) };
       const { svc, telegram } = setup({ swing, ownerUserId: '4242' });
@@ -217,6 +221,7 @@ describe('OwnerButtonsService', () => {
       for (const swing of [undefined, { tap: jest.fn(async () => { throw new Error('x'); }) }]) {
         const { svc, telegram } = setup({ swing });
         await svc.handleCallback(tap('sw:b:sig1'), NOW);
+        await new Promise((r) => setImmediate(r));
         expect(telegram.answerCallback).toHaveBeenCalledWith('cq1', 'That did not work. Check the Swing Plan page');
       }
     });

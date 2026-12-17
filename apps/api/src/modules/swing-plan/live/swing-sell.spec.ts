@@ -6,7 +6,7 @@ import { SwingOrderService } from './swing-order.service';
 import { SwingStopService } from './swing-stop.service';
 
 const at = (time: string, day = '2026-12-18') => new Date(`${day}T${time}+05:30`);
-const trade = (over: Partial<SwingPlanRealTrade> = {}) => ({ id: 'sig1', version: 'v', symbol: 'ABC', tradingsymbol: 'ABC-EQ', token: '11', tick: 0.05, buyDay: '20261201', qty: 48, buy: 415.4, sold: 0, soldValue: 0, stopId: null, stopPrice: 332.3, exitDay: null, reason: null, ...over }) as SwingPlanRealTrade;
+const trade = (over: Partial<SwingPlanRealTrade> = {}) => ({ id: 'sig1', version: 'v', symbol: 'ABC', tradingsymbol: 'ABC-EQ', token: '11', tick: 0.05, buyDay: '20261201', qty: 48, buy: 415.4, sold: 0, soldValue: 0, stopId: null, stopPrice: 332.3, stopOk: false, killSale: false, fallFactor: 1, exitDay: null, reason: null, ...over }) as SwingPlanRealTrade;
 
 /** The real order and stop services over an Angel One account in memory. The plan has 48 ABC with a stop. */
 async function setup(time = '15:15:00') {
@@ -22,12 +22,13 @@ async function setup(time = '15:15:00') {
   const prices = { quotes: async () => new Map(state.ltp ? [['ABC', { open: 500, ltp: state.ltp, prevClose: 500, volume: 9 }]] : []) };
   const env = { SWING_PLAN: 'paper' }; // selling does not need the buy lock to be open
   const stops = new SwingStopService(repo as never, broker as never, prices as never, deps, clock);
-  const orders = new SwingOrderService(repo as never, new LiveSettingsService(repo as never, env), {} as never, broker as never, stops, prices as never, env, deps, clock);
+  const restarted = () => new SwingOrderService(repo as never, new LiveSettingsService(repo as never, env), {} as never, broker as never, stops, prices as never, env, deps, clock);
+  const orders = restarted();
   await stops.ensureStop('sig1');
   const sells = () => broker.sent.filter((o) => o.side === 'SELL');
   /** Lets the order book be read once, then stops the waiting loop. */
   const fill = (over: object) => { const place = broker.place.bind(broker); broker.place = async (...a) => { const r = await place(...a); broker.fill('SELL', over as never); return r; }; };
-  return { repo, broker, clock, sent, state, stops, orders, sells, fill, t: repo.trades[0] };
+  return { repo, broker, clock, sent, state, stops, orders, restarted, sells, fill, t: repo.trades[0] };
 }
 
 describe('SwingOrderService.sell', () => {
@@ -56,7 +57,7 @@ describe('SwingOrderService.sell', () => {
   });
   it.each<[string, string, (t: Awaited<ReturnType<typeof setup>>) => void]>([
     ['the stop cannot be cancelled', '15:15:00', (t) => { t.broker.cancels = false; }],
-    ['the stop has been used', '15:15:00', (t) => { t.broker.rules[0].state = 'FIRED'; }],
+    ['the stop has been used and its sale is not found', '15:15:00', (t) => { t.broker.rules[0].state = 'FIRED'; }],
     ['the market is closed', '15:30:00', () => undefined],
     ['there is no price', '15:15:00', (t) => { t.state.ltp = 0; }],
     ['the trade is closed', '15:15:00', (t) => { t.t.exitDay = '20261217'; }],
@@ -66,6 +67,40 @@ describe('SwingOrderService.sell', () => {
     change(t);
     expect((await t.orders.sell('sig1', 'DAY_120')).result).toBe('BLOCKED');
     expect(t.sells()).toEqual([]);
+  });
+  describe('when the price fell past the stop and its sale is waiting', () => {
+    it('cancels that sale and sells the rest at today’s price', async () => {
+      const t = await setup('11:00:00');
+      t.state.ltp = 300;
+      t.broker.fire({ filledshares: 20, averageprice: 326 });
+      expect((await t.orders.sell('sig1', 'OWNER')).result).toBe('PLACED');
+      expect(t.broker.book[0].status).toBe('cancelled');
+      expect(t.sells()).toEqual([expect.objectContaining({ qty: 28, limitPrice: 297 })]);
+    });
+    it('sends nothing when the stop sold everything after all', async () => {
+      const t = await setup('11:00:00');
+      t.broker.fire({ status: 'complete', filledshares: 48, averageprice: 326 });
+      expect((await t.orders.sell('sig1', 'OWNER')).result).toBe('BLOCKED');
+      expect(t.sells()).toEqual([]);
+      expect(t.t).toMatchObject({ sold: 48, reason: 'STOP' });
+    });
+    it('the kill switch sells it too', async () => {
+      const t = await setup('11:00:00');
+      t.broker.fire();
+      expect(await t.orders.sellAll()).toEqual({ attempted: 1, sent: 1 });
+    });
+  });
+  it('gives up a sale that never reached Angel One after 3 minutes, and sets the stop again', async () => {
+    const t = await setup('11:00:00');
+    const place = t.broker.place;
+    t.broker.place = async () => { throw new Error('the process died'); };
+    await expect(t.orders.sell('sig1', 'OWNER')).rejects.toThrow('died');
+    t.broker.place = place;
+    expect(t.broker.active()).toEqual([]);
+    await t.orders.follow();
+    expect(t.repo.orders.map((o) => o.status)).toEqual(['CANCELLED']);
+    expect(t.broker.active()).toHaveLength(1);
+    expect(t.sent[0]).toMatch(/was not sold[\s\S]*Stop set/);
   });
   it('sends one order when asked twice', async () => {
     const t = await setup();
@@ -160,6 +195,33 @@ describe('SwingOrderService.sellAll (kill switch)', () => {
     await t.orders.follow();
     await new Promise((r) => setTimeout(r, 20));
     expect(t.sells()).toEqual([expect.objectContaining({ qty: 48 })]);
+  });
+  it('remembers a trade it could not sell, so the sale is tried again', async () => {
+    const t = await setup('11:00:00');
+    t.state.ltp = 0;
+    await t.orders.sellAll();
+    expect(t.t.killSale).toBe(true);
+  });
+  it('goes on to the next trade when one fails', async () => {
+    const t = await setup('11:00:00');
+    t.repo.trades.unshift(trade({ id: 'bad' }));
+    const read = t.repo.trade.bind(t.repo);
+    t.repo.trade = async (id) => { if (id === 'bad') throw new Error('db'); return read(id); };
+    expect(await t.orders.sellAll()).toEqual({ attempted: 2, sent: 1 });
+  });
+  it('sells a buy that fills after a restart, long after the switch was used', async () => {
+    const t = await setup('11:00:00');
+    t.repo.trades.length = 0;
+    t.broker.cancels = false;
+    t.broker.book.push({ orderid: 'B1', ordertag: 'swsig1', status: 'open', transactiontype: 'BUY', filledshares: 0 });
+    t.repo.orders.push({ id: 'b', key: 'b', signalId: 'sig1', symbol: 'ABC', tradingsymbol: 'ABC-EQ', token: '11', side: 'BUY', via: 'BUTTON', status: 'PLACED', brokerOrderId: 'B1', tag: 'swsig1', day: '20261218', qty: 48, tick: 0.05, limitPrice: 416, createdAt: t.clock.now() } as never);
+    await t.orders.sellAll();
+    await t.orders.follow();
+    t.clock.at = at('12:00:00');
+    t.broker.fill('BUY', { status: 'complete', filledshares: 48, averageprice: 415.4 });
+    await t.restarted().follow();
+    expect(t.sells()).toEqual([expect.objectContaining({ qty: 48 })]);
+    expect(t.repo.trades[0].killSale).toBe(true);
   });
   it('says how many could not be sent', async () => {
     const t = await setup('11:00:00');

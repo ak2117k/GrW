@@ -8,6 +8,7 @@ import { price } from '../services/swing-plan-messages';
 import { type Env, LIVE_DEPS, type SwingDeps, type SwingLivePort, swingPlanOn } from '../services/swing-plan.deps';
 import type { LiveSettings } from './live-limits';
 import { liveAllowed, LiveSettingsService } from './live-settings.service';
+import { SwingLiveCheckService } from './swing-live-check.service';
 import { SwingLiveRepository } from './swing-live.repository';
 import { SwingOrderService } from './swing-order.service';
 
@@ -32,6 +33,7 @@ export class SwingButtonsHandler implements SwingLivePort, SwingButtonsPort {
     private readonly repo: SwingLiveRepository,
     private readonly settings: LiveSettingsService,
     private readonly orders: SwingOrderService,
+    private readonly checks: SwingLiveCheckService,
     private readonly telegram: TelegramBotClient,
     @Inject(AUTHORITY_STATE) private readonly reader: AuthorityStatePort,
     @Optional() @Inject('SWING_PLAN_ENV') private readonly env: Env = process.env,
@@ -63,17 +65,23 @@ export class SwingButtonsHandler implements SwingLivePort, SwingButtonsPort {
         const value = await this.repo.tradedValues(good.map((c) => c.symbol));
         good = [...good].sort((a, b) => (value.get(b.symbol) ?? 0) - (value.get(a.symbol) ?? 0));
       }
+      let warned = false;
       for (const c of good) {
-        const choice = (await this.repo.signal(c.id))?.choice;
-        if (choice === 'SKIP') continue;
-        if (s.mode === 'AUTO' || choice === 'BUY') {
-          const r = await this.orders.buy(c.id, s.mode === 'AUTO' ? 'AUTO' : 'BUTTON');
-          await this.send(`${TITLE}\n${c.symbol} - ${r.text}`);
-        } else if (this.reader.isLive()) {
-          await this.send(`${TITLE}\n${c.symbol}   opened ${price(c.open ?? 0)} - OK`, buyNow(c.id));
-        } else {
-          return void (await this.send(NO_READER));
-        }
+        await this.quietly(`morning, ${c.symbol}`, async () => {
+          const choice = (await this.repo.signal(c.id))?.choice;
+          if (choice === 'SKIP') return;
+          if (s.mode === 'AUTO' || choice === 'BUY') {
+            const r = await this.orders.buy(c.id, s.mode === 'AUTO' ? 'AUTO' : 'BUTTON');
+            await this.send(`${TITLE}\n${c.symbol} - ${r.text}`);
+            // Until this one has its stop, the next buy must wait.
+            await this.orders.follow();
+          } else if (this.reader.isLive()) {
+            await this.send(`${TITLE}\n${c.symbol}   opened ${price(c.open ?? 0)} - OK`, buyNow(c.id));
+          } else if (!warned) {
+            warned = true;
+            await this.send(NO_READER);
+          }
+        });
       }
     });
   }
@@ -83,10 +91,10 @@ export class SwingButtonsHandler implements SwingLivePort, SwingButtonsPort {
   }
 
   async tap(cq: TelegramCallbackQuery, now: Date): Promise<void> {
-    const [, kind, id, sentAt] = /^sw:([osbxcnky]):([A-Za-z0-9]+)(?::([0-9a-z]{1,8}))?$/.exec(cq.data ?? '') ?? [];
+    const [, kind, id, sentAt] = /^sw:([osbxcnkya]):([A-Za-z0-9]+)(?::([0-9a-z]{1,8}))?$/.exec(cq.data ?? '') ?? [];
     const signal = id ? await this.repo.signal(id) : null;
     const messageId = cq.message?.message_id;
-    if (!signal || messageId === undefined || ((kind === 'c' || kind === 'y') && !sentAt)) return this.telegram.answerCallback(cq.id, 'This button no longer works');
+    if (!signal || messageId === undefined || (['c', 'y', 'a'].includes(kind) && !sentAt)) return this.telegram.answerCallback(cq.id, 'This button no longer works');
     const name = signal.symbol;
     const answer = (text: string) => this.telegram.answerCallback(cq.id, text);
     const edit = (text: string, buttons?: InlineButton[][]) => this.telegram.editMessage(messageId, text, buttons, 'swing-plan');
@@ -128,6 +136,12 @@ export class SwingButtonsHandler implements SwingLivePort, SwingButtonsPort {
       case 'k':
         await answer('Kept');
         return edit(`${name} - not sold.`, sellNow(id));
+      // An answer to a question of the checks; the third part is the answer.
+      case 'a': {
+        await answer('Checking');
+        const r = await this.checks.answer(id, sentAt);
+        return edit(r.text, r.buttons);
+      }
       case 'y':
         if (expired) {
           await answer('Expired');

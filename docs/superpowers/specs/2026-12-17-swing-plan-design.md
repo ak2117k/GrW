@@ -456,9 +456,10 @@ A normal stop order lasts one day, but these trades can last six months.
 - **If neither stop can be placed, send an urgent Telegram message and keep retrying.** New real buys stop until it is fixed.
 - Every trading day at 09:05 and 15:40, check that each real trade has the right number of shares and one active stop. Report any difference. Renew a GTT before it expires.
 - A GTT becomes a limit order, so a very large fall can jump past it. If the price is below the stop and the shares are still held, warn the owner and offer a **Sell now** button.
-- After a split or bonus, replace the stop.
+- After a split or bonus, replace the stop. A real crash looks the same from prices, so the owner is asked first.
 - **Day 120:** at 15:15, cancel the stop and send a limit sell. If it isn't filled by 15:25, put the stop back and try again the next day.
-- If the owner sells the shares in the Angel One app, close the trade and cancel the stop. Never sell shares the owner bought separately: sell at most the number this plan bought.
+- When the app did not see how something ended, it **asks with Telegram buttons** and changes nothing by itself: shares missing from the account (sold by hand?), a stop or sale that ended unseen, and a buy from an earlier day.
+- If the owner says he sold the shares in the Angel One app, close the trade and cancel the stop. Never sell shares the owner bought separately: sell at most the number this plan bought.
 
 ### 16.5 Keeping other parts of the app away
 
@@ -482,7 +483,10 @@ Stages 2 and 3 show that the **software** works, not that the **plan** makes mon
 1. **Permission to sell.** Selling delivered shares through the API normally needs DDPI on the account, or a TPIN approval each time. If DDPI isn't active, the stop may not be able to sell. The app must refuse real buys until this is confirmed.
 2. Whether a GTT sell is accepted on the buy day and the day after, before the shares are delivered.
 3. How long a GTT stays active, and how many are allowed.
-4. **One-share test, with the owner present:** buy one share of a low-priced stock, place the stop, change it, cancel it and sell the share.
+4. What happens to a GTT on the morning of a split or bonus. If Angel One keeps it at the old price, it sells all the shares at the open, and the new shares arrive later without a stop. The code does not solve this.
+5. **One-share test, with the owner present:** buy one share of a low-priced stock, place the stop, read it back, find it in the list, restart the app, cancel it and sell the share. Also:
+   - Keep one share overnight, to see how Angel One shows it the next morning.
+   - Let one stop fire, to learn its real status names and how its sale looks in the order book.
 
 ### 16.8 Extra code and tests
 

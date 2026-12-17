@@ -41,7 +41,7 @@ function setup(files: Record<string, DayFile | Error>, last: string | null = '20
     renames: async (): Promise<Rename[]> => [],
     shares: jest.fn(async () => new Map([['ABC', 7]])),
   };
-  const live = { evening: jest.fn(async () => undefined), morning: jest.fn(async () => undefined) };
+  const live = { evening: jest.fn(async () => undefined), morning: jest.fn(async () => undefined), killSwitch: async () => ({ attempted: 0, sent: 0 }) };
   const job = new SwingPlanNightlyService(repo as never, nse as never, { SWING_PLAN: mode }, {
     send: async (_key, text) => { sent.push(text); return true; },
     entryAllowed: async () => allowed,

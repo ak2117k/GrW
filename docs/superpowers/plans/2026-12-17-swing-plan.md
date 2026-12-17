@@ -219,6 +219,6 @@ expect(checkLimits(S, { ...F, freeCash: null })).toEqual({ ok: false, reason: 'C
 ### Task 8: Turn on real trading (with the owner, last)
 
 - [ ] **Step 1:** Check DDPI with the owner (spec 16.7).
-- [ ] **Step 2:** One-share test with the owner present: buy, set the stop, cancel it, sell. The owner approves each order.
+- [ ] **Step 2:** One-share test with the owner present: the full list is in spec 16.7. The owner approves each order.
 - [ ] **Step 3:** After 10 good paper days, the owner chooses **Button** on the page.
 - [ ] **Step 4:** After 10 correct real buys and one completed sale, the owner may choose **Automatic**.

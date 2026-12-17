@@ -4807,6 +4807,12 @@ model SwingPlanRealTrade {
   soldValue     Float    @default(0) @map("sold_value")
   stopId        String?  @map("stop_id")
   stopPrice     Float    @map("stop_price")
+  /// The last look confirmed the stop.
+  stopOk        Boolean  @default(false) @map("stop_ok")
+  /// The kill switch asked for a sale that is not done yet.
+  killSale      Boolean  @default(false) @map("kill_sale")
+  /// Part of the price factor that the owner called a real fall, not a split.
+  fallFactor    Float    @default(1) @map("fall_factor")
   exitDay       String?  @map("exit_day")
   reason        String? // STOP | DAY_120 | KILL_SWITCH | OWNER
   createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)

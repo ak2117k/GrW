@@ -11,7 +11,7 @@ function setup(opts: { quotes?: [string, SwingQuote][]; last?: string; mode?: st
   const sent: string[] = [];
   const repo = { lastDay: async () => opts.last ?? '20261217', waitingSignals: async () => opts.signals ?? [signal('ABC', 100), signal('XYZ', 100)] };
   const prices = { quotes: jest.fn(async () => new Map(opts.quotes ?? [['ABC', quote(98)], ['XYZ', quote(97.9)]])) };
-  const live = { evening: jest.fn(async () => undefined), morning: jest.fn(async () => undefined) };
+  const live = { evening: jest.fn(async () => undefined), morning: jest.fn(async () => undefined), killSwitch: async () => ({ attempted: 0, sent: 0 }) };
   const job = new SwingPlanMorningService(repo as never, new SwingOpenCheckService(repo as never, prices as never), { SWING_PLAN: opts.mode ?? 'paper' }, {
     send: async (_key, text) => { sent.push(text); return true; },
     entryAllowed: async () => opts.allowed ?? true,

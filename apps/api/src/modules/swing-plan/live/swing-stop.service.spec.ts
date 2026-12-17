@@ -1,11 +1,11 @@
 import type { SwingPlanRealTrade } from '@prisma/client';
 import { FakeBroker } from './testing/fake-broker';
 import { FakeLiveRepo } from './testing/fake-live';
-import { SwingStopService } from './swing-stop.service';
+import { hasStop, SwingStopService } from './swing-stop.service';
 
 const at = (day: string, time: string) => new Date(`${day}T${time}+05:30`);
 /** 48 ABC bought at 415.40 on Friday 18 December. */
-const trade = (over: Partial<SwingPlanRealTrade> = {}) => ({ id: 'sig1', version: 'v', symbol: 'ABC', tradingsymbol: 'ABC-EQ', token: '11', tick: 0.05, buyDay: '20261218', qty: 48, buy: 415.4, sold: 0, soldValue: 0, stopId: null, stopPrice: 332.3, exitDay: null, reason: null, ...over }) as SwingPlanRealTrade;
+const trade = (over: Partial<SwingPlanRealTrade> = {}) => ({ id: 'sig1', version: 'v', symbol: 'ABC', tradingsymbol: 'ABC-EQ', token: '11', tick: 0.05, buyDay: '20261218', qty: 48, buy: 415.4, sold: 0, soldValue: 0, stopId: null, stopPrice: 332.3, stopOk: false, killSale: false, fallFactor: 1, exitDay: null, reason: null, ...over }) as SwingPlanRealTrade;
 
 function setup(over: Partial<SwingPlanRealTrade> = {}, time = '10:00:00', day = '2026-12-18') {
   const repo = new FakeLiveRepo();
@@ -43,6 +43,48 @@ describe('SwingStopService.ensureStop', () => {
     t.t.sold = 8;
     expect(await t.service.ensureStop('sig1')).toBe('ACTIVE');
     expect(t.broker.active()).toEqual([expect.objectContaining({ qty: 40 })]);
+  });
+  it('makes no second stop when the app was restarted while the first one was being made', async () => {
+    const t = setup();
+    const create = t.broker.createStop.bind(t.broker);
+    t.broker.createStop = async (s) => { await create(s); throw new Error('the process died'); };
+    await expect(t.service.ensureStop('sig1')).rejects.toThrow('died');
+    t.broker.createStop = create;
+    expect(await t.service.ensureStop('sig1')).toBe('ACTIVE');
+    expect(t.broker.rules).toHaveLength(1);
+  });
+  it('leaves no stop behind when the trade closes while the stop is being made', async () => {
+    const t = setup();
+    const create = t.broker.createStop.bind(t.broker);
+    t.broker.createStop = async (s) => { const r = await create(s); t.t.exitDay = '20261218'; return r; };
+    await t.service.ensureStop('sig1');
+    expect(t.broker.active()).toEqual([]);
+  });
+  it('makes no stop for shares whose sale is booked at the same moment', async () => {
+    const t = setup();
+    t.repo.unsettled = async () => { Object.assign(t.t, { sold: 48, exitDay: '20261218' }); return []; };
+    await t.service.ensureStop('sig1');
+    expect(t.broker.rules).toEqual([]);
+  });
+  it('counts as a stop only while it is confirmed', async () => {
+    const t = setup();
+    await t.service.ensureStop('sig1');
+    expect(hasStop(t.t)).toBe(true);
+    t.broker.silent = true;
+    await t.service.ensureStop('sig1');
+    expect(hasStop(t.t)).toBe(false);
+    t.broker.silent = false;
+    await t.service.ensureStop('sig1');
+    expect(hasStop(t.t)).toBe(true);
+  });
+  it('warns when a sale has had no clear answer for 3 minutes', async () => {
+    const t = setup();
+    t.repo.orders.push({ id: 'o', signalId: 'sig1', side: 'SELL', via: 'OWNER', status: 'CLAIMED', brokerOrderId: null, day: '20261218', createdAt: t.clock.now() } as never);
+    await t.service.ensureStop('sig1');
+    expect(t.sent).toEqual([]);
+    t.clock.at = at('2026-12-18', '10:03:00');
+    expect(await t.service.ensureStop('sig1')).toBe('MISSING');
+    expect(t.sent[0]).toMatch(/URGENT[\s\S]*sale/);
   });
   it('does not add a second stop when Angel One does not answer about the first', async () => {
     const t = setup();
@@ -82,19 +124,26 @@ describe('SwingStopService.ensureStop', () => {
   });
 
   describe('when the long stop is refused', () => {
-    it('uses a one-day stop order, and a long stop the next morning', async () => {
+    it('uses a one-day stop order', async () => {
       const t = setup();
       t.broker.stops = 'REFUSE';
       expect(await t.service.ensureStop('sig1')).toBe('ACTIVE');
       expect(t.broker.sent).toEqual([expect.objectContaining({ side: 'SELL', qty: 48, trigger: 332.3, limitPrice: 325.65 })]);
       expect(await t.service.ensureStop('sig1')).toBe('ACTIVE');
       expect(t.broker.sent).toHaveLength(1);
+    });
+    it('asks the owner when nobody saw how a one-day stop ended', async () => {
+      const t = setup();
+      t.broker.stops = 'REFUSE';
+      await t.service.ensureStop('sig1');
       t.clock.at = at('2026-12-21', '09:05:00');
       t.broker.stops = 'OK';
       t.broker.book = [];
-      expect(await t.service.ensureStop('sig1')).toBe('ACTIVE');
-      expect(t.broker.active()).toHaveLength(1);
+      expect(await t.service.ensureStop('sig1')).toBe('ASK');
+      expect(t.broker.active()).toEqual([]);
+      expect(await t.service.settleAsked('sig1', false)).toContain('Stop set at Rs 332.30');
       expect(t.repo.orders[0].status).toBe('CANCELLED');
+      expect(t.broker.active()).toHaveLength(1);
     });
     it('sends an urgent message when the one-day stop is refused too, and keeps trying', async () => {
       const t = setup();
@@ -132,7 +181,7 @@ describe('SwingStopService.ensureStop', () => {
   });
   it('leaves a trade alone while it is being sold, or is closed', async () => {
     const t = setup();
-    t.repo.orders.push({ id: 'o', signalId: 'sig1', side: 'SELL', via: 'DAY_120', status: 'PLACED', day: '20261218' } as never);
+    t.repo.orders.push({ id: 'o', signalId: 'sig1', side: 'SELL', via: 'DAY_120', status: 'PLACED', brokerOrderId: 'A1', day: '20261218' } as never);
     await t.service.ensureStop('sig1');
     t.repo.orders.length = 0;
     t.t.exitDay = '20261218';
@@ -176,19 +225,42 @@ describe('SwingStopService.ensureStop', () => {
       const t = await fired({ status: 'complete', filledshares: 5, quantity: 5, averageprice: 331 });
       expect(t.t.sold).toBe(0);
     });
-    it('sets a new stop the next morning when the shares are still there', async () => {
+    it('asks the owner when its sale is not found: the shares in the account may be his own', async () => {
       const t = await fired(null, '09:05:00');
-      expect(t.result).toBe('ACTIVE');
-      expect(t.broker.active()).toHaveLength(1);
+      expect(t.result).toBe('MISSING'); // the order book may be late
+      t.clock.at = at('2026-12-21', '09:20:00');
+      expect(await t.service.ensureStop('sig1')).toBe('ASK');
+      expect(t.broker.active()).toEqual([]);
     });
-    it('sets none when the shares are not there either', async () => {
+    it('does not take an order at another price for the stop’s sale', async () => {
+      const t = await fired({ status: 'complete', filledshares: 48, averageprice: 350, price: 350 });
+      expect(t.t.sold).toBe(0);
+    });
+    it('takes the live sale, not one that ended earlier the same day', async () => {
       const t = setup();
       await t.service.ensureStop('sig1');
-      t.broker.rules[0].state = 'FIRED';
-      t.broker.held = new Map();
-      t.clock.at = at('2026-12-21', '09:05:00');
-      expect(await t.service.ensureStop('sig1')).toBe('MISSING');
-      expect(t.broker.active()).toEqual([]);
+      t.broker.book.push({ orderid: 'X0', status: 'cancelled', symboltoken: '11', transactiontype: 'SELL', quantity: 48, filledshares: 0 });
+      t.broker.fire();
+      await t.service.ensureStop('sig1');
+      expect(t.broker.rules).toHaveLength(1);
+    });
+    describe('the owner’s answer', () => {
+      it('sold: closes the trade', async () => {
+        const t = await fired(null, '09:05:00');
+        expect(await t.service.settleAsked('sig1', true)).toContain('SOLD 48 ABC');
+        expect(t.t).toMatchObject({ sold: 48, soldValue: 48 * 332.3, exitDay: '20261221', reason: 'STOP' });
+      });
+      it('still held: sets a new stop', async () => {
+        const t = await fired(null, '09:05:00');
+        await t.service.settleAsked('sig1', false);
+        expect(t.broker.active()).toHaveLength(1);
+      });
+      it('changes nothing when the question is out of date', async () => {
+        const t = setup();
+        await t.service.ensureStop('sig1');
+        expect(await t.service.settleAsked('sig1', true)).toContain('out of date');
+        expect(t.t.sold).toBe(0);
+      });
     });
   });
 });
@@ -204,11 +276,19 @@ describe('SwingStopService.removeStop', () => {
     expect(await t.service.removeStop('sig1')).toBe(true);
     expect(t.t.stopId).toBeNull();
   });
-  it('says no when the stop has already been used', async () => {
+  it('says no when the stop has been used and its sale is not found', async () => {
     const t = setup();
     await t.service.ensureStop('sig1');
     t.broker.rules[0].state = 'FIRED';
     expect(await t.service.removeStop('sig1')).toBe(false);
+  });
+  it('cancels the waiting sale of a used stop, and keeps what it sold', async () => {
+    const t = setup();
+    await t.service.ensureStop('sig1');
+    t.broker.fire({ filledshares: 20, averageprice: 326 });
+    expect(await t.service.removeStop('sig1')).toBe(true);
+    expect(t.broker.book[0].status).toBe('cancelled');
+    expect(t.t).toMatchObject({ sold: 20, soldValue: 20 * 326, stopId: null, exitDay: null });
   });
   it('cancels a one-day stop', async () => {
     const t = setup();

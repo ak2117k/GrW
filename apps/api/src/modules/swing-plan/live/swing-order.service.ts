@@ -16,7 +16,7 @@ import { type Clock, istDay, marketOpen, REAL_CLOCK, tradingDay } from './market
 import { type SwingInstrument, SwingBroker } from './swing-broker';
 import { baseName } from './swing-held.port';
 import { SwingLiveRepository } from './swing-live.repository';
-import { hasStop, heldShares, soldText, SwingStopService } from './swing-stop.service';
+import { BOOK_LATE_MS, hasStop, heldShares, soldText, SwingStopService } from './swing-stop.service';
 
 const OPEN_MIN = 9 * 60 + 15;
 const LAST_BUY_MIN = 15 * 60;
@@ -28,6 +28,8 @@ const POLL_MS = 5_000;
 const BELOW_PRICE = 0.01;
 /** The day-120 sale is given up here, so the stop can be set again before the close. */
 const DAY_120_UNTIL = 15 * 60 + 25;
+/** Note on a buy that was under way when the kill switch was used: its shares are sold when they arrive. */
+const KILLED = 'kill switch';
 
 const LIMITS: Record<LimitReason, string> = {
   PRICE_TOO_HIGH: 'one share costs more than the money per trade',
@@ -51,7 +53,6 @@ export class SwingOrderService {
   private readonly log = new Logger(SwingOrderService.name);
   private queue: Promise<unknown> = Promise.resolve();
   private following: Promise<void> | null = null;
-  private killedAt = 0;
 
   constructor(
     private readonly repo: SwingLiveRepository,
@@ -100,6 +101,7 @@ export class SwingOrderService {
     const [trades, waiting] = await Promise.all([this.repo.openTrades(), this.repo.unsettled()]);
     if (trades.some((t) => t.symbol === signal.symbol)) return no('the plan already holds it');
     if (trades.some((t) => !hasStop(t))) return no('a stock already bought has no stop yet');
+    if (waiting.some((o) => o.side === 'BUY' && o.day < day)) return no('nobody knows yet whether an older buy went through');
     if (waiting.some((o) => o.symbol === signal.symbol && o.signalId !== signalId)) return no('an older order for it is not settled');
     const instrument = await this.broker.instrument(signal.symbol);
     if (!instrument) return no('its Angel One details were not found');
@@ -126,7 +128,7 @@ export class SwingOrderService {
     const order = await this.repo.claim({ key: `${PLAN_VERSION}:${signalDay}:${symbol}`, signalId, symbol, ...instrument, side: 'BUY', via, day, qty, limitPrice, tag, settings });
     if (!order) return { result: 'DUPLICATE', text: `${symbol}: already ordered. Nothing was sent again.` };
 
-    const answer = await this.broker.placeAndFind({ tradingsymbol: instrument.tradingsymbol, token: instrument.token, side: 'BUY', qty, limitPrice }, tag, async () => this.locked() ?? ((await this.deps.entryAllowed()) ? null : 'the kill switch is on'), this.clock.sleep);
+    const answer = await this.broker.placeAndFind({ tradingsymbol: instrument.tradingsymbol, token: instrument.token, side: 'BUY', qty, limitPrice }, tag, () => this.changedMind(signalId), this.clock.sleep);
     this.log.warn(`[swing-plan] ${via} buy ${qty} ${symbol} at ${limitPrice} (${tag}): ${answer.status}`);
     switch (answer.status) {
       case 'PLACED':
@@ -134,7 +136,7 @@ export class SwingOrderService {
         this.followSoon();
         return { result: 'PLACED', text: `Order sent: buy ${qty} ${symbol} at up to ${price(limitPrice)}.` };
       case 'UNCERTAIN':
-        await this.repo.updateOrder(order.id, { status: 'UNCERTAIN', note: answer.message });
+        await this.repo.updateOrder(order.id, { status: 'UNCERTAIN', note: (await this.deps.entryAllowed()) ? answer.message : KILLED });
         this.followSoon();
         return { result: 'UNCERTAIN', text: `${symbol}: Angel One gave no clear answer, so the order may exist. Check the Angel One app. It will not be sent again.` };
       case 'REJECTED':
@@ -144,6 +146,17 @@ export class SwingOrderService {
         await this.repo.updateOrder(order.id, { status: 'FAILED', note: answer.message });
         return { result: 'BLOCKED', text: `Not bought: ${answer.message}.` };
     }
+  }
+
+  /** The last look before sending: the checks take some seconds, and a Skip or Pause in that time counts. */
+  private async changedMind(signalId: string): Promise<string | null> {
+    const off = this.locked();
+    if (off) return off;
+    if (!(await this.deps.entryAllowed())) return 'the kill switch is on';
+    const s = await this.settings.read().catch(() => null);
+    if (!s) return 'the settings could not be read';
+    if (s.paused || s.mode === 'OFF') return 'buying was switched off';
+    return (await this.repo.signal(signalId))?.choice === 'SKIP' ? 'you skipped it' : null;
   }
 
   /**
@@ -163,10 +176,14 @@ export class SwingOrderService {
       const quote = (await this.prices.quotes([t.symbol])).get(t.symbol);
       if (!quote) return no('its price could not be read');
       const shares = await this.broker.shares();
-      const qty = Math.min(heldShares(t), shares?.get(baseName(t.tradingsymbol)) ?? (shares ? 0 : Infinity));
-      if (!qty) return no('Angel One shows no such shares');
+      const most = shares ? shares.get(baseName(t.tradingsymbol)) ?? 0 : Infinity;
+      if (!most) return no('Angel One shows no such shares');
       stopTouched = true;
       if (!(await this.stops.remove(t))) return no('its stop could not be cancelled');
+      // The stop may have sold some just now.
+      const left = await this.repo.trade(t.id);
+      if (!left || left.exitDay) return no('its stop has already sold it');
+      const qty = Math.min(heldShares(left), most);
 
       const n = orders.filter((o) => o.side === 'SELL').length;
       const tag = `sx${n.toString(36)}${t.id.slice(-16)}`;
@@ -191,11 +208,22 @@ export class SwingOrderService {
 
   /** The kill switch: cancels unfilled buys and sells every real trade. Shares bought meanwhile are sold when they arrive. */
   async sellAll(): Promise<{ attempted: number; sent: number }> {
-    this.killedAt = this.clock.now().getTime();
-    for (const o of await this.repo.unsettled()) if (o.side === 'BUY' && o.brokerOrderId) await this.broker.cancel(o.brokerOrderId);
+    for (const o of await this.repo.unsettled()) {
+      if (o.side !== 'BUY') continue;
+      await this.repo.updateOrder(o.id, { note: KILLED });
+      if (o.brokerOrderId) await this.broker.cancel(o.brokerOrderId);
+    }
     const trades = await this.repo.openTrades();
+    // Marked first, so the 5-minute look tries again whatever happens here.
+    for (const t of trades) await this.repo.updateTrade(t.id, { killSale: true });
     let sent = 0;
-    for (const t of trades) if ((await this.sell(t.id, 'KILL_SWITCH')).result === 'PLACED') sent++;
+    for (const t of trades) {
+      try {
+        if ((await this.sell(t.id, 'KILL_SWITCH')).result === 'PLACED') sent++;
+      } catch (err) {
+        this.log.error(`[swing-plan] kill switch, ${t.symbol}: ${err instanceof Error ? err.message : err}`);
+      }
+    }
     this.followSoon();
     return { attempted: trades.length, sent };
   }
@@ -245,7 +273,9 @@ export class SwingOrderService {
     const mine = id ? findOrderFill(book, id) : null;
     if (!id || !mine) {
       // By now the order book is complete: an order that is not in it never existed.
-      if (istMinutes(this.clock.now()) >= CLOSE_MIN && !o.brokerOrderId) await this.close(o, 'CANCELLED', "it is not in Angel One's order book");
+      // A sale waits less: its shares have no stop meanwhile.
+      const complete = istMinutes(this.clock.now()) >= CLOSE_MIN || (o.side === 'SELL' && this.clock.now().getTime() - o.createdAt.getTime() >= BOOK_LATE_MS);
+      if (complete && !o.brokerOrderId) await this.close(o, 'CANCELLED', "it is not in Angel One's order book");
       return false;
     }
     if (!o.brokerOrderId) await this.repo.updateOrder(o.id, { status: 'PLACED', brokerOrderId: id });
@@ -269,8 +299,11 @@ export class SwingOrderService {
   private async bought(o: SwingPlanOrder, qty: number, paid: number): Promise<void> {
     const t = await this.repo.fillBuy(o, qty, paid, stopPrice(paid, o.tick));
     if (!t) return;
-    const killed = this.clock.now().getTime() - this.killedAt < 5 * FILL_WAIT_MS;
-    if (killed) await this.sell(t.id, 'KILL_SWITCH');
+    const killed = o.note === KILLED;
+    if (killed) {
+      await this.repo.updateTrade(t.id, { killSale: true });
+      await this.sell(t.id, 'KILL_SWITCH');
+    }
     await this.tell(o, `BOUGHT ${t.qty} ${o.symbol} at ${price(t.buy)}. ${killed ? 'The kill switch is on, so it is being sold.' : await this.stopAgain(t.id)}`);
   }
   private async sold(o: SwingPlanOrder, qty: number, at: number): Promise<void> {

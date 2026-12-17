@@ -120,7 +120,8 @@ export class OwnerButtonsService implements OwnerEscalationPort, OnApplicationBo
       this.log.warn(`${LOG} owner buttons: ignored a tap (${why}) chat=${cq.message?.chat?.id ?? '?'} from=${cq.from?.id ?? '?'}`);
       return this.answer(cq, 'not allowed');
     }
-    if (cq.data?.startsWith('sw:')) return this.swingTap(cq, now);
+    // Not awaited: a slow swing order must not hold up the Exit button of another trade.
+    if (cq.data?.startsWith('sw:')) return void this.swingTap(cq, now).catch((err) => this.log.error(`${LOG} swing plan button ${cq.data}: ${(err as Error)?.message}`));
     const m = /^(x|h|bx|bh):(.+)$/.exec(cq.data ?? '');
     if (!m) return this.answer(cq, 'unknown button');
     const [, kind, id] = m;

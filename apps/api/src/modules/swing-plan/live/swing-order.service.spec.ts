@@ -22,7 +22,7 @@ function setup(opts: { env?: Record<string, string | undefined>; time?: string; 
     cancel: jest.fn(async () => undefined),
     placeAndFind: SwingBroker.prototype.placeAndFind,
   };
-  const stops = { ensureStop: jest.fn(async (id: string) => { repo.trades.find((x) => x.id === id)!.stopId = 'G1'; return 'ACTIVE'; }) };
+  const stops = { ensureStop: jest.fn(async (id: string) => { Object.assign(repo.trades.find((x) => x.id === id)!, { stopId: 'G1', stopOk: true }); return 'ACTIVE'; }) };
   const env = { SWING_PLAN: 'paper', SWING_PLAN_LIVE_ALLOWED: 'true', LIVE_TRADING_ENABLED: 'true', ...opts.env };
   const opens = { check: jest.fn(async () => [{ id: 'sig1', symbol: 'ABC', close: 412.5, open: 415, ltp: opts.ltp ?? 413, verdict: opts.verdict ?? 'BUY' }]) };
   const make = () => new SwingOrderService(repo as never, new LiveSettingsService(repo as never, env), opens as never, broker as unknown as SwingBroker, stops as never, {} as never, env, { send: async (_k, t) => { sent.push(t); return true; }, entryAllowed: async () => state.allowed }, clock);
@@ -80,6 +80,8 @@ describe('SwingOrderService.buy', () => {
     ['the signal was not a buy', {}, (t) => { t.repo.signals[0].result = 'WEAK_MARKET'; }],
     ['the stock is already held for real', {}, (t) => { t.repo.trades.push({ id: 'old', symbol: 'ABC', qty: 1, buy: 1, sold: 0, exitDay: null } as never); }],
     ['a bought stock has no stop', {}, (t) => { t.repo.trades.push({ id: 'old', symbol: 'XYZ', qty: 1, buy: 1, sold: 0, stopId: null, exitDay: null } as never); }],
+    ['a stop could not be confirmed', {}, (t) => { t.repo.trades.push({ id: 'old', symbol: 'XYZ', qty: 1, buy: 1, sold: 0, stopId: 'G1', stopOk: false, exitDay: null } as never); }],
+    ['nobody knows whether an older buy went through', {}, (t) => { t.repo.orders.push({ id: 'x', key: 'old', symbol: 'XYZ', side: 'BUY', status: 'PLACED', day: '20261217', qty: 1, limitPrice: 1, createdAt: at('09:00:00') } as never); }],
     ['a stop is unclear', {}, (t) => { t.repo.trades.push({ id: 'old', symbol: 'XYZ', qty: 1, buy: 1, sold: 0, stopId: '?', exitDay: null } as never); }],
     ['an older order on the stock is unclear', {}, (t) => { t.repo.orders.push({ id: 'x', key: 'old', symbol: 'ABC', side: 'BUY', status: 'UNCERTAIN', day: '20261210', qty: 1, limitPrice: 1, createdAt: at('09:00:00') } as never); }],
   ])('sends nothing when %s', async (_n, opts, change) => {
@@ -112,6 +114,17 @@ describe('SwingOrderService.buy', () => {
     t.broker.freeCash.mockImplementation(async () => 5_00_000);
     const claim = t.repo.claim.bind(t.repo);
     t.repo.claim = async (o) => { t.state.allowed = false; return claim(o); };
+    expect((await t.service.buy('sig1', 'BUTTON')).result).toBe('BLOCKED');
+    expect(t.repo.orders[0].status).toBe('FAILED');
+  });
+  it.each<[string, (t: ReturnType<typeof setup>) => void]>([
+    ['Skip', (t) => { t.repo.signals[0].choice = 'SKIP'; }],
+    ['Pause', (t) => { Object.assign(t.repo.saved!, { paused: true }); }],
+    ['Off', (t) => { Object.assign(t.repo.saved!, { mode: 'OFF' }); }],
+  ])('stops when the owner chooses %s between the check and the sending', async (_n, change) => {
+    const t = setup();
+    const claim = t.repo.claim.bind(t.repo);
+    t.repo.claim = async (o) => { change(t); return claim(o); };
     expect((await t.service.buy('sig1', 'BUTTON')).result).toBe('BLOCKED');
     expect(t.repo.orders[0].status).toBe('FAILED');
   });

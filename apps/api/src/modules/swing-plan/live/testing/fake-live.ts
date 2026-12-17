@@ -33,7 +33,7 @@ export class FakeLiveRepo {
   }
   async fillBuy(o: SwingPlanOrder, qty: number, price: number, stop: number) {
     if (!(await this.updateOrder(o.id, { status: qty < o.qty ? 'PARTIAL' : 'FILLED', fillQty: qty, fillPrice: price }))) return null;
-    const trade = { id: o.signalId, version: 'v', symbol: o.symbol, tradingsymbol: o.tradingsymbol, token: o.token, tick: o.tick, buyDay: o.day, qty, buy: price, sold: 0, soldValue: 0, stopId: null, stopPrice: stop, exitDay: null, reason: null, createdAt: this.now(), updatedAt: this.now() };
+    const trade = { id: o.signalId, version: 'v', symbol: o.symbol, tradingsymbol: o.tradingsymbol, token: o.token, tick: o.tick, buyDay: o.day, qty, buy: price, sold: 0, soldValue: 0, stopId: null, stopPrice: stop, stopOk: false, killSale: false, fallFactor: 1, exitDay: null, reason: null, createdAt: this.now(), updatedAt: this.now() };
     this.trades.push(trade);
     return trade;
   }
@@ -41,6 +41,7 @@ export class FakeLiveRepo {
   async updateTrade(id: string, patch: TradePatch) {
     const t = this.trades.find((x) => x.id === id && !x.exitDay);
     if (t) Object.assign(t, patch);
+    return !!t;
   }
   async ordersOf(id: string) { return this.orders.filter((o) => o.signalId === id); }
   async fillSell(o: SwingPlanOrder, qty: number, price: number) {

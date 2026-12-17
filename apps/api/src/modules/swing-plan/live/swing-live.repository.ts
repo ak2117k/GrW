@@ -13,7 +13,7 @@ const UNSETTLED = { in: ['CLAIMED', 'PLACED', 'UNCERTAIN'] };
 
 export type NewOrder = Pick<SwingPlanOrder, 'key' | 'signalId' | 'symbol' | 'tradingsymbol' | 'token' | 'tick' | 'side' | 'via' | 'day' | 'qty' | 'limitPrice' | 'tag'> & { settings?: LiveSettings };
 export type OrderPatch = Partial<Pick<SwingPlanOrder, 'status' | 'note' | 'brokerOrderId' | 'fillQty' | 'fillPrice'>>;
-export type TradePatch = Partial<Pick<SwingPlanRealTrade, 'stopId' | 'stopPrice' | 'buy' | 'qty' | 'sold' | 'symbol' | 'tradingsymbol' | 'token' | 'tick'>>;
+export type TradePatch = Partial<Pick<SwingPlanRealTrade, 'stopId' | 'stopPrice' | 'stopOk' | 'killSale' | 'fallFactor' | 'buy' | 'qty' | 'sold' | 'symbol' | 'tradingsymbol' | 'token' | 'tick'>>;
 
 /** Real-money settings, orders and trades of the swing plan. */
 @Injectable()
@@ -110,9 +110,9 @@ export class SwingLiveRepository {
   trade(id: string): Promise<SwingPlanRealTrade | null> {
     return this.prisma.swingPlanRealTrade.findFirst({ where: { id, version } });
   }
-  /** Only while the trade is open. */
-  async updateTrade(id: string, data: TradePatch): Promise<void> {
-    await this.prisma.swingPlanRealTrade.updateMany({ where: { id, exitDay: null }, data });
+  /** Only while the trade is open. False when it is closed. */
+  async updateTrade(id: string, data: TradePatch): Promise<boolean> {
+    return (await this.prisma.swingPlanRealTrade.updateMany({ where: { id, exitDay: null }, data })).count === 1;
   }
   /** What the buy order got, the price factor of splits since the signal day (1 = none), and the stock's name today. */
   async splitFacts(t: SwingPlanRealTrade): Promise<{ factor: number; fillPrice: number; fillQty: number; symbol: string } | null> {

@@ -35,6 +35,12 @@ export class FakeBroker {
     if (this.silent) return undefined;
     return this.active().find((r) => r.token === token && r.qty === qty && r.trigger === trigger)?.id ?? null;
   }
+  /** The price fell past the stop: Angel One has sent its sale to the exchange, where it waits unfilled. */
+  fire(over: Record<string, unknown> = {}) {
+    const rule = this.active()[0];
+    rule.state = 'FIRED';
+    this.book.push({ orderid: `X${this.book.length + 1}`, ordertag: '', status: 'open', symboltoken: rule.token, transactiontype: 'SELL', quantity: rule.qty, filledshares: 0, price: rule.limit, ...over });
+  }
   active() { return this.rules.filter((r) => r.state === 'ACTIVE'); }
 
   async place(o: BrokerOrder, tag: string, lastCheck: () => Promise<string | null>): Promise<Placement> {
@@ -59,5 +65,6 @@ export class FakeBroker {
   }
   async shares() { return this.held; }
   async freeCash() { return this.cash; }
-  async instrument(symbol: string) { return { token: '11', tradingsymbol: `${symbol}-EQ`, tick: 0.05 }; }
+  series = 'EQ';
+  async instrument(symbol: string) { return { token: this.series === 'EQ' ? '11' : '12', tradingsymbol: `${symbol}-${this.series}`, tick: 0.05 }; }
 }

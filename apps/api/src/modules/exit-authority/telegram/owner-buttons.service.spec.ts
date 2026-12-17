@@ -40,7 +40,7 @@ function alarm(over: Partial<AlarmRow> = {}): AlarmRow {
   };
 }
 
-function setup(opts: { ownerExit?: boolean; live?: boolean; ownerUserId?: string; trackerMessageId?: number | null } = {}) {
+function setup(opts: { ownerExit?: boolean; live?: boolean; ownerUserId?: string; trackerMessageId?: number | null; swing?: { tap: jest.Mock } } = {}) {
   const rows: AlarmRow[] = [];
   const trackers: TrackerRef[] = [{ id: 'trk1', userId: 'owner1', symbol: 'NIFTY25DEC26000CE', status: 'OPEN' }];
   const repo = {
@@ -79,6 +79,7 @@ function setup(opts: { ownerExit?: boolean; live?: boolean; ownerUserId?: string
     state,
     messages,
     opts.ownerExit === false ? undefined : ownerExit,
+    opts.swing,
   );
   return { rows, trackers, repo, esc, telegram, ownerExit, svc, messages };
 }
@@ -192,6 +193,32 @@ describe('OwnerButtonsService', () => {
       delete cq.message!.date;
       await svc.handleCallback(cq, NOW);
       expect(ownerExit.exitAsOwner).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('swing plan buttons (sw:)', () => {
+    it('go to the swing plan, and only there', async () => {
+      const swing = { tap: jest.fn(async () => undefined) };
+      const { svc, ownerExit } = setup({ swing });
+      const cq = tap('sw:b:sig1');
+      await svc.handleCallback(cq, NOW);
+      expect(swing.tap).toHaveBeenCalledWith(cq, NOW);
+      expect(ownerExit.exitAsOwner).not.toHaveBeenCalled();
+    });
+    it('are refused from anyone but the owner', async () => {
+      const swing = { tap: jest.fn(async () => undefined) };
+      const { svc, telegram } = setup({ swing, ownerUserId: '4242' });
+      await svc.handleCallback(tap('sw:c:sig1:1', CHAT, { fromId: 1 }), NOW);
+      await svc.handleCallback(tap('sw:c:sig1:1', 'other', { fromId: 4242 }), NOW);
+      expect(swing.tap).not.toHaveBeenCalled();
+      expect(telegram.answerCallback).toHaveBeenLastCalledWith('cq1', 'not allowed');
+    });
+    it('say so when the swing plan is not there or fails', async () => {
+      for (const swing of [undefined, { tap: jest.fn(async () => { throw new Error('x'); }) }]) {
+        const { svc, telegram } = setup({ swing });
+        await svc.handleCallback(tap('sw:b:sig1'), NOW);
+        expect(telegram.answerCallback).toHaveBeenCalledWith('cq1', 'That did not work. Check the Swing Plan page');
+      }
     });
   });
 

@@ -3,6 +3,7 @@
  * (docs/superpowers/specs/2026-11-27-trade-agent-exit-authority-design.md).
  * Consumers inject these with @Optional() @Inject(TOKEN); an absent port means the feature is off for them.
  */
+import type { TelegramCallbackQuery } from './telegram/telegram-bot.client';
 
 export type AlarmUrgency = 'normal' | 'urgent' | 'deadline';
 export type AlarmRule =
@@ -109,6 +110,12 @@ export const EXIT_EXECUTION_READER = Symbol('EXIT_EXECUTION_READER');
 export interface ExitExecutionReaderPort {
   /** The execution row of one verdict (status + reason), or null when none was claimed yet. */
   executionForVerdict(verdictId: string): Promise<{ status: string; reason: string | null } | null>;
+}
+
+/** Taps on the swing plan's own buttons (`sw:`). Implemented by SwingPlanModule, late-bound like the other ports. */
+export const SWING_BUTTONS = Symbol('SWING_BUTTONS');
+export interface SwingButtonsPort {
+  tap(cq: TelegramCallbackQuery, now: Date): Promise<void>;
 }
 
 export const OWNER_ESCALATION = Symbol('OWNER_ESCALATION');

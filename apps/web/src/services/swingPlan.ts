@@ -40,3 +40,34 @@ export interface SwingPlanOverview {
 export async function getSwingPlan(): Promise<SwingPlanOverview> {
   return (await api.get<SwingPlanOverview>('/swing-plan')).data;
 }
+
+/** Real-money settings. Amounts in rupees. */
+export interface SwingPlanSettings {
+  mode: 'OFF' | 'BUTTON' | 'AUTO';
+  paused: boolean;
+  perTrade: number;
+  maxTotal: number;
+  maxPerDay: number;
+  keepFree: number;
+  dailyLoss: number;
+}
+
+export interface SwingPlanSettingsInfo {
+  settings: SwingPlanSettings;
+  /** The server's master lock: real buying can't be turned on. */
+  locked: boolean;
+  autoAllowed: boolean;
+  /** Money in open real trades, and how many there are. */
+  used: number;
+  trades: number;
+  lastChange: { at: string; before: Partial<SwingPlanSettings>; after: Partial<SwingPlanSettings> } | null;
+}
+
+export async function getSwingPlanSettings(): Promise<SwingPlanSettingsInfo> {
+  return (await api.get<SwingPlanSettingsInfo>('/swing-plan/settings')).data;
+}
+
+/** A change that raises the risk is not saved until `confirmed`; the answer lists those changes. */
+export async function saveSwingPlanSettings(settings: SwingPlanSettings, confirmed: boolean): Promise<{ saved: boolean; confirm?: string[] }> {
+  return (await api.put<{ saved: boolean; confirm?: string[] }>('/swing-plan/settings', { settings, confirmed })).data;
+}

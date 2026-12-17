@@ -4695,6 +4695,8 @@ model SwingPlanSignal {
   close     Float
   result    String // BUY | WEAK_MARKET | ALREADY_HOLDING | PROFIT_UNKNOWN | WEAK_OPEN | NOT_TRADED
   settled   Boolean
+  /// The owner's Telegram tap: BUY (buy at the open) | SKIP. Null = no tap.
+  choice    String?
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
   @@unique([version, day, symbol])
@@ -4730,4 +4732,86 @@ model SwingPlanProfit {
 
   @@id([symbol, usableFrom])
   @@map("swing_plan_profit")
+}
+
+/// Real-money settings of the swing plan: one row, id 1. No row = the starting values (real buying Off).
+model SwingPlanSettings {
+  id        Int      @id @default(1)
+  mode      String // OFF | BUTTON | AUTO
+  paused    Boolean
+  perTrade  Int      @map("per_trade")
+  maxTotal  Int      @map("max_total")
+  maxPerDay Int      @map("max_per_day")
+  keepFree  Int      @map("keep_free")
+  dailyLoss Int      @map("daily_loss")
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("swing_plan_settings")
+}
+
+/// Every change of those settings.
+model SwingPlanSettingsHistory {
+  id     String   @id @default(cuid())
+  at     DateTime @default(now()) @db.Timestamptz(6)
+  userId String   @map("user_id")
+  before Json
+  after  Json
+
+  @@index([at])
+  @@map("swing_plan_settings_history")
+}
+
+/// Real orders. The row is saved before Angel One is contacted; `key` can never be used twice.
+model SwingPlanOrder {
+  id            String   @id @default(cuid())
+  key           String   @unique
+  version       String
+  signalId      String   @map("signal_id")
+  symbol        String
+  tradingsymbol String
+  token         String
+  tick          Float
+  side          String // BUY | SELL
+  via           String // BUTTON | AUTO | STOP | DAY_120 | KILL_SWITCH | OWNER
+  day           String
+  qty           Int
+  limitPrice    Float    @map("limit_price")
+  tag           String   @unique
+  brokerOrderId String?  @map("broker_order_id")
+  status        String // CLAIMED | PLACED | UNCERTAIN | FILLED | PARTIAL | REJECTED | CANCELLED | FAILED
+  note          String?
+  fillQty       Int      @default(0) @map("fill_qty")
+  fillPrice     Float?   @map("fill_price")
+  /// The settings used for this buy.
+  settings      Json?
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([version, status])
+  @@index([version, day])
+  @@map("swing_plan_orders")
+}
+
+/// Shares really bought by the swing plan. `id` is the signal's id, so a signal can be bought once only.
+model SwingPlanRealTrade {
+  id            String   @id
+  version       String
+  symbol        String
+  tradingsymbol String
+  token         String
+  tick          Float
+  buyDay        String   @map("buy_day")
+  qty           Int
+  buy           Float
+  sold          Int      @default(0)
+  soldValue     Float    @default(0) @map("sold_value")
+  stopId        String?  @map("stop_id")
+  stopPrice     Float    @map("stop_price")
+  exitDay       String?  @map("exit_day")
+  reason        String? // STOP | DAY_120 | KILL_SWITCH | OWNER
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([version, exitDay])
+  @@map("swing_plan_real_trades")
 }

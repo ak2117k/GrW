@@ -1,0 +1,46 @@
+import type { SwingPlanOrder, SwingPlanRealTrade } from '@prisma/client';
+import { DEFAULT_SETTINGS, type LiveSettings } from '../live-limits';
+import type { NewOrder, OrderPatch } from '../swing-live.repository';
+
+/** The real-money tables in memory, for tests. */
+export class FakeLiveRepo {
+  saved: LiveSettings | null | Error = { ...DEFAULT_SETTINGS, mode: 'BUTTON' };
+  signals = [{ id: 'sig1', day: '20261217', symbol: 'ABC', close: 412.5, result: 'BUY', settled: false, choice: null as string | null }];
+  orders: SwingPlanOrder[] = [];
+  trades: SwingPlanRealTrade[] = [];
+  values = new Map<string, number>();
+  now = () => new Date();
+
+  async settings() {
+    if (this.saved instanceof Error) throw this.saved;
+    return this.saved;
+  }
+  async signal(id: string) { return this.signals.find((s) => s.id === id) ?? null; }
+  async setChoice(id: string, choice: string) { this.signals.find((s) => s.id === id)!.choice = choice; }
+  async claim(o: NewOrder) {
+    if (this.orders.some((x) => x.key === o.key)) return null;
+    const row = { brokerOrderId: null, note: null, fillQty: 0, fillPrice: null, version: 'v', status: 'CLAIMED', createdAt: this.now(), updatedAt: this.now(), id: `o${this.orders.length + 1}`, ...o } as unknown as SwingPlanOrder;
+    this.orders.push(row);
+    return { ...row };
+  }
+  async hasOrder(signalId: string) { return this.orders.some((o) => o.signalId === signalId); }
+  async unsettled() { return this.orders.filter((o) => ['CLAIMED', 'PLACED', 'UNCERTAIN'].includes(o.status)).map((o) => ({ ...o })); }
+  async updateOrder(id: string, patch: OrderPatch) {
+    const row = (this.orders.find((o) => o.id === id)!);
+    if (!['CLAIMED', 'PLACED', 'UNCERTAIN'].includes(row.status)) return false;
+    Object.assign(row, patch);
+    return true;
+  }
+  async fillBuy(o: SwingPlanOrder, qty: number, price: number, stop: number) {
+    if (!(await this.updateOrder(o.id, { status: qty < o.qty ? 'PARTIAL' : 'FILLED', fillQty: qty, fillPrice: price }))) return null;
+    const trade = { id: o.signalId, version: 'v', symbol: o.symbol, tradingsymbol: o.tradingsymbol, token: o.token, tick: o.tick, buyDay: o.day, qty, buy: price, sold: 0, soldValue: 0, stopId: null, stopPrice: stop, exitDay: null, reason: null, createdAt: this.now(), updatedAt: this.now() };
+    this.trades.push(trade);
+    return trade;
+  }
+  async openTrades() { return this.trades.filter((t) => !t.exitDay); }
+  async closedOn(day: string) { return this.trades.filter((t) => t.exitDay === day); }
+  async buysOn(day: string) { return this.orders.filter((o) => o.side === 'BUY' && o.day === day && !['REJECTED', 'CANCELLED', 'FAILED'].includes(o.status)).length; }
+  async lastChange() { return null; }
+  async provenBuys() { return { buttonBuys: 0, sales: 0 }; }
+  async tradedValues() { return this.values; }
+}

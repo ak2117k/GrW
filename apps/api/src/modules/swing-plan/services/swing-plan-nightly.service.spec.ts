@@ -41,11 +41,12 @@ function setup(files: Record<string, DayFile | Error>, last: string | null = '20
     renames: async (): Promise<Rename[]> => [],
     shares: jest.fn(async () => new Map([['ABC', 7]])),
   };
+  const live = { evening: jest.fn(async () => undefined), morning: jest.fn(async () => undefined) };
   const job = new SwingPlanNightlyService(repo as never, nse as never, { SWING_PLAN: mode }, {
     send: async (_key, text) => { sent.push(text); return true; },
     entryAllowed: async () => allowed,
-  });
-  return { repo, nse, asked, sent, job };
+  }, live);
+  return { repo, nse, asked, sent, job, live };
 }
 const ok = (...symbols: string[]): DayFile => ({ status: 'OK', rows: symbols.map(row) });
 
@@ -104,6 +105,18 @@ describe('SwingPlanNightlyService', () => {
     const { job, sent } = setup({ '20261214': ok('ABC'), '20261215': ok('ABC') });
     await job.run(at('2026-12-15T19:00'));
     expect(sent.map((t) => t.split('\n')[0])).toEqual(['SWING PLAN (PAPER) - 14 Dec 2026', 'SWING PLAN (PAPER) - 15 Dec 2026']);
+  });
+  it('hands the signals to real buying after the message', async () => {
+    const { job, repo, sent, live } = setup({ '20261214': ok('ABC') });
+    live.evening.mockImplementation(async () => { expect(sent).toHaveLength(1); });
+    const now = at('2026-12-14T19:00');
+    await job.run(now);
+    expect(live.evening.mock.calls).toEqual([[(await repo.report('20261214')).signals, now]]);
+  });
+  it('offers no real buying while the kill switch is on', async () => {
+    const { job, live } = setup({ '20261214': ok('ABC') }, '20261211', 'paper', false);
+    await job.run(at('2026-12-14T19:00'));
+    expect(live.evening).not.toHaveBeenCalled();
   });
   it('opens no paper trade while the kill switch is on', async () => {
     const { job, repo, sent } = setup({ '20261214': ok('ABC') }, '20261211', 'paper', false);

@@ -7,7 +7,7 @@ import { processDay } from '../domain/process-day';
 import { SwingPlanRepository } from '../repositories/swing-plan.repository';
 import { NseEodClient } from './nse-eod.client';
 import { dayText, eveningText, TITLE } from './swing-plan-messages';
-import { type Env, LIVE_DEPS, type SwingDeps, swingPlanOn } from './swing-plan.deps';
+import { type Env, LIVE_DEPS, type SwingDeps, type SwingLivePort, swingPlanOn } from './swing-plan.deps';
 
 const ist = (at: Date) => new Date(at.getTime() + 5.5 * 3600_000).toISOString().slice(0, 10).replace(/-/g, '');
 
@@ -28,6 +28,7 @@ export class SwingPlanNightlyService {
     private readonly nse: NseEodClient,
     @Optional() @Inject('SWING_PLAN_ENV') private readonly env: Env = process.env,
     @Optional() @Inject('SWING_PLAN_DEPS') private readonly deps: SwingDeps = LIVE_DEPS,
+    @Optional() @Inject('SWING_LIVE') private readonly live?: SwingLivePort,
   ) {}
 
   @Cron('0,30 18-23 * * 1-5', { name: 'swing-plan-nightly', timeZone: 'Asia/Kolkata' })
@@ -63,7 +64,9 @@ export class SwingPlanNightlyService {
         const buying = await this.deps.entryAllowed();
         const day = await this.repo.inTransaction((store) => processDay(store, { day: d, rows: file.rows, renames: recent, shares, buying }));
         this.log.log(`[swing-plan] ${d}: strength ${day.above}/${day.total}, ${day.signals} signals`);
-        await this.deps.send(`swing-plan:${d}`, eveningText(await this.repo.report(d), now, buying));
+        const report = await this.repo.report(d);
+        await this.deps.send(`swing-plan:${d}`, eveningText(report, now, buying));
+        if (buying) await this.live?.evening(report.signals, now);
         processed.push(d);
         last = d;
       }

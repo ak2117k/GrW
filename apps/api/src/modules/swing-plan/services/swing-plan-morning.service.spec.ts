@@ -1,3 +1,4 @@
+import { SwingOpenCheckService } from './swing-open-check.service';
 import { SwingPlanMorningService } from './swing-plan-morning.service';
 import type { SwingQuote } from './swing-prices.service';
 
@@ -10,11 +11,12 @@ function setup(opts: { quotes?: [string, SwingQuote][]; last?: string; mode?: st
   const sent: string[] = [];
   const repo = { lastDay: async () => opts.last ?? '20261217', waitingSignals: async () => opts.signals ?? [signal('ABC', 100), signal('XYZ', 100)] };
   const prices = { quotes: jest.fn(async () => new Map(opts.quotes ?? [['ABC', quote(98)], ['XYZ', quote(97.9)]])) };
-  const job = new SwingPlanMorningService(repo as never, prices as never, { SWING_PLAN: opts.mode ?? 'paper' }, {
+  const live = { evening: jest.fn(async () => undefined), morning: jest.fn(async () => undefined) };
+  const job = new SwingPlanMorningService(repo as never, new SwingOpenCheckService(repo as never, prices as never), { SWING_PLAN: opts.mode ?? 'paper' }, {
     send: async (_key, text) => { sent.push(text); return true; },
     entryAllowed: async () => opts.allowed ?? true,
-  });
-  return { job, sent, prices };
+  }, live);
+  return { job, sent, prices, live };
 }
 
 describe('SwingPlanMorningService', () => {
@@ -22,6 +24,17 @@ describe('SwingPlanMorningService', () => {
     const { job, sent } = setup();
     expect((await job.check(MORNING)).map((c) => [c.symbol, c.open, c.verdict])).toEqual([['ABC', 98, 'BUY'], ['XYZ', 97.9, 'SKIP']]);
     expect(sent).toHaveLength(1);
+  });
+  it('hands the checked stocks to real buying after the message', async () => {
+    const { job, sent, live } = setup();
+    live.morning.mockImplementation(async () => { expect(sent).toHaveLength(1); });
+    const checks = await job.check(MORNING);
+    expect(live.morning.mock.calls).toEqual([[checks]]);
+  });
+  it('offers no real buying while the kill switch is on', async () => {
+    const { job, live } = setup({ allowed: false });
+    await job.check(MORNING);
+    expect(live.morning).not.toHaveBeenCalled();
   });
   it('gives UNKNOWN for a price it could not read', async () => {
     const { job } = setup({ quotes: [['ABC', quote(0)]] });

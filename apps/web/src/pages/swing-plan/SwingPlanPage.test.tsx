@@ -48,5 +48,6 @@ describe('SwingPlanView', () => {
     expect(text).toContain('The kill switch is on');
     expect(text).not.toMatch(/BUY allowed|Buy at/);
   });
+  it('has a Settings tab', () => expect(html()).toContain('>Settings<'));
   it('says so when the plan is off', () => expect(html({ on: false })).toContain('switched off'));
 });

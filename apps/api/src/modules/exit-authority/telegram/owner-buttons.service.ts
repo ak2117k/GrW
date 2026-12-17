@@ -2,7 +2,7 @@ import { Inject, Injectable, Logger, OnApplicationBootstrap, OnModuleDestroy, Op
 import { BOOT_JOBS_DISABLED, bootJobsEnabled } from '../../../common/utils/boot-jobs';
 import { DEADLINE_EXIT_LEAD_MS, OWNER_HOLD_SNOOZE_MS } from '../domain/timings';
 import { isDrillAlarm } from '../domain/drill';
-import type { AlarmRow, OwnerEscalationPort } from '../exit-authority.tokens';
+import { type AlarmRow, type OwnerEscalationPort, SWING_BUTTONS, type SwingButtonsPort } from '../exit-authority.tokens';
 import { EscalationRepository } from '../repositories/escalation.repository';
 import { TradeAlarmRepository } from '../repositories/trade-alarm.repository';
 import { AuthorityStateService } from '../services/authority-state.service';
@@ -66,6 +66,7 @@ export class OwnerButtonsService implements OwnerEscalationPort, OnApplicationBo
     private readonly state: AuthorityStateService,
     private readonly messages: TrackerMessages,
     @Optional() @Inject(OWNER_EXIT) private readonly ownerExit?: OwnerExitPort,
+    @Optional() @Inject(SWING_BUTTONS) private readonly swing?: SwingButtonsPort,
   ) {}
 
   onApplicationBootstrap(): void {
@@ -119,6 +120,7 @@ export class OwnerButtonsService implements OwnerEscalationPort, OnApplicationBo
       this.log.warn(`${LOG} owner buttons: ignored a tap (${why}) chat=${cq.message?.chat?.id ?? '?'} from=${cq.from?.id ?? '?'}`);
       return this.answer(cq, 'not allowed');
     }
+    if (cq.data?.startsWith('sw:')) return this.swingTap(cq, now);
     const m = /^(x|h|bx|bh):(.+)$/.exec(cq.data ?? '');
     if (!m) return this.answer(cq, 'unknown button');
     const [, kind, id] = m;
@@ -134,6 +136,17 @@ export class OwnerButtonsService implements OwnerEscalationPort, OnApplicationBo
       else await this.blockedTap(cq, kind as 'bx' | 'bh', id, now);
     } finally {
       this.inFlight.delete(key);
+    }
+  }
+
+  /** The swing plan's own buttons: it answers the tap itself. */
+  private async swingTap(cq: TelegramCallbackQuery, now: Date): Promise<void> {
+    try {
+      if (!this.swing) throw new Error('the swing plan is not wired');
+      await this.swing.tap(cq, now);
+    } catch (err) {
+      this.log.error(`${LOG} swing plan button ${cq.data} failed: ${(err as Error)?.message}`);
+      await this.answer(cq, 'That did not work. Check the Swing Plan page');
     }
   }
 

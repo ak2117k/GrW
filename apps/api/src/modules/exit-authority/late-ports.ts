@@ -4,11 +4,13 @@ import { AI_HEALTH, type AiHealthPort } from '../ai-gateway/audit/failover-trans
 import {
   EXIT_EXECUTION_READER,
   SUPREME_CONFIRM,
+  SWING_BUTTONS,
   TRACKER_WAKE,
   type ExitExecutionReaderPort,
   type ConfirmRequest,
   type ConfirmResult,
   type SupremeConfirmPort,
+  type SwingButtonsPort,
   type TrackerWakePort,
 } from './exit-authority.tokens';
 import { HARD_LOSS_PROBE, OWNER_EXIT, type HardLossProbe, type OwnerExitOptions, type OwnerExitPort } from './services/escalation-runner.service';
@@ -135,6 +137,12 @@ export function lateAiHealth(ref: Pick<ModuleRef, 'get'>): Late<AiHealthPort> {
 export function lateExitExecutionReader(ref: Pick<ModuleRef, 'get'>): Late<ExitExecutionReaderPort> {
   const b = new LateBinding<ExitExecutionReaderPort>(ref, EXIT_EXECUTION_READER, 'EXIT_EXECUTION_READER');
   return mark({ executionForVerdict: (verdictId: string) => b.require().executionForVerdict(verdictId) }, b);
+}
+
+/** SWING_BUTTONS ← SwingPlanModule. Not in the boot wiring check: the exit authority works without it. */
+export function lateSwingButtons(ref: Pick<ModuleRef, 'get'>): Late<SwingButtonsPort> {
+  const b = new LateBinding<SwingButtonsPort>(ref, SWING_BUTTONS, 'SWING_BUTTONS');
+  return mark({ tap: (cq, now) => b.require().tap(cq, now) }, b);
 }
 
 /** The late-bound tokens, for the boot wiring check and the module specs. */

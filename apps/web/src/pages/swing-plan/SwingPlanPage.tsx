@@ -3,6 +3,7 @@ import clsx from 'clsx';
 import { SymbolChartLink } from '../../components/common';
 import { useSwingPlan } from '../../hooks/useSwingPlan';
 import type { SwingPlanOverview, SwingPlanSignal, SwingPlanTrade } from '../../services/swingPlan';
+import { SwingPlanSettings } from './SwingPlanSettings';
 
 const PER_TRADE = 1_00_000;
 /** Below this many closed trades the win rate says little. */
@@ -59,7 +60,7 @@ function Table({ heads, rows, empty }: { heads: string[]; rows: { key: string; c
 const name = (symbol: string) => <SymbolChartLink symbol={symbol} className="font-mono font-medium" />;
 const profit = (t: SwingPlanTrade) => <span className={clsx('font-semibold', colour(t.profit))}>{signed(t.profit)}</span>;
 
-type Tab = 'today' | 'open' | 'closed' | 'skipped';
+type Tab = 'today' | 'open' | 'closed' | 'skipped' | 'settings';
 
 export function SwingPlanView({ data, initialTab = 'today' }: { data: SwingPlanOverview; initialTab?: Tab }) {
   const [tab, setTab] = useState<Tab>(initialTab);
@@ -74,6 +75,7 @@ export function SwingPlanView({ data, initialTab = 'today' }: { data: SwingPlanO
     ['open', `Open trades (${open.length})`],
     ['closed', `Closed trades (${closed.length})`],
     ['skipped', 'Skipped'],
+    ['settings', 'Settings'],
   ];
 
   return (
@@ -146,6 +148,7 @@ export function SwingPlanView({ data, initialTab = 'today' }: { data: SwingPlanO
       {tab === 'skipped' && (
         <Table heads={['Date', 'Stock', 'Close', 'Why']} empty="Nothing skipped yet." rows={data.skipped.map((s) => ({ key: s.id, cells: [day(s.day), name(s.symbol), rupees(s.close, 2), RESULTS[s.result]] }))} />
       )}
+      {tab === 'settings' && <SwingPlanSettings />}
     </div>
   );
 }

@@ -15,7 +15,7 @@ export function stepTrade(t: { buy: number; day: number }, bar: Pick<DayBar, 'o'
 }
 
 export const PAPER_PER_TRADE = 1_00_000;
-const CHARGES = 0.003;
+export const CHARGES = 0.003;
 
 /** Rupee result of a paper trade after charges; an open trade is valued at its latest close. */
 export function paperProfit(t: { buy: number; lastClose: number; exitPrice: number | null }): number {

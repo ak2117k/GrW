@@ -71,3 +71,28 @@ export async function getSwingPlanSettings(): Promise<SwingPlanSettingsInfo> {
 export async function saveSwingPlanSettings(settings: SwingPlanSettings, confirmed: boolean): Promise<{ saved: boolean; confirm?: string[] }> {
   return (await api.put<{ saved: boolean; confirm?: string[] }>('/swing-plan/settings', { settings, confirmed })).data;
 }
+
+export interface SwingPlanRealTrade {
+  id: string;
+  symbol: string;
+  buyDay: string;
+  qty: number;
+  sold: number;
+  buy: number;
+  /** The paper trade of the same signal, when there is one. */
+  paperBuy: number | null;
+  stop: number;
+  stopSet: boolean;
+  /** The selling price, or the latest close while open. */
+  price: number;
+  /** Results after charges. */
+  percent: number;
+  paperPercent: number | null;
+  profit: number;
+  exitDay: string | null;
+  reason: 'STOP' | 'DAY_120' | 'KILL_SWITCH' | 'OWNER' | null;
+}
+
+export async function getSwingPlanRealTrades(): Promise<SwingPlanRealTrade[]> {
+  return (await api.get<SwingPlanRealTrade[]>('/swing-plan/real')).data;
+}

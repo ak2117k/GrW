@@ -23,6 +23,8 @@ function setup(opts: { mode?: 'OFF' | 'BUTTON' | 'AUTO'; allowed?: string; readi
   };
   const orders = {
     buy: jest.fn(async (id: string, _via: string) => ({ result: 'PLACED', text: `sent ${id}` })),
+    sell: jest.fn(async (id: string, _via: string) => ({ result: 'PLACED', text: `selling ${id}` })),
+    sellAll: jest.fn(async () => ({ attempted: 2, sent: 1 })),
     check: jest.fn(async (): Promise<unknown> => ({ ok: true, plan: { symbol: 'ABC', qty: 48, limitPrice: 415, stop: 332 } })),
   };
   const env = { SWING_PLAN: 'paper', SWING_PLAN_LIVE_ALLOWED: opts.allowed ?? 'true' };
@@ -173,3 +175,37 @@ describe('Buy now', () => {
     expect(t.answers).toHaveLength(1);
   });
 });
+
+describe('Sell now', () => {
+  const held = () => {
+    const t = setup({ mode: 'OFF', allowed: 'false' }); // selling works while buying is locked
+    t.repo.trades.push({ id: 'sig1', symbol: 'ABC', qty: 48, sold: 8, exitDay: null } as never);
+    return t;
+  };
+  it('asks first and sells only after Confirm', async () => {
+    const t = held();
+    await t.tap('sw:n:sig1', at('11:00:00'));
+    expect(t.edits[0].text).toContain('Sell 40 ABC');
+    expect(t.orders.sell).not.toHaveBeenCalled();
+    await t.tap(t.confirm(), at('11:01:00'));
+    expect(t.orders.sell.mock.calls).toEqual([['sig1', 'OWNER']]);
+    expect(t.edits[1].text).toBe('selling sig1');
+  });
+  it('lets Confirm expire after 2 minutes, and Keep it sells nothing', async () => {
+    const t = held();
+    await t.tap('sw:n:sig1', at('11:00:00'));
+    await t.tap(t.confirm(), at('11:02:01'));
+    await t.tap('sw:k:sig1', at('11:02:10'));
+    expect(t.orders.sell).not.toHaveBeenCalled();
+    expect(t.edits.slice(1).map((e) => e.buttons)).toEqual([['sw:n:sig1'], ['sw:n:sig1']]);
+  });
+  it('does nothing for a closed trade, or with a Confirm made for buying', async () => {
+    const t = held();
+    await t.tap(`sw:c:sig1:${Math.floor(at('11:00:00').getTime() / 1000).toString(36)}`, at('11:00:10'));
+    t.repo.trades[0].exitDay = '20261218';
+    await t.tap('sw:n:sig1', at('11:00:00'));
+    expect(t.orders.sell).not.toHaveBeenCalled();
+    expect(t.answers[t.answers.length - 1]).toContain('closed');
+  });
+});
+it('passes the kill switch on to the real orders', async () => expect(await setup().handler.killSwitch()).toEqual({ attempted: 2, sent: 1 }));

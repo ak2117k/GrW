@@ -3,6 +3,7 @@ import { PrismaModule } from '../../common/prisma/prisma.module';
 import { MarketDataModule } from '../market-data/market-data.module';
 import { CredentialDecryptorModule } from '../credential-vault/execution/credential-decryptor.module';
 import { PerUserBrokerSessionFactory } from '../auto-execution/services/per-user-broker-session.factory';
+import { SwingHeldShares } from '../swing-plan/live/swing-held.port';
 import { TradeTrackerService } from './services/trade-tracker.service';
 import { TradeTrackerPoller } from './services/trade-tracker-poller.service';
 import { LiveBrokerSyncService } from './services/live-broker-sync.service';
@@ -28,7 +29,7 @@ import { SoldTradesController } from './controllers/sold-trades.controller';
 @Module({
   imports: [PrismaModule, MarketDataModule, CredentialDecryptorModule],
   controllers: [TradeTrackerController, SoldTradesController],
-  providers: [TradeTrackerService, TradeTrackerPoller, LiveBrokerSyncService, PerUserBrokerSessionFactory],
+  providers: [TradeTrackerService, TradeTrackerPoller, LiveBrokerSyncService, PerUserBrokerSessionFactory, SwingHeldShares],
   exports: [TradeTrackerService],
 })
 export class TradeTrackerModule {}

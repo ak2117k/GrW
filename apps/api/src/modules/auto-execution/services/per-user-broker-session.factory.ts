@@ -60,7 +60,18 @@ export interface UserSmartApiLike {
   convertPosition?(params: Record<string, string>): Promise<any>;
   /** smartapi-javascript `modifyOrder(params)` (POST order_modify). Optional for the same reason as cancelOrder. */
   modifyOrder?(params: Record<string, string>): Promise<any>;
+  /** GTT rules: smartapi-javascript `createRule`, `cancelRule`, `ruleDetails`, `ruleList`. Optional for the same reason. */
+  createRule?(params: Record<string, string | number>): Promise<any>;
+  cancelRule?(params: Record<string, string>): Promise<any>;
+  ruleDetails?(params: Record<string, string>): Promise<any>;
+  ruleList?(params: { status: string[]; page: number; count: number }): Promise<any>;
 }
+
+/** A long-lasting sell of delivered NSE shares that Angel One sends when the price falls to `trigger`. */
+export interface GttStop { tradingsymbol: string; token: string; qty: number; trigger: number; limit: number }
+/** Days a GTT stays active. */
+const GTT_DAYS = 365;
+export const GTT_PAGE_SIZE = 10;
 
 /** FLOOR_BROKER_SL: change a resting order's trigger / limit / quantity. Identity fields are the order's own. */
 export interface ModifyOrderRequest extends OrderRequest {
@@ -162,6 +173,14 @@ export interface UserBrokerSession {
    * orderid; even then the caller confirms the new trigger in the order book. Optional so fakes need not stub it.
    */
   modifyOrderClassified?(m: ModifyOrderRequest): Promise<ClassifiedCancel>;
+
+  /** Same never-rejects caveat and classes as {@link placeOrderClassified}; `orderId` is the rule's number. */
+  createGtt?(stop: GttStop): Promise<ClassifiedPlacement>;
+  /** The raw answer. Read the rule afterwards: an accepted cancel is not proof. */
+  cancelGtt?(id: string, token: string): Promise<any>;
+  getGttEnvelope?(id: string): Promise<any>;
+  /** Waiting rules, {@link GTT_PAGE_SIZE} a page, from page 1. */
+  listGttEnvelope?(page: number): Promise<any>;
 }
 
 /** Classify a raw smartapi-javascript `convertPosition` resolution. Pure; never throws. */
@@ -443,6 +462,33 @@ class AngelOneUserBrokerSession implements UserBrokerSession {
       return { status: 'UNCERTAIN', message: msg };
     }
     return classifyCancelResponse(response);
+  }
+
+  async createGtt(g: GttStop): Promise<ClassifiedPlacement> {
+    this.logger.log(`Creating GTT stop ${g.tradingsymbol} qty=${g.qty} trigger=${g.trigger} (client ${maskClientId(this.clientId)})`);
+    try {
+      const response = await this.gtt('createRule', {
+        tradingsymbol: g.tradingsymbol, symboltoken: g.token, exchange: 'NSE', producttype: 'DELIVERY', transactiontype: 'SELL',
+        price: g.limit, qty: g.qty, disclosedqty: g.qty, triggerprice: g.trigger, timeperiod: GTT_DAYS,
+      });
+      return classifyPlaceOrderResponse({ ...response, data: { orderid: response?.data?.id } });
+    } catch (error) {
+      return { status: 'UNCERTAIN', orderId: '', message: error instanceof Error ? error.message : String(error) };
+    }
+  }
+  cancelGtt(id: string, token: string): Promise<any> {
+    return this.gtt('cancelRule', { id, symboltoken: token, exchange: 'NSE' });
+  }
+  getGttEnvelope(id: string): Promise<any> {
+    return this.gtt('ruleDetails', { id });
+  }
+  listGttEnvelope(page: number): Promise<any> {
+    return this.gtt('ruleList', { status: ['NEW', 'ACTIVE'], page, count: GTT_PAGE_SIZE });
+  }
+  private async gtt(call: 'createRule' | 'cancelRule' | 'ruleDetails' | 'ruleList', params: object): Promise<any> {
+    this.assertCanPlace();
+    if (!this.client[call]) throw new Error(`this broker client has no ${call}`);
+    return this.held(() => withTimeout(this.client[call]!(params as never), ORDER_CALL_TIMEOUT_MS, `Angel One ${call}`));
   }
 
   async convertPosition(p: ConvertPositionRequest): Promise<ConvertPositionResult> {

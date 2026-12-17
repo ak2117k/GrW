@@ -10,8 +10,10 @@ import { LiveSettingsController } from './live/live-settings.controller';
 import { LiveSettingsService } from './live/live-settings.service';
 import { SwingBroker } from './live/swing-broker';
 import { SwingButtonsHandler } from './live/swing-buttons.handler';
+import { SwingLiveCheckService } from './live/swing-live-check.service';
 import { SwingLiveRepository } from './live/swing-live.repository';
 import { SwingOrderService } from './live/swing-order.service';
+import { SwingStopService } from './live/swing-stop.service';
 import { SwingPlanRepository } from './repositories/swing-plan.repository';
 import { NseEodClient } from './services/nse-eod.client';
 import { SwingOpenCheckService } from './services/swing-open-check.service';
@@ -38,7 +40,9 @@ import { SwingPricesService } from './services/swing-prices.service';
     SwingLiveRepository,
     LiveSettingsService,
     SwingBroker,
+    SwingStopService,
     SwingOrderService,
+    SwingLiveCheckService,
     TelegramBotClient,
     SwingButtonsHandler,
     { provide: 'SWING_LIVE', useExisting: SwingButtonsHandler },

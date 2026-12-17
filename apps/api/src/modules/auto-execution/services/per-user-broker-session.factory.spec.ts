@@ -21,6 +21,10 @@ function fakeClient(): jest.Mocked<Required<UserSmartApiLike>> {
     cancelOrder: jest.fn().mockResolvedValue({ status: true, message: 'SUCCESS', errorcode: '', data: { orderid: 'SL1' } }),
     convertPosition: jest.fn().mockResolvedValue({ status: true, message: 'SUCCESS', data: null }),
     modifyOrder: jest.fn().mockResolvedValue({ status: true, message: 'SUCCESS', errorcode: '', data: { orderid: 'SL1' } }),
+    createRule: jest.fn(),
+    cancelRule: jest.fn(),
+    ruleDetails: jest.fn(),
+    ruleList: jest.fn(),
   };
 }
 const CREDS = { apiKey: 'k', apiSecret: 's', clientId: 'C1', password: 'p', totpSecret: 'JBSWY3DPEHPK3PXP' };

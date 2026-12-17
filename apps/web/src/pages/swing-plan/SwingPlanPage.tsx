@@ -1,9 +1,10 @@
 import { type ReactNode, useState } from 'react';
 import clsx from 'clsx';
-import { SymbolChartLink } from '../../components/common';
 import { useSwingPlan } from '../../hooks/useSwingPlan';
 import type { SwingPlanOverview, SwingPlanSignal, SwingPlanTrade } from '../../services/swingPlan';
+import { SwingPlanReal } from './SwingPlanReal';
 import { SwingPlanSettings } from './SwingPlanSettings';
+import { colour, day, name, rupees, signed, Table } from './swingPlanParts';
 
 const PER_TRADE = 1_00_000;
 /** Below this many closed trades the win rate says little. */
@@ -19,12 +20,6 @@ const RESULTS: Record<SwingPlanSignal['result'], string> = {
 };
 const REASONS = { STOP: 'Stop (20%)', DAY_120: 'Day 120', KILL_SWITCH: 'Kill switch' };
 
-const day = (d: string) =>
-  new Date(`${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6)}T00:00:00Z`).toLocaleDateString('en-GB', { timeZone: 'UTC', day: 'numeric', month: 'short', year: 'numeric' });
-const rupees = (x: number, decimals = 0) => `₹${Math.abs(x).toLocaleString('en-IN', { minimumFractionDigits: decimals, maximumFractionDigits: decimals })}`;
-const signed = (x: number) => `${x < 0 ? '−' : '+'}${rupees(x)}`;
-const colour = (x: number) => (x >= 0 ? 'text-emerald-400' : 'text-red-400');
-
 function Tile({ label, note, children }: { label: string; note?: string; children: ReactNode }) {
   return (
     <div className="rounded-lg border border-[var(--color-border-subtle)] bg-[var(--color-bg-secondary)] px-4 py-3">
@@ -35,32 +30,9 @@ function Tile({ label, note, children }: { label: string; note?: string; childre
   );
 }
 
-function Table({ heads, rows, empty }: { heads: string[]; rows: { key: string; cells: ReactNode[] }[]; empty: string }) {
-  return (
-    <div className="overflow-x-auto rounded-lg border border-[var(--color-border-subtle)]">
-      <table className="w-full text-sm">
-        <thead className="bg-[var(--color-bg-secondary)] text-left text-xs text-[var(--color-text-muted)]">
-          <tr>{heads.map((h) => <th key={h} className="whitespace-nowrap px-3 py-2">{h}</th>)}</tr>
-        </thead>
-        <tbody>
-          {rows.length === 0 && (
-            <tr><td colSpan={heads.length} className="px-3 py-8 text-center text-[var(--color-text-muted)]">{empty}</td></tr>
-          )}
-          {rows.map((r) => (
-            <tr key={r.key} className="border-t border-[var(--color-border-subtle)]">
-              {r.cells.map((c, i) => <td key={heads[i]} className="whitespace-nowrap px-3 py-2 tabular-nums">{c}</td>)}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  );
-}
-
-const name = (symbol: string) => <SymbolChartLink symbol={symbol} className="font-mono font-medium" />;
 const profit = (t: SwingPlanTrade) => <span className={clsx('font-semibold', colour(t.profit))}>{signed(t.profit)}</span>;
 
-type Tab = 'today' | 'open' | 'closed' | 'skipped' | 'settings';
+type Tab = 'today' | 'open' | 'closed' | 'skipped' | 'real' | 'settings';
 
 export function SwingPlanView({ data, initialTab = 'today' }: { data: SwingPlanOverview; initialTab?: Tab }) {
   const [tab, setTab] = useState<Tab>(initialTab);
@@ -75,6 +47,7 @@ export function SwingPlanView({ data, initialTab = 'today' }: { data: SwingPlanO
     ['open', `Open trades (${open.length})`],
     ['closed', `Closed trades (${closed.length})`],
     ['skipped', 'Skipped'],
+    ['real', 'Real trades'],
     ['settings', 'Settings'],
   ];
 
@@ -148,6 +121,7 @@ export function SwingPlanView({ data, initialTab = 'today' }: { data: SwingPlanO
       {tab === 'skipped' && (
         <Table heads={['Date', 'Stock', 'Close', 'Why']} empty="Nothing skipped yet." rows={data.skipped.map((s) => ({ key: s.id, cells: [day(s.day), name(s.symbol), rupees(s.close, 2), RESULTS[s.result]] }))} />
       )}
+      {tab === 'real' && <SwingPlanReal />}
       {tab === 'settings' && <SwingPlanSettings />}
     </div>
   );

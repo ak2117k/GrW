@@ -18,6 +18,7 @@ const NO_READER = `${TITLE}\nThe Telegram buttons are not working right now. Use
 const button = (text: string, kind: string, id: string): InlineButton => ({ text, data: `sw:${kind}:${id}` });
 const skip = (id: string) => button('Skip', 's', id);
 const buyNow = (id: string) => [[button('Buy now', 'b', id), skip(id)]];
+const sellNow = (id: string) => [[button('Sell now', 'n', id)]];
 const inSeconds = (at: Date) => Math.floor(at.getTime() / 1000);
 /** The last trading day whose market has opened, YYYYMMDD. */
 const lastOpened = (now: Date) => (lastDueTradingDay(now, 9 * 60 + 15) ?? '').replace(/-/g, '');
@@ -77,14 +78,21 @@ export class SwingButtonsHandler implements SwingLivePort, SwingButtonsPort {
     });
   }
 
+  killSwitch(): Promise<{ attempted: number; sent: number }> {
+    return this.orders.sellAll();
+  }
+
   async tap(cq: TelegramCallbackQuery, now: Date): Promise<void> {
-    const [, kind, id, sentAt] = /^sw:([osbxc]):([A-Za-z0-9]+)(?::([0-9a-z]{1,8}))?$/.exec(cq.data ?? '') ?? [];
+    const [, kind, id, sentAt] = /^sw:([osbxcnky]):([A-Za-z0-9]+)(?::([0-9a-z]{1,8}))?$/.exec(cq.data ?? '') ?? [];
     const signal = id ? await this.repo.signal(id) : null;
     const messageId = cq.message?.message_id;
-    if (!signal || messageId === undefined || (kind === 'c' && !sentAt)) return this.telegram.answerCallback(cq.id, 'This button no longer works');
+    if (!signal || messageId === undefined || ((kind === 'c' || kind === 'y') && !sentAt)) return this.telegram.answerCallback(cq.id, 'This button no longer works');
     const name = signal.symbol;
     const answer = (text: string) => this.telegram.answerCallback(cq.id, text);
     const edit = (text: string, buttons?: InlineButton[][]) => this.telegram.editMessage(messageId, text, buttons, 'swing-plan');
+    const confirm = (text: string, kind: string) => button(text, kind, `${id}:${inSeconds(now).toString(36)}`);
+    const age = inSeconds(now) - parseInt(sentAt ?? '', 36);
+    const expired = !(age >= 0 && age <= CONFIRM_SEC);
 
     switch (kind) {
       case 'o': {
@@ -106,14 +114,29 @@ export class SwingButtonsHandler implements SwingLivePort, SwingButtonsPort {
         if (!c.ok) return edit(`${name} - not bought: ${c.why}.`, buyNow(id));
         const { qty, limitPrice, stop } = c.plan;
         const about = `Rs ${Math.round(qty * limitPrice).toLocaleString('en-IN')}`;
-        return edit(`Buy ${qty} ${name}, about ${about}? Stop ${price(stop)}`, [[button('Confirm', 'c', `${id}:${inSeconds(now).toString(36)}`), button('Cancel', 'x', id)]]);
+        return edit(`Buy ${qty} ${name}, about ${about}? Stop ${price(stop)}`, [[confirm('Confirm', 'c'), button('Cancel', 'x', id)]]);
       }
       case 'x':
         await answer('Cancelled');
         return edit(`${name} - not bought.`, buyNow(id));
+      case 'n': {
+        const t = await this.repo.trade(id);
+        if (!t || t.exitDay) return answer('This trade is already closed');
+        await answer('Confirm first');
+        return edit(`Sell ${t.qty - t.sold} ${name} now, up to 1% below the price?`, [[confirm('Confirm sale', 'y'), button('Keep it', 'k', id)]]);
+      }
+      case 'k':
+        await answer('Kept');
+        return edit(`${name} - not sold.`, sellNow(id));
+      case 'y':
+        if (expired) {
+          await answer('Expired');
+          return edit(`${name} - Confirm works for 2 minutes. Tap Sell now again.`, sellNow(id));
+        }
+        await answer('Sending the order');
+        return edit((await this.orders.sell(id, 'OWNER')).text);
       default: {
-        const age = inSeconds(now) - parseInt(sentAt, 36);
-        if (age < 0 || age > CONFIRM_SEC) {
+        if (expired) {
           await answer('Expired');
           return edit(`${name} - Confirm works for 2 minutes. Tap Buy now again.`, buyNow(id));
         }

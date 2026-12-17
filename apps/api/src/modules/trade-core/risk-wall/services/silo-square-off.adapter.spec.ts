@@ -146,6 +146,8 @@ describe('SiloSquareOffAdapter', () => {
   it('closes the swing plan paper trades, and reports one without a price as FAILED', async () => {
     const { adapter, swingPlan } = setup();
     expect((await adapter.squareOffAll(OWNER, 'panic')).find((r) => r.target === 'swing-plan')).toEqual({ target: 'swing-plan', status: 'OK', detail: 'closed 2 of 2, 0 skipped (no fresh price)' });
+    swingPlan.squareOffAll.mockResolvedValueOnce({ attempted: 2, closed: 2, skipped: 0, real: { attempted: 3, sent: 2 } } as never);
+    expect((await adapter.squareOffAll(OWNER, 'panic')).find((r) => r.target === 'swing-plan')).toMatchObject({ status: 'FAILED', detail: expect.stringContaining('real trades: sell orders sent for 2 of 3') });
     swingPlan.squareOffAll.mockResolvedValueOnce({ attempted: 2, closed: 1, skipped: 1 });
     expect((await adapter.squareOffAll(OWNER, 'panic')).find((r) => r.target === 'swing-plan')?.status).toBe('FAILED');
   });

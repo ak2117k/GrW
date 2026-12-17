@@ -22,6 +22,8 @@ describe('SwingPlanKillService', () => {
       },
     };
     const svc = new SwingPlanKillService(repo as never, prices as never);
+    const withReal = new SwingPlanKillService({ ...repo, openTrades: async () => [], inTransaction: async (fn: (s: MemoryStore) => Promise<unknown>) => fn(new MemoryStore()) } as never, { quotes: async () => new Map() } as never, { killSwitch: async () => ({ attempted: 3, sent: 2 }) } as never);
+    expect(await withReal.squareOffAll()).toEqual({ attempted: 0, closed: 0, skipped: 0, real: { attempted: 3, sent: 2 } });
     expect(await svc.squareOffAll(new Date('2026-12-17T11:00:00+05:30'))).toEqual({ attempted: 2, closed: 1, skipped: 1 });
     expect(store.trades[0]).toMatchObject({ exitDay: '20261217', exitPrice: 105, reason: 'KILL_SWITCH' });
     expect(store.trades[1].exitDay).toBeNull();

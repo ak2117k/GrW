@@ -143,13 +143,14 @@ const STEPS: readonly SiloStep[] = [
       };
     },
   },
-  // Last: paper trades in their own table, so nothing real waits for their prices.
+  // Last: its paper trades wait for prices. Its few real trades are sold first.
   {
     target: 'swing-plan',
     ownerOnly: true,
     async run(resolve) {
       const r = await resolve(SwingPlanKillService).squareOffAll();
-      return { ok: r.skipped === 0, detail: `closed ${r.closed} of ${r.attempted}, ${r.skipped} skipped (no fresh price)` };
+      const real = r.real?.attempted ? `; real trades: sell orders sent for ${r.real.sent} of ${r.real.attempted}` : '';
+      return { ok: r.skipped === 0 && (!r.real || r.real.sent === r.real.attempted), detail: `closed ${r.closed} of ${r.attempted}, ${r.skipped} skipped (no fresh price)${real}` };
     },
   },
 ];

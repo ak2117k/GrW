@@ -44,3 +44,45 @@ describe('SwingBroker', () => {
     expect(await setup({}, { instrument: null }).instrument('ABC')).toBeNull();
   });
 });
+
+describe('SwingBroker stops', () => {
+  it('sends a one-day stop order when asked for one', async () => {
+    const place = jest.fn(async () => ({ status: 'PLACED', orderId: 'A1', message: '' }));
+    await setup({ placeOrderClassified: place }).place({ ...order, side: 'SELL', limitPrice: 325.65, trigger: 332.3 }, 't', yes);
+    expect(place).toHaveBeenCalledWith(expect.objectContaining({ side: 'SELL', orderType: 'STOPLOSS', variety: 'STOPLOSS', price: 325.65, triggerPrice: 332.3 }), 't');
+  });
+  it('tells a refused long stop from one that may exist', async () => {
+    const stop = { tradingsymbol: 'ABC-EQ', token: '11', qty: 48, trigger: 332.3, limit: 325.65 };
+    expect((await setup({}, { noSession: true }).createStop(stop)).status).toBe('NOT_SENT');
+    expect((await setup({ createGtt: async () => { throw new Error('cut off'); } }).createStop(stop)).status).toBe('UNCERTAIN');
+    expect(await setup({ createGtt: async () => ({ status: 'PLACED', orderId: '7' }) }).createStop(stop)).toMatchObject({ status: 'PLACED', orderId: '7' });
+  });
+  it.each<[unknown, string]>([
+    [{ status: true, data: { status: 'NEW', qty: '48' } }, 'ACTIVE'],
+    [{ status: true, data: { status: 'ACTIVE', qty: 48 } }, 'ACTIVE'],
+    [{ status: true, data: { status: 'CANCELLED' } }, 'GONE'],
+    [{ status: true, data: { status: 'EXPIRED' } }, 'GONE'],
+    [{ status: true, data: { status: 'SENTTOEXCHANGE' } }, 'FIRED'],
+    [{ status: true, data: { status: 'SOMETHING ELSE' } }, 'UNKNOWN'],
+    [{ status: true, data: null }, 'UNKNOWN'],
+    [{ status: false, message: 'x' }, 'UNKNOWN'],
+    [{}, 'UNKNOWN'],
+  ])('reads the stop %j as %s', async (answer, state) => expect((await setup({ getGttEnvelope: async () => answer }).stopState('7')).state).toBe(state));
+  it('finds a stop on every page of the list, by stock, side, count and price', async () => {
+    const rule = { id: 9, symboltoken: '11', transactiontype: 'SELL', qty: 48, triggerprice: '332.30' };
+    const other = { ...rule, id: 1, qty: 47 };
+    const pages = [Array(10).fill(other), [other, rule]];
+    const list = jest.fn(async (p: number) => ({ status: true, data: pages[p - 1] ?? [] }));
+    expect(await setup({ listGttEnvelope: list }).findStop('11', 48, 332.3)).toBe('9');
+    expect(await setup({ listGttEnvelope: list }).findStop('11', 50, 332.3)).toBeNull();
+    expect(await setup({ listGttEnvelope: async () => ({}) }).findStop('11', 48, 332.3)).toBeUndefined();
+  });
+  it('counts shares from holdings, undelivered ones and today’s buys, or says it does not know', async () => {
+    const holdings = { status: true, data: { holdings: [{ tradingsymbol: 'ABC-EQ', exchange: 'NSE', quantity: 10, realisedquantity: 10, t1quantity: 48 }, { tradingsymbol: 'XYZ', exchange: 'BSE', quantity: 5 }] } };
+    const positions = { status: true, data: [{ tradingsymbol: 'XYZ-BE', exchange: 'NSE', netqty: '7' }, { tradingsymbol: 'ABC-EQ', exchange: 'NSE', netqty: '-3' }, { tradingsymbol: 'XYZ', exchange: 'NFO', netqty: '75' }] };
+    const read = (h: unknown, p: unknown) => setup({ getHoldingsEnvelope: async () => h, getPositionsEnvelope: async () => p }).shares();
+    expect(await read(holdings, positions)).toEqual(new Map([['ABC', 58], ['XYZ', 12]]));
+    expect(await read({}, positions)).toBeNull();
+    expect(await read(holdings, {})).toBeNull();
+  });
+});

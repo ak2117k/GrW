@@ -23,6 +23,7 @@ import { UserFeedManager } from '../../market-data/services/user-feed-manager.se
 import { OwnSessionUnavailableError, withOwnAccountSession } from '../../auto-execution/services/own-account-session';
 import type { TokenRef } from '../../market-data/services/user-feed.types';
 import { MARKET_HOLIDAYS } from '../../market-data/services/market-holidays.service';
+import { SwingHeldShares, withoutPlanShares } from '../../swing-plan/live/swing-held.port';
 import { SessionClock, parseLateClose } from '../../market-hub/session-clock';
 import { isHubExchange } from '../../market-hub/hub.types';
 import {
@@ -563,6 +564,8 @@ export class TradeTrackerService implements OnModuleDestroy {
     private readonly adapter: AngelOneAdapterService,
     // The user's own warm per-user feed session, preferred for snapshots (no login).
     @Optional() private readonly userFeeds?: UserFeedManager,
+    /** The swing plan looks after its own shares: they are never tracked here. */
+    @Optional() private readonly swing?: SwingHeldShares,
   ) {}
 
   onModuleDestroy(): void {
@@ -687,10 +690,11 @@ export class TradeTrackerService implements OnModuleDestroy {
   ): Promise<ReconcileResult> {
     let opened = 0;
     let closed = 0;
-    const book = [
+    const all = [
       ...normalizePositions(positions),
       ...normalizeHoldings(holdings),
     ];
+    const book = this.swing ? withoutPlanShares(all, await this.swing.of(userId)) : all;
     const bookByKey = new Map<string, BookItem>();
     for (const item of book) bookByKey.set(bookKey(item.token, item.kind), item);
     const squaredOff = squaredOffExitPrices(positions);

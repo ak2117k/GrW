@@ -14,10 +14,12 @@ export interface SwingDeps {
   /** False while the kill switch is on or cannot be read. */
   entryAllowed(): Promise<boolean>;
 }
-/** Real buying (live/), bound to the token SWING_LIVE. Neither call throws. */
+/** Real buying (live/), bound to the token SWING_LIVE. The evening and morning calls never throw. */
 export interface SwingLivePort {
   evening(signals: SwingSignal[], now: Date): Promise<void>;
   morning(checks: OpenCheck[]): Promise<void>;
+  /** Cancels unfilled real buys and sells every real trade. `sent`: how many sell orders were sent. */
+  killSwitch(): Promise<{ attempted: number; sent: number }>;
 }
 export const LIVE_DEPS: SwingDeps = {
   send: (key, text) => sendOpsAlert(key, text),

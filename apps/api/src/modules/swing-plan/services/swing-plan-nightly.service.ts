@@ -1,15 +1,13 @@
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { bootJobsEnabled } from '../../../common/utils/boot-jobs';
+import { lastDueTradingDay } from '../../ops-manager/contracts/window';
 import type { Rename } from '../domain/plan.types';
 import { processDay } from '../domain/process-day';
 import { SwingPlanRepository } from '../repositories/swing-plan.repository';
 import { NseEodClient } from './nse-eod.client';
-
-type Env = Record<string, string | undefined>;
-
-/** SWING_PLAN: `paper` turns the plan on; unset or anything else is off. */
-export const swingPlanOn = (env: Env = process.env) => (env.SWING_PLAN ?? '').trim().toLowerCase() === 'paper';
+import { dayText, eveningText, TITLE } from './swing-plan-messages';
+import { type Env, LIVE_DEPS, type SwingDeps, swingPlanOn } from './swing-plan.deps';
 
 const ist = (at: Date) => new Date(at.getTime() + 5.5 * 3600_000).toISOString().slice(0, 10).replace(/-/g, '');
 
@@ -29,6 +27,7 @@ export class SwingPlanNightlyService {
     private readonly repo: SwingPlanRepository,
     private readonly nse: NseEodClient,
     @Optional() @Inject('SWING_PLAN_ENV') private readonly env: Env = process.env,
+    @Optional() @Inject('SWING_PLAN_DEPS') private readonly deps: SwingDeps = LIVE_DEPS,
   ) {}
 
   @Cron('0,30 18-23 * * 1-5', { name: 'swing-plan-nightly', timeZone: 'Asia/Kolkata' })
@@ -60,15 +59,25 @@ export class SwingPlanNightlyService {
         renames ??= await this.nse.renames();
         const recent = renames.filter((r) => r.on <= d && r.on >= shift(d, -60));
         const shares = d.slice(0, 6) !== last.slice(0, 6) ? await this.newShares(d) : null;
-        const day = await this.repo.inTransaction((store) => processDay(store, { day: d, rows: file.rows, renames: recent, shares }));
+        const buying = await this.deps.entryAllowed();
+        const day = await this.repo.inTransaction((store) => processDay(store, { day: d, rows: file.rows, renames: recent, shares, buying }));
         this.log.log(`[swing-plan] ${d}: strength ${day.above}/${day.total}, ${day.signals} signals`);
+        await this.deps.send(`swing-plan:${d}`, eveningText(await this.repo.report(d), now));
         processed.push(d);
         last = d;
       }
+      await this.warnIfMissing(last, now);
       return { processed };
     } finally {
       this.running = false;
     }
+  }
+
+  /** From 23:00, one warning when today was a trading day and NSE still has no file for it. */
+  private async warnIfMissing(last: string, now: Date): Promise<void> {
+    const due = lastDueTradingDay(now, 23 * 60)?.replace(/-/g, '');
+    if (due !== ist(now) || last >= due) return;
+    await this.deps.send(`swing-plan:missing:${due}`, `${TITLE} - NSE has no price file for ${dayText(due)} yet. The app will try again at 07:30.`);
   }
 
   /** Share counts change slowly, so last month's are kept when the new file cannot be read. */

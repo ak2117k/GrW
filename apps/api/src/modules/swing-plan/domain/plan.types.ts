@@ -46,3 +46,6 @@ export interface SwingStore {
   saveTrade(t: SwingTrade): Promise<void>;
   addDay(d: SwingDay): Promise<void>;
 }
+
+/** What the evening message shows for one processed day. `sold` is that day's sales; `open` is everything still held. */
+export interface EveningReport { day: SwingDay; signals: SwingSignal[]; sold: SwingTrade[]; open: SwingTrade[] }

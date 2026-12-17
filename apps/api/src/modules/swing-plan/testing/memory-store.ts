@@ -1,4 +1,4 @@
-import type { SwingDay, SwingSignal, SwingStore, SwingTrade } from '../domain/plan.types';
+import type { EveningReport, SwingDay, SwingSignal, SwingStore, SwingTrade } from '../domain/plan.types';
 import type { Series } from '../domain/types';
 
 /** SwingStore in memory, for tests and scripts/swing-plan-replay.ts. */
@@ -30,4 +30,12 @@ export class MemoryStore implements SwingStore {
   async addTrade(t: Omit<SwingTrade, 'id'>) { this.trades.push({ ...t, id: t.signalId }); }
   async saveTrade(t: SwingTrade) { Object.assign(this.trades.find((x) => x.id === t.id)!, t); }
   async addDay(d: SwingDay) { this.days.push(d); }
+  async report(day: string): Promise<EveningReport> {
+    return {
+      day: this.days.find((d) => d.day === day)!,
+      signals: this.signals.filter((s) => s.day === day),
+      sold: this.trades.filter((t) => t.exitDay === day),
+      open: await this.openTrades(),
+    };
+  }
 }

@@ -155,6 +155,7 @@ const FIXTURES: Record<string, Record<Scenario, Rows>> = {
     stale: [{ stopReason: 'max_tokens', outputTokens: 3000, createdAt: ist('2026-12-02T00:31:00') }],
   },
   'fix-tickets': { fresh: [{ n: BigInt(0), oldest: null, cost: 0 }], stale: [{ n: BigInt(14), oldest: ago(60 * 24 * 20), cost: 100000 }] },
+  'swing-plan': { fresh: [{ last: '20261201' }], stale: [{ last: '20261130' }] },
   'exit-noise': { fresh: [{ total: BigInt(66), missing: BigInt(0) }], stale: [{ total: BigInt(66), missing: BigInt(9) }] },
   'ai-failure-trading': {
     fresh: [{ job: 'desk.manager', calls: BigInt(20), errors: BigInt(0), maxErrorClass: null }],
@@ -230,7 +231,7 @@ function deps(scenario: Scenario, seen: string[] = [], now: Date = NOW, override
 
 const calls = (d: ProbeDeps) => (d.prisma as unknown as { $queryRaw: jest.Mock }).$queryRaw.mock.calls.length;
 
-const ENV_KEYS = ['DESK_MANAGER', 'DESK_MANAGER_MAX_CALLS', 'AI_AUTO_EXIT_HOLD', 'HUB_MCX_LATE_CLOSE', 'SENTINEL_LIVE_MAX_GAP_MIN', 'HUB_OWNER_USER_ID', 'OPS_RETIRED_JOBS', 'NEWS_ENGINE', 'TRADE_PLANS', 'TRADE_PLAN_REENTRY'] as const;
+const ENV_KEYS = ['DESK_MANAGER', 'DESK_MANAGER_MAX_CALLS', 'AI_AUTO_EXIT_HOLD', 'HUB_MCX_LATE_CLOSE', 'SENTINEL_LIVE_MAX_GAP_MIN', 'HUB_OWNER_USER_ID', 'OPS_RETIRED_JOBS', 'NEWS_ENGINE', 'TRADE_PLANS', 'TRADE_PLAN_REENTRY', 'SWING_PLAN'] as const;
 const saved: Record<string, string | undefined> = {};
 beforeAll(() => {
   for (const k of ENV_KEYS) saved[k] = process.env[k];
@@ -240,6 +241,7 @@ beforeAll(() => {
   process.env.NEWS_ENGINE = 'shadow';
   process.env.TRADE_PLANS = 'shadow';
   process.env.TRADE_PLAN_REENTRY = 'paper';
+  process.env.SWING_PLAN = 'paper';
 });
 afterAll(() => {
   for (const k of ENV_KEYS) {
@@ -296,6 +298,7 @@ describe('HEALTH_CONTRACTS registry', () => {
       'jobs.output-count.oi-history-backfill',
       'jobs.output-count.self-review',
       'jobs.billing-sweep-succeeds',
+      'jobs.swing-plan-processed',
       'data.news-sentiment-up',
       'data.news-engine-grades-no-data',
       'infra.ai-calls-failure-rate.trading',

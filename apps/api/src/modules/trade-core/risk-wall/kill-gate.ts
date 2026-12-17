@@ -11,6 +11,7 @@ export type GuardedEntry =
   | 'ungated-track'
   | 'sell-futures-track'
   | 'breakout-swing-track'
+  | 'swing-plan'
   | 'anand-dual-track'
   | 'auto-execution'
   | 'auto-trade'

@@ -4,6 +4,7 @@ import { WatchStatus } from '@prisma/client';
 import { AdaptiveStopTickPoller } from '../../../adaptive-stop-track/services/adaptive-stop-tick-poller.service';
 import { AnandPriceMonitorService } from '../../../anand-dual-track/services/anand-price-monitor.service';
 import { BreakoutSwingPollerService } from '../../../breakout-swing-track/services/breakout-swing-poller.service';
+import { SwingPlanKillService } from '../../../swing-plan/services/swing-plan-kill.service';
 import { AUTO_EXEC_SEGMENTS, AutoExecSettingsService } from '../../../auto-execution/services/auto-exec-settings.service';
 import { SellFuturesService } from '../../../sell-futures-track/services/sell-futures.service';
 import { TradeRepository } from '../../../trade-engine/repositories/trade.repository';
@@ -38,6 +39,7 @@ export const SILO_TARGETS = [
   'sell-futures-track',
   'anand-dual-track',
   'breakout-swing-track',
+  'swing-plan',
   'trade-engine',
 ] as const;
 export type SiloTarget = (typeof SILO_TARGETS)[number];
@@ -125,6 +127,14 @@ const STEPS: readonly SiloStep[] = [
     async run(resolve, _actor, reason) {
       const r = await resolve(BreakoutSwingPollerService).squareOffOpenPositions(`core kill switch: ${reason}`);
       return { ok: r.errors === 0 && r.skipped === 0, detail: `closed ${r.closed} of ${r.attempted}, ${r.skipped} skipped (no fresh price), ${r.errors} errors` };
+    },
+  },
+  {
+    target: 'swing-plan',
+    ownerOnly: true,
+    async run(resolve) {
+      const r = await resolve(SwingPlanKillService).squareOffAll();
+      return { ok: r.skipped === 0, detail: `closed ${r.closed} of ${r.attempted}, ${r.skipped} skipped (no fresh price)` };
     },
   },
   {

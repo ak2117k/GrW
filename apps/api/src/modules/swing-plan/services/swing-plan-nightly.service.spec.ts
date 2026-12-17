@@ -11,6 +11,7 @@ class MemoryRepo {
   store = new MemoryStore();
   failOn: string | null = null;
   async lastDay() { return this.store.lastDay(); }
+  async report(day: string) { return this.store.report(day); }
   async inTransaction<T>(fn: (s: SwingStore) => Promise<T>): Promise<T> {
     const copy = new MemoryStore();
     Object.assign(copy, structuredClone({ ...this.store }));
@@ -25,7 +26,8 @@ class MemoryRepo {
   }
 }
 
-function setup(files: Record<string, DayFile | Error>, last: string | null = '20261211', mode = 'paper') {
+function setup(files: Record<string, DayFile | Error>, last: string | null = '20261211', mode = 'paper', allowed = true) {
+  const sent: string[] = [];
   const repo = new MemoryRepo();
   if (last) repo.store.days.push({ day: last, above: 0, total: 0, signals: 0 });
   const asked: string[] = [];
@@ -39,7 +41,11 @@ function setup(files: Record<string, DayFile | Error>, last: string | null = '20
     renames: async (): Promise<Rename[]> => [],
     shares: jest.fn(async () => new Map([['ABC', 7]])),
   };
-  return { repo, nse, asked, job: new SwingPlanNightlyService(repo as never, nse as never, { SWING_PLAN: mode }) };
+  const job = new SwingPlanNightlyService(repo as never, nse as never, { SWING_PLAN: mode }, {
+    send: async (_key, text) => { sent.push(text); return true; },
+    entryAllowed: async () => allowed,
+  });
+  return { repo, nse, asked, sent, job };
 }
 const ok = (...symbols: string[]): DayFile => ({ status: 'OK', rows: symbols.map(row) });
 
@@ -93,5 +99,29 @@ describe('SwingPlanNightlyService', () => {
     const { job, asked } = setup({ '20261214': ok('ABC') }, null);
     expect(await job.run(at('2026-12-14T19:00'))).toEqual({ processed: [] });
     expect(asked).toEqual([]);
+  });
+  it('sends one message for each processed day', async () => {
+    const { job, sent } = setup({ '20261214': ok('ABC'), '20261215': ok('ABC') });
+    await job.run(at('2026-12-15T19:00'));
+    expect(sent.map((t) => t.split('\n')[0])).toEqual(['SWING PLAN (PAPER) - 14 Dec 2026', 'SWING PLAN (PAPER) - 15 Dec 2026']);
+  });
+  it('opens no paper trade while the kill switch is on', async () => {
+    const { job, repo } = setup({ '20261214': ok('ABC') }, '20261211', 'paper', false);
+    await repo.store.addSignal({ day: '20261211', symbol: 'ABC', close: 100, result: 'BUY', settled: false });
+    await job.run(at('2026-12-14T19:00'));
+    expect(repo.store.trades).toEqual([]);
+    expect(repo.store.signals[0]).toMatchObject({ result: 'NOT_TRADED', settled: true });
+  });
+  it('warns once late in the evening when a trading day has no file', async () => {
+    const { job, sent } = setup({});
+    await job.run(at('2026-12-14T22:30'));
+    expect(sent).toEqual([]);
+    await job.run(at('2026-12-14T23:00'));
+    expect(sent).toEqual(['SWING PLAN (PAPER) - NSE has no price file for 14 Dec 2026 yet. The app will try again at 07:30.']);
+  });
+  it('does not warn on a holiday', async () => {
+    const { job, sent } = setup({}, '20261224');
+    await job.run(at('2026-12-25T23:00'));
+    expect(sent).toEqual([]);
   });
 });

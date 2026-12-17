@@ -12,11 +12,13 @@ jest.mock('../../../trade-engine/services/trade-execution.service', () => ({ Tra
 jest.mock('../../../trade-engine/repositories/trade.repository', () => ({ TradeRepository: class TradeRepository {} }));
 jest.mock('../../../anand-dual-track/services/anand-price-monitor.service', () => ({ AnandPriceMonitorService: class AnandPriceMonitorService {} }));
 jest.mock('../../../breakout-swing-track/services/breakout-swing-poller.service', () => ({ BreakoutSwingPollerService: class BreakoutSwingPollerService {} }));
+jest.mock('../../../swing-plan/services/swing-plan-kill.service', () => ({ SwingPlanKillService: class SwingPlanKillService {} }));
 
 import type { ModuleRef } from '@nestjs/core';
 import { AdaptiveStopTickPoller } from '../../../adaptive-stop-track/services/adaptive-stop-tick-poller.service';
 import { AnandPriceMonitorService } from '../../../anand-dual-track/services/anand-price-monitor.service';
 import { BreakoutSwingPollerService } from '../../../breakout-swing-track/services/breakout-swing-poller.service';
+import { SwingPlanKillService } from '../../../swing-plan/services/swing-plan-kill.service';
 import { AutoExecSettingsService } from '../../../auto-execution/services/auto-exec-settings.service';
 import { SellFuturesService } from '../../../sell-futures-track/services/sell-futures.service';
 import { TradeRepository } from '../../../trade-engine/repositories/trade.repository';
@@ -41,6 +43,7 @@ function setup() {
   const sellFutures = { squareOffOpenPositions: jest.fn(async () => { calls.push('sell-futures'); return { closed: 1, errors: 0 }; }) };
   const anand = { squareOffAll: jest.fn(async (reason: string) => { calls.push(`anand:${reason}`); return { attempted: 3, closed: 3, skipped: 0, errors: 0 }; }) };
   const breakout = { squareOffOpenPositions: jest.fn(async (reason: string) => { calls.push(`breakout:${reason}`); return { attempted: 2, closed: 2, skipped: 0, errors: 0 }; }) };
+  const swingPlan = { squareOffAll: jest.fn(async () => { calls.push('swing-plan'); return { attempted: 2, closed: 2, skipped: 0 }; }) };
   const tradeEngine = { closeAllPositions: jest.fn(async (reason: string) => { calls.push(`trade-engine:${reason}`); return { closed: 4 }; }) };
   const tradeRepo = { getOpenTrades: jest.fn(async (): Promise<unknown[]> => []) };
   const autoExec = { update: jest.fn(async (userId: string, segment: string) => { calls.push(`auto-exec:${userId}:${segment}`); return {}; }) };
@@ -55,6 +58,7 @@ function setup() {
     [TradeRepository, tradeRepo],
     [AnandPriceMonitorService, anand],
     [BreakoutSwingPollerService, breakout],
+    [SwingPlanKillService, swingPlan],
   ]);
   const moduleRef = {
     get: jest.fn((token: { name: string }) => {
@@ -63,7 +67,7 @@ function setup() {
     }),
   };
   const adapter = new SiloSquareOffAdapter(moduleRef as unknown as ModuleRef);
-  return { calls, services, moduleRef, adapter, watch, adaptive, ungatedPoller, sellFutures, tradeEngine, tradeRepo, autoExec, anand, breakout };
+  return { calls, services, moduleRef, adapter, watch, adaptive, ungatedPoller, sellFutures, tradeEngine, tradeRepo, autoExec, anand, breakout, swingPlan };
 }
 
 describe('SiloSquareOffAdapter', () => {
@@ -71,11 +75,11 @@ describe('SiloSquareOffAdapter', () => {
     const { calls, moduleRef, adapter, watch, autoExec } = setup();
     const results = await adapter.squareOffAll(OWNER, 'panic');
     expect(results.map((r) => r.target)).toEqual([...SILO_TARGETS]);
-    expect(results.map((r) => r.status)).toEqual(['OK', 'OK', 'OK', 'OK', 'OK', 'OK', 'OK', 'OK']);
+    expect(results.map((r) => r.status)).toEqual(SILO_TARGETS.map(() => 'OK'));
     expect(calls).toEqual([
       'auto-exec:usr_owner:INTRADAY', 'auto-exec:usr_owner:SWING',
       'watch', 'adaptive', 'ungated', 'sell-futures',
-      'anand:core kill switch: panic', 'breakout:core kill switch: panic',
+      'anand:core kill switch: panic', 'breakout:core kill switch: panic', 'swing-plan',
       'trade-engine:core kill switch: panic',
     ]);
     expect(autoExec.update).toHaveBeenCalledWith('usr_owner', 'INTRADAY', { killSwitch: true });
@@ -96,6 +100,7 @@ describe('SiloSquareOffAdapter', () => {
       ['sell-futures-track', 'SKIPPED'],
       ['anand-dual-track', 'SKIPPED'],
       ['breakout-swing-track', 'SKIPPED'],
+      ['swing-plan', 'SKIPPED'],
       ['trade-engine', 'SKIPPED'],
     ]);
     expect(calls).toEqual(['auto-exec:user_A:INTRADAY', 'auto-exec:user_A:SWING']);
@@ -136,6 +141,13 @@ describe('SiloSquareOffAdapter', () => {
       target: 'breakout-swing-track', status: 'OK', detail: 'closed 2 of 2, 0 skipped (no fresh price), 0 errors',
     });
     expect(calls.indexOf('breakout:core kill switch: panic')).toBeLessThan(calls.indexOf('trade-engine:core kill switch: panic'));
+  });
+
+  it('closes the swing plan paper trades, and reports one without a price as FAILED', async () => {
+    const { adapter, swingPlan } = setup();
+    expect((await adapter.squareOffAll(OWNER, 'panic')).find((r) => r.target === 'swing-plan')).toEqual({ target: 'swing-plan', status: 'OK', detail: 'closed 2 of 2, 0 skipped (no fresh price)' });
+    swingPlan.squareOffAll.mockResolvedValueOnce({ attempted: 2, closed: 1, skipped: 1 });
+    expect((await adapter.squareOffAll(OWNER, 'panic')).find((r) => r.target === 'swing-plan')?.status).toBe('FAILED');
   });
 
   it('anand / breakout failures and partial closes surface as FAILED; the rest still run', async () => {

@@ -3,7 +3,7 @@ import { Prisma, type SwingPlanSignal, type SwingPlanTrade } from '@prisma/clien
 import { promisify } from 'util';
 import { gunzip, gzip } from 'zlib';
 import { PrismaService } from '../../../common/prisma/prisma.service';
-import type { SwingDay, SwingSignal, SwingStore, SwingTrade } from '../domain/plan.types';
+import type { EveningReport, SwingDay, SwingSignal, SwingStore, SwingTrade } from '../domain/plan.types';
 import { PLAN_VERSION } from '../domain/rules';
 import type { Series } from '../domain/types';
 
@@ -20,6 +20,21 @@ export class SwingPlanRepository {
 
   lastDay(): Promise<string | null> {
     return new PrismaStore(this.prisma).lastDay();
+  }
+
+  waitingSignals(): Promise<SwingSignal[]> {
+    return new PrismaStore(this.prisma).waitingSignals();
+  }
+
+  async report(day: string): Promise<EveningReport> {
+    const version = PLAN_VERSION;
+    const [row, signals, sold, open] = await Promise.all([
+      this.prisma.swingPlanDay.findUniqueOrThrow({ where: { version_day: { version, day } }, select: { day: true, above: true, total: true, signals: true } }),
+      this.prisma.swingPlanSignal.findMany({ where: { version, day }, orderBy: { symbol: 'asc' } }),
+      this.prisma.swingPlanTrade.findMany({ where: { version, exitDay: day }, orderBy: { symbol: 'asc' } }),
+      new PrismaStore(this.prisma).openTrades(),
+    ]);
+    return { day: row, signals: signals.map(toSignal), sold: sold.map(toTrade), open };
   }
 
   /** Runs `fn` in one transaction: if it throws, the database is left as it was. */

@@ -8,6 +8,7 @@ import { DAY_MS, HOUR_MS, MIN_MS, REALERT_MIN, asDate, asNum, green, iso, jobCan
 import { istMidnight, istYmd, lastDueTradingDay } from './window';
 import { liveSessionClock } from '../../trade-sentinel/overnight/overnight-calendar';
 import { JOB_RUN_RETENTION_DAYS } from '../../../common/job-registry/job-run.types';
+import { swingPlanOn } from '../../swing-plan/services/swing-plan.deps';
 import { RERUN_JOBS } from '../repairs/rerun-job';
 
 /** Schedules are learned over job_runs' whole retention (JOB_RUN_RETENTION_DAYS = 30)… */
@@ -460,6 +461,28 @@ const exitNoiseFollowed: HealthContract = {
   },
 };
 
+/** The swing plan's evening job processed the last trading day by 08:00 the next morning. */
+const swingPlanProcessed: HealthContract = {
+  id: 'jobs.swing-plan-processed',
+  module: 'swing-plan',
+  files: ['apps/api/src/modules/swing-plan/services/swing-plan-nightly.service.ts'],
+  purpose: 'with SWING_PLAN=paper, the last trading day is in swing_plan_days by 08:00 IST the next morning',
+  when: 'always',
+  severity: 'DATA',
+  realertMin: REALERT_MIN.DATA,
+  repairs: [],
+  async probe({ prisma, now }: ProbeDeps) {
+    if (!swingPlanOn()) return green({ last: null }, 'SWING_PLAN is off');
+    const rows = await prisma.$queryRaw<Array<{ last: string | null }>>`
+      /* ops:swing-plan */
+      SELECT max(day) AS last FROM "swing_plan_days"`;
+    const last = rows[0]?.last ?? null;
+    const due = (lastDueTradingDay(now, (24 + 8) * 60) ?? '').replace(/-/g, '');
+    const numbers = { last, due };
+    return last !== null && last >= due ? green(numbers, `processed to ${last}`) : red(numbers, `swing plan last processed ${last ?? 'nothing'}, expected ${due}`);
+  },
+};
+
 export const JOBS_CONTRACTS: HealthContract[] = [
   jobRunsSucceed,
   outputCount('hub-candle-fixup', [rerunJobId('hub-candle-fixup')], [
@@ -472,4 +495,5 @@ export const JOBS_CONTRACTS: HealthContract[] = [
   selfReviewDiagnosis,
   fixTicketsStale,
   exitNoiseFollowed,
+  swingPlanProcessed,
 ];

@@ -19,6 +19,8 @@ export interface DayInput {
   shares: Map<string, number> | null;
   /** The 2% opening check. Only the replay turns it off, to match the original backtest. */
   openCheck?: boolean;
+  /** False while the kill switch is on: waiting buys are cancelled, sales go on. */
+  buying?: boolean;
 }
 
 /** One evening: yesterday's buys, stops and day-120 sales, then today's market strength and new signals. */
@@ -68,6 +70,7 @@ export async function processDay(store: SwingStore, input: DayInput): Promise<Sw
     const signal = waiting.get(symbol);
     if (!signal) return;
     waiting.delete(symbol);
+    if (input.buying === false) return store.saveSignal({ ...signal, settled: true, result: 'NOT_TRADED' });
     const weakOpen = input.openCheck !== false && row.o / (signal.close * factor) - 1 < -MAX_OPEN_DROP - 1e-9;
     await store.saveSignal({ ...signal, settled: true, result: weakOpen ? 'WEAK_OPEN' : 'BUY' });
     if (weakOpen) return;

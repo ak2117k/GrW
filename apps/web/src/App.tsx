@@ -34,6 +34,7 @@ import { AdaptiveStopPage } from '@/pages/adaptive-stop/AdaptiveStopPage';
 import IntradayPage from '@/pages/intraday/IntradayPage';
 import SwingPage from '@/pages/swing/SwingPage';
 import BreakoutSwingPage from '@/pages/breakout-swing/BreakoutSwingPage';
+import SwingPlanPage from '@/pages/swing-plan/SwingPlanPage';
 import { SellFuturesPage } from '@/pages/sell-futures/SellFuturesPage';
 import ReinvestPage from '@/pages/reinvest/ReinvestPage';
 import LandingPage from '@/pages/landing/LandingPage';
@@ -173,6 +174,7 @@ export default function App() {
         <Route path="intraday" element={<IntradayPage />} />
         <Route path="swing" element={<SwingPage />} />
         <Route path="breakout-swing" element={<RequireRole role="ADMIN"><BreakoutSwingPage /></RequireRole>} />
+        <Route path="swing-plan" element={<RequireRole role="ADMIN"><SwingPlanPage /></RequireRole>} />
         <Route path="sell-futures" element={<RequireRole role="ADMIN"><SellFuturesPage /></RequireRole>} />
         <Route path="reinvest" element={<RequireRole role="ADMIN"><ReinvestPage /></RequireRole>} />
         <Route path="auto-trade" element={<RequireRole role="ADMIN"><AutoTradePage /></RequireRole>} />

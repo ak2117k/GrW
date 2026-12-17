@@ -26,6 +26,18 @@ export class SwingPlanRepository {
     return new PrismaStore(this.prisma).waitingSignals();
   }
 
+  /** For the page: the last processed day, its signals, the latest 200 skipped ones, and every trade. */
+  async overview() {
+    const version = PLAN_VERSION;
+    const last = await this.prisma.swingPlanDay.findFirst({ where: { version }, orderBy: { day: 'desc' }, omit: { version: true } });
+    const [today, skipped, trades] = await Promise.all([
+      this.prisma.swingPlanSignal.findMany({ where: { version, day: last?.day ?? '' }, orderBy: { symbol: 'asc' } }),
+      this.prisma.swingPlanSignal.findMany({ where: { version, result: { not: 'BUY' } }, orderBy: [{ day: 'desc' }, { symbol: 'asc' }], take: 200 }),
+      this.prisma.swingPlanTrade.findMany({ where: { version }, orderBy: [{ buyDay: 'desc' }, { symbol: 'asc' }] }),
+    ]);
+    return { last, today: today.map(toSignal), skipped: skipped.map(toSignal), trades: trades.map(toTrade) };
+  }
+
   async report(day: string): Promise<EveningReport> {
     const version = PLAN_VERSION;
     const [row, signals, sold, open] = await Promise.all([

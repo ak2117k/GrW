@@ -14,8 +14,8 @@ describe('LiveSettingsController', () => {
   });
   it('shows real trades next to their paper trades', async () => {
     const repo = { realTrades: async () => [
-      { id: 'a', symbol: 'ABC', buyDay: '20261218', qty: 48, buy: 415.4, sold: 0, soldValue: 0, stopId: 'G1', stopPrice: 332.3, exitDay: null, reason: null, paper: { buy: 415, lastClose: 430, exitPrice: null } },
-      { id: 'b', symbol: 'XYZ', buyDay: '20261201', qty: 10, buy: 100, sold: 10, soldValue: 800, stopId: null, stopPrice: 80, exitDay: '20261210', reason: 'STOP', paper: null },
+      { id: 'a', symbol: 'ABC', buyDay: '20261218', qty: 48, buy: 415.4, sold: 0, soldValue: 0, stopId: 'G1', stopOk: true, stopPrice: 332.3, exitDay: null, reason: null, paper: { buy: 415, lastClose: 430, exitPrice: null } },
+      { id: 'b', symbol: 'XYZ', buyDay: '20261201', qty: 10, buy: 100, sold: 10, soldValue: 800, stopId: null, stopOk: false, stopPrice: 80, exitDay: '20261210', reason: 'STOP', paper: null },
     ] };
     const list = await new LiveSettingsController({} as never, repo as never, {}).real();
     expect(list[0]).toEqual({ id: 'a', symbol: 'ABC', buyDay: '20261218', qty: 48, sold: 0, buy: 415.4, paperBuy: 415, stop: 332.3, stopSet: true, price: 430, percent: expect.closeTo(3.21, 1), paperPercent: expect.closeTo(3.31, 1), profit: expect.closeTo(641, 0), exitDay: null, reason: null });

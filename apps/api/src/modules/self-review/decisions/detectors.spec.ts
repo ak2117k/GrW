@@ -57,6 +57,18 @@ describe('LIVE_NOT_PLACED', () => {
     const [old] = detectLiveNotPlaced(S, [{ ...base, id: 'o', decidedAt: at('10:00'), judge: { liveGateBlocked: 'risk_manager' } }]);
     expect(old.facts).toMatchObject({ limitName: null, limitValue: null, exposureUsed: null, limits: [] });
   });
+
+  it('entry_tolerance / sl_side facts carry the stored refusal text (its prices) per call', () => {
+    const base = { userId: 'owner', underlying: 'NIFTY', mode: 'live', decision: 'PAPER', orderStatus: null, takePnl: null };
+    const chase = "chasing: LTP 223.05 is 78.44% past the channel's 125 (> 40% — the move is done, or the contract is wrong)";
+    const side = 'SL 225 is not below LTP 221 / limit 222.1 (already hit or wrong side)';
+    const rows = detectLiveNotPlaced(S, [
+      { ...base, id: 'a', decidedAt: at('10:00'), judge: { liveGateBlocked: 'entry_tolerance', liveGateDetail: chase } },
+      { ...base, id: 'b', decidedAt: at('11:00'), judge: { liveGateBlocked: 'entry_tolerance' } },
+      { ...base, id: 'c', decidedAt: at('12:00'), judge: { liveGateBlocked: 'sl_side', liveGateDetail: side } },
+    ]);
+    expect(rows.map((r) => r.facts.details)).toEqual([[{ id: 'a', detail: chase }], [{ id: 'c', detail: side }]]);
+  });
 });
 
 describe('THESIS_CONTRADICTS_DATA', () => {

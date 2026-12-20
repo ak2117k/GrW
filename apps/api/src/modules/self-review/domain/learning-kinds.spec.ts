@@ -55,6 +55,14 @@ describe('PAPER_EXIT — premature AI / trail exits of paper trades', () => {
     expect(d).toMatchObject({ kind: 'PAPER_EXIT', correct: false, score: 3915, details: { favourN: 1.76, noiseReadSaidNoise: true } });
     expect(d.actual).toMatch(/^premature exit: underlying 1.76 N in favour .* \(noise read said NOISE\); holding on its own rules \+₹3915 vs the exit/);
   });
+  it('recovered ≥ 1 N but holding made less than the exit → not a miss (CRUDEOIL, 2026-12-09)', () => {
+    const d = scorePaperExit(exitRow({ maxFavour30m: 36, maxAgainst30m: 90, held: { rulePnl: -5200, heldPnl: -230, saved: -4970 } }));
+    expect(d).toMatchObject({ correct: true, score: -4970, details: { favourN: 3.6, outcome: 'HELD_UP' } });
+    expect(d.actual).toMatch(/^exit held up: /);
+    // Holding made the same, or is not known yet: judged on the recovery alone, as before.
+    expect(scorePaperExit(exitRow({ maxFavour30m: 36, maxAgainst30m: 0, held: { rulePnl: 0, heldPnl: 0, saved: 0 } })).correct).toBe(false);
+    expect(scorePaperExit(exitRow({ maxFavour30m: 36, maxAgainst30m: 0, held: { rulePnl: null, heldPnl: null, saved: null } })).correct).toBe(false);
+  });
   it('under 1 N of recovery → the exit held up (right); no path / no N → not judged', () => {
     expect(scorePaperExit(exitRow({ maxFavour30m: 6, maxAgainst30m: 25 }))).toMatchObject({ correct: true, score: 0.6 });
     expect(scorePaperExit(exitRow({ n: null })).correct).toBeNull();

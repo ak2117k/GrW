@@ -20,7 +20,8 @@ import { judgeExit, justificationDetails } from './exit-justification';
  *    a miss ("premature exit") when the underlying recovered ≥ NOISE_SCORE.minMoveN exit units N in the
  *    trade's favour within 30 min (exit-noise/domain/noise-score, the same rule a NOISE read is scored by)
  *    AND the exit was not justified: P(adverse) at the exit < EXIT_JUSTIFIED_P (owner 2026-11-02,
- *    domain/exit-justification). Justified and recovered anyway = JUSTIFIED_UNLUCKY, not a miss.
+ *    domain/exit-justification). Justified and recovered anyway = JUSTIFIED_UNLUCKY, not a miss. An exit
+ *    that made more than holding on the trade's own rules (held.saved < 0) held up, whatever the bounce.
  *  ENGINE_ENTRY — a closed ENGINE_ENTRY paper trade: a gross loss is a miss, a gain is right, flat null.
  */
 const r2 = (n: number) => Math.round(n * 100) / 100;
@@ -218,13 +219,15 @@ export function scorePaperExit(r: PaperExitRow): VerificationDraft {
     noiseReadSaidNoise: r.noiseVerdict === null ? null : r.noiseVerdict === 'NOISE',
     noiseReadSummary: r.noiseSummary,
     held: r.held,
-    rule: `premature when the underlying recovered ≥ ${NOISE_SCORE.minMoveN} N in the trade's favour within 30 min and the exit was not justified (p < ${EXIT_JUSTIFIED_P})`,
+    rule: `premature when the underlying recovered ≥ ${NOISE_SCORE.minMoveN} N in the trade's favour within 30 min, holding did not make less than the exit, and the exit was not justified (p < ${EXIT_JUSTIFIED_P})`,
   };
   if (s.favourN === null) {
     const j0 = judgeExit(r.adverse, null);
     return { ...base, actual: 'no underlying path / noise unit after the exit', correct: null, score: null, details: { ...details, ...justificationDetails(r.adverse, j0) } };
   }
-  const premature = s.favourN >= NOISE_SCORE.minMoveN;
+  // Holding on the trade's own rules made less than the exit: the bounce did not make it a mistake.
+  const beatHolding = r.held !== null && fin(r.held.saved) && r.held.saved < 0;
+  const premature = s.favourN >= NOISE_SCORE.minMoveN && !beatHolding;
   const j = judgeExit(r.adverse, premature);
   const heldTxt = r.held && fin(r.held.saved) ? `; holding on its own rules ${inr(r.held.saved)} vs the exit` : '';
   const head = !premature ? 'exit held up' : j.outcome === 'JUSTIFIED_UNLUCKY' ? `justified, unlucky (p ${j.pAdverse})` : 'premature exit';

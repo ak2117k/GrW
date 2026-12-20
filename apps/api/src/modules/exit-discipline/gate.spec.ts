@@ -80,6 +80,12 @@ describe('evaluateExitGate', () => {
     expect(r.justification).toBe('HARD_RISK');
   });
 
+  it.each([0, null])('VWAP %s is no VWAP: a put on a broken floor gets no VWAP breach (NIFTY, 2026-12-11)', (vwap) => {
+    const r = evaluateExitGate({ ...BASE, exposure: 'BEARISH', underlying: 9003, invalidation: 9050, holdRef: null, vwap }, CFG);
+    expect(clause(r, 'FLOOR_BREACH_VWAP')).toMatchObject({ pass: null, note: 'no underlying VWAP' });
+    expect(r.justified).toBe(false);
+  });
+
   describe('BEARISH exposure (long PE / short CE / short FUT)', () => {
     const PUT: GateFacts = {
       ...BASE, exposure: 'BEARISH', invalidation: 9050, underlying: 9010, vwap: 9020,

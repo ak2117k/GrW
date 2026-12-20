@@ -126,7 +126,8 @@ export function evaluateExitGate(f: GateFacts, cfg: ExitDisciplineConfig, env: R
       { floorBreached: breached, floor: fp ?? null, ltpNow: f.ltpNow, underlying: u, holdUnderlying: holdU, adverseMove: adverse, nUnderlying: nU, needN: cfg.gateUnderlyingN },
       'armed floor breached AND the underlying moved against the position since the last HOLD');
   }
-  const vw = !known || !fin(f.vwap)
+  // An index level book has no volume, so its VWAP is 0: not a price to compare with (every put read "above VWAP").
+  const vw = !known || !fin(f.vwap) || f.vwap <= 0
     ? res('FLOOR_BREACH_VWAP', null, { floorBreached: breached, underlying: u, vwap: f.vwap ?? null }, 'no underlying VWAP')
     : res('FLOOR_BREACH_VWAP', breached && (bull ? (u as number) < f.vwap : (u as number) > f.vwap),
       { floorBreached: breached, floor: fp ?? null, ltpNow: f.ltpNow, underlying: u, vwap: f.vwap },

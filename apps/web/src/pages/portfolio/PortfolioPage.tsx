@@ -18,6 +18,8 @@ import { Modal } from '@/components/common';
 import { useAuthStore } from '@/stores/auth-store';
 import { useManualExit, type ManualExitState } from '@/hooks/useManualExit';
 import { canExitTracker, exitConfirmText, exitStatusLine, exitTone, type ExitTone } from '@/services/manualExit';
+import { canSellStock } from '@/services/stockSell';
+import { StockSellCell } from './StockSellCell';
 
 /** How often to re-pull Angel One's live holdings/positions while in session. */
 const AUTO_REFRESH_MS = 20_000;
@@ -305,6 +307,8 @@ function TradeTrackerSection({
                     <td className="px-3 py-1.5">
                       {canExitTracker(t, role) ? (
                         <ExitCell tracker={t} state={exitStates[t.id]} onAsk={setConfirming} />
+                      ) : canSellStock(t, role) ? (
+                        <StockSellCell tracker={t} />
                       ) : (
                         // The row closed (e.g. after a FILLED exit): keep the outcome visible.
                         <ExitStatusText state={exitStates[t.id]} />

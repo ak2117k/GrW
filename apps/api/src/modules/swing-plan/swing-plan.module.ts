@@ -48,5 +48,6 @@ import { SwingPricesService } from './services/swing-prices.service';
     { provide: 'SWING_LIVE', useExisting: SwingButtonsHandler },
     { provide: SWING_BUTTONS, useExisting: SwingButtonsHandler },
   ],
+  exports: [SwingBroker],
 })
 export class SwingPlanModule {}

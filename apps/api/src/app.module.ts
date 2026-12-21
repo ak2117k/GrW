@@ -39,6 +39,7 @@ import { AdaptiveStopTrackModule } from './modules/adaptive-stop-track/adaptive-
 import { AnandDualTrackModule } from './modules/anand-dual-track/anand-dual-track.module';
 import { BreakoutSwingTrackModule } from './modules/breakout-swing-track/breakout-swing-track.module';
 import { SwingPlanModule } from './modules/swing-plan/swing-plan.module';
+import { StockSellModule } from './modules/stock-sell/stock-sell.module';
 import { SellFuturesModule } from './modules/sell-futures-track/sell-futures.module';
 import { SubscriptionModule } from './modules/subscription/subscription.module';
 import { BillingModule } from './modules/billing/billing.module';
@@ -244,6 +245,7 @@ import { PortfolioReviewModule } from './modules/portfolio-review/portfolio-revi
     // Breakout-Swing Track — breakout variant of the Anand swing track
     BreakoutSwingTrackModule,
     SwingPlanModule,
+    StockSellModule,
 
     // SELL-Futures Track — shorts the stock future on bearish signals (paper)
     SellFuturesModule,

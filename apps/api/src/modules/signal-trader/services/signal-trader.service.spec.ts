@@ -109,7 +109,9 @@ describe('SignalTraderService', () => {
       const plain = await build({}).svc.evaluate(ev);
       for (const forSignal of [async () => { throw new Error('x'); }, () => new Promise(() => undefined), async () => null]) {
         const t = build({ sheet: { forSignal } });
+        const started = Date.now();
         expect((await t.svc.evaluate(ev))?.decision).toBe(plain?.decision);
+        expect(Date.now() - started).toBeLessThan(1_500);
         expect(t.repo.decisions[0].judge).not.toHaveProperty('sheet');
       }
     });

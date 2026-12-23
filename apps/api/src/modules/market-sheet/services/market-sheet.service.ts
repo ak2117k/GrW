@@ -8,6 +8,7 @@ import { stitchFutures } from '../domain/stitch-futures';
 import { analysisMinuteFilter } from '../../market-hub/candles/session-sql';
 import { INDEX_UNDERLYINGS } from '../../market-hub/underlying';
 import { mcxProxyParent } from '../../signal-trader/domain/mcx-chain';
+import { SheetOiService, type SheetOi } from './sheet-oi.service';
 
 const unzip = promisify(gunzip);
 const KEEP_MS = 60 * 60_000;
@@ -26,6 +27,7 @@ type Levels =
 export interface SignalSheet {
   mode: 'shadow';
   levels: Levels;
+  oi: SheetOi;
   clues: ClueSheet;
 }
 
@@ -39,19 +41,26 @@ export interface SignalSheet {
 export class MarketSheetService {
   private readonly kept = new Map<string, { at: number; sheet: DaySheet; from: string }>();
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly oi: SheetOiService,
+  ) {}
 
   /** Never throws: a failed read is an `unavailable` with its reason. Null = switched off. */
-  async forSignal(s: ClueInput & { underlying: string }, livePrice: number | null, now: Date): Promise<SignalSheet | null> {
+  async forSignal(s: ClueInput & { underlying: string; expiry?: string | null }, livePrice: number | null, now: Date): Promise<SignalSheet | null> {
     if (process.env.MARKET_SHEET !== 'shadow') return null;
-    const clues = clueSheet(s);
+    const [levels, oi] = await Promise.all([this.levels(s.underlying, livePrice, now), this.oi.read(s.underlying, s.expiry ?? null, livePrice, now)]);
+    return { mode: 'shadow', levels, oi, clues: clueSheet(s) };
+  }
+
+  private async levels(underlying: string, livePrice: number | null, now: Date): Promise<Levels> {
     try {
-      const { sheet, from } = await this.daySheet(s.underlying.trim().toUpperCase(), now.getTime());
+      const { sheet, from } = await this.daySheet(underlying.trim().toUpperCase(), now.getTime());
       const live = livePrice !== null && livePrice > 0;
       const price = live ? livePrice : sheet.close;
-      return { mode: 'shadow', levels: { status: 'present', from, price, priceFrom: live ? 'live' : 'last close', ...sheet, ...roomAt(sheet, price) }, clues };
+      return { status: 'present', from, price, priceFrom: live ? 'live' : 'last close', ...sheet, ...roomAt(sheet, price) };
     } catch (err) {
-      return { mode: 'shadow', levels: { status: 'unavailable', reason: err instanceof Error ? err.message : String(err) }, clues };
+      return { status: 'unavailable', reason: err instanceof Error ? err.message : String(err) };
     }
   }
 

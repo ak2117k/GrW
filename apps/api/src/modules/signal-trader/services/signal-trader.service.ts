@@ -724,10 +724,10 @@ export class SignalTraderService implements OnApplicationBootstrap, OnModuleDest
     return this.act(decisionId, s, channel, now, pg.gate.checks, pg.plan, j, base);
   }
 
-  /** The market sheet for the record; null on off, failure or 2 s. Never throws. */
+  /** The market sheet for the record; null when off or failed. Never throws. */
   private readSheet(s: SignalView, spot: number | null, now: Date): Promise<SignalSheet | null> {
     if (!this.sheet) return Promise.resolve(null);
-    return withinDeadline(this.sheet.forSignal(s, spot, now).catch(() => null), 2_000, () => null);
+    return this.sheet.forSignal(s, spot, now).catch(() => null);
   }
 
   /** The trend block (domain/trend-tag). Never throws; a failure is an `unavailable` block with the reason. */
@@ -917,7 +917,8 @@ export class SignalTraderService implements OnApplicationBootstrap, OnModuleDest
         system: signalJudgeSystem(cfg.judgeDefault, cfg.judgeMinConfidence, verifiedNotes),
       }),
     );
-    const sheet = await sheetRead;
+    // The decision never waits for the record: a sheet not ready by now is left out.
+    const sheet = await withinDeadline(sheetRead, 250, () => null);
     const extra = { packet, ...(sheet ? { sheet } : {}) };
     if (!out.ok) {
       return { ok: false, reason: out.reason, detail: out.detail, record: { unavailable: out.reason, detail: out.detail, latencyMs: out.latencyMs, ...extra } };

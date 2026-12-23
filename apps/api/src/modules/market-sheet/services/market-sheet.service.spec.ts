@@ -10,7 +10,8 @@ function make(row: unknown = { data: gzipSync(JSON.stringify({ days })) }) {
     instrument: { findMany: jest.fn(async (_q: unknown): Promise<unknown[]> => []) },
     $queryRaw: jest.fn(async (): Promise<unknown[]> => []),
   };
-  return { svc: new MarketSheetService(prisma as never), find: prisma.swingPlanSeries.findUnique, prisma };
+  const oi = { read: jest.fn(async (..._a: unknown[]) => ({ status: 'present', pcr: 1.2 })) };
+  return { svc: new MarketSheetService(prisma as never, oi as never), find: prisma.swingPlanSeries.findUnique, prisma, oi };
 }
 const T = new Date('2026-12-23T05:00:00Z');
 
@@ -29,6 +30,12 @@ describe('MarketSheetService', () => {
   it('gives levels at the live price with the message clues', async () => {
     const r = await make().svc.forSignal(signal, 100, T);
     expect(r).toMatchObject({ mode: 'shadow', levels: { status: 'present', price: 100, priceFrom: 'live', asOf: '20260159', support: 98, resistance: 102 }, clues: { sl: 30 } });
+  });
+
+  it('carries the OI for the expiry the message names, even when the levels fail', async () => {
+    const t = make(null);
+    expect(await t.svc.forSignal({ ...signal, expiry: '2026-12-31' }, 100, T)).toMatchObject({ levels: { status: 'unavailable' }, oi: { status: 'present', pcr: 1.2 } });
+    expect(t.oi.read).toHaveBeenCalledWith('TCS', '2026-12-31', 100, T);
   });
 
   it('no live price → the last close, and it says so', async () => {

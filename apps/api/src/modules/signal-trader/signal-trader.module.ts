@@ -14,6 +14,7 @@ import { PerUserBrokerSessionFactory } from '../auto-execution/services/per-user
 import { OwnerBrokerSessionProvider } from '../sentinel-executor/services/owner-broker-session.provider';
 import { SessionClock, parseLateClose } from '../market-hub/session-clock';
 import { TradeEngineModule } from '../trade-engine/trade-engine.module';
+import { MarketSheetModule } from '../market-sheet/market-sheet.module';
 import { TradeTrackerModule } from '../trade-tracker/trade-tracker.module';
 import { TradeSentinelModule } from '../trade-sentinel/trade-sentinel.module';
 import { TelegramOwnerAlerts } from '../trade-sentinel/adapters/owner-alert.telegram.adapter';
@@ -64,6 +65,7 @@ import { OrderGateService } from './services/order-gate.service';
     CredentialVaultModule,
     TradeEngineModule,
     TradeTrackerModule,
+    MarketSheetModule,
     TradeSentinelModule,
     PaperSentinelModule,
     AiGatewayModule,

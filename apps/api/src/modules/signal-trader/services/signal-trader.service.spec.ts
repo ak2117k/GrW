@@ -55,7 +55,7 @@ function makeRepo() {
 
 const takeVerdict = { verdict: 'TAKE', confidence: 80, reasons: ['OI supports'], entry: null, sl: null, targets: [], lots: null };
 
-function build(over: { cfg?: Partial<SignalTraderConfig>; env?: Record<string, string>; judge?: any; ltp?: number | null; funds?: number | null | 'throw'; place?: any; lessons?: any; marketEvents?: any; master?: unknown[]; events?: unknown; signal?: SignalView; context?: Record<string, unknown> } = {}) {
+function build(over: { cfg?: Partial<SignalTraderConfig>; env?: Record<string, string>; judge?: any; ltp?: number | null; funds?: number | null | 'throw'; place?: any; lessons?: any; marketEvents?: any; master?: unknown[]; events?: unknown; sheet?: unknown; signal?: SignalView; context?: Record<string, unknown> } = {}) {
   // liveFromIstMin 0: the specs run at any hour (the 09:45 live start has its own tests).
   const cfg = { ...parseSignalTraderConfig({ HUB_OWNER_USER_ID: 'owner' }), liveFromIstMin: 0, ...over.cfg };
   const repo = makeRepo();
@@ -74,7 +74,7 @@ function build(over: { cfg?: Partial<SignalTraderConfig>; env?: Record<string, s
     return fundsVal;
   }) };
   const paper = { open: jest.fn(async () => ({ ok: true as const, tradeId: 'pt1', entryPrice: 101.5, duplicate: false })) };
-  const svc = new SignalTraderService(cfg, over.env ?? LIVE_ENV, repo as never, judge as never, context as never, executor as never, risk as never, clock, master, quotes, funds, paper, over.lessons, over.marketEvents, undefined, undefined, over.events as never);
+  const svc = new SignalTraderService(cfg, over.env ?? LIVE_ENV, repo as never, judge as never, context as never, executor as never, risk as never, clock, master, quotes, funds, paper, over.lessons, over.marketEvents, undefined, undefined, over.events as never, over.sheet as never);
   return { svc, repo, judge, executor, risk, quotes, funds, paper };
 }
 
@@ -92,6 +92,27 @@ describe('SignalTraderService', () => {
   afterAll(() => {
     process.env.LIVE_TRADING_ENABLED = OLD;
     setCoreKillSwitchReader(null);
+  });
+
+  describe('market sheet (shadow)', () => {
+    const sheet = { mode: 'shadow', levels: { status: 'present', support: 98 } };
+
+    it('is stored beside the decision and never shown to the judge', async () => {
+      const forSignal = jest.fn(async () => sheet);
+      const t = build({ sheet: { forSignal } });
+      await t.svc.evaluate(ev);
+      expect((t.repo.decisions[0].judge as { sheet?: unknown }).sheet).toEqual(sheet);
+      expect(JSON.stringify(t.judge.judge.mock.calls[0])).not.toContain('"mode":"shadow"');
+    });
+
+    it('a failing, hanging or switched-off sheet leaves the decision as it was', async () => {
+      const plain = await build({}).svc.evaluate(ev);
+      for (const forSignal of [async () => { throw new Error('x'); }, () => new Promise(() => undefined), async () => null]) {
+        const t = build({ sheet: { forSignal } });
+        expect((await t.svc.evaluate(ev))?.decision).toBe(plain?.decision);
+        expect(t.repo.decisions[0].judge).not.toHaveProperty('sheet');
+      }
+    });
   });
 
   describe('announces an approved live call that was not placed', () => {

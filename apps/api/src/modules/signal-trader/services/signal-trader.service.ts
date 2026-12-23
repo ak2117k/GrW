@@ -15,6 +15,7 @@ import { resolveContract, segmentFor, type ResolvedContract, type ResolveResult 
 import { applyJudgeTightening, evaluateGate, planEntry, riskCapFor, type EntryPlan, type GateCheck, type GateFacts, type GateLimit, type GateResult, type EntryRetry, type TriggerState } from '../domain/gate';
 import { fullLotMisfit, miniFallbackOn, miniMaxLots, miniNameFor, planMini } from '../domain/mini-swap';
 import { judgeDecision, signalJudgePromptVersion, signalJudgeSystem, type JudgeVerdict } from '../domain/judge';
+import { MarketSheetService, type SignalSheet } from '../../market-sheet/services/market-sheet.service';
 import { eventContextFor, type EventContext, type EventContextDeps } from '../../news-events/events/event-context';
 import { parseMessageReaderConfig } from '../../message-reader/message-reader.config';
 import { slEnforceability } from '../domain/execution';
@@ -385,6 +386,8 @@ export class SignalTraderService implements OnApplicationBootstrap, OnModuleDest
     @Optional() @Inject(SIGNAL_OWNER_ALERTS) private readonly ownerAlerts?: OwnerTextAlertLike,
     /** Announces an approved live call that was not sent (SIGNAL_TAKE_SKIPPED_EVENT). */
     @Optional() private readonly events?: EventEmitter2,
+    /** MARKET_SHEET=shadow: stored on the decision as `sheet`; the judge never sees it. */
+    @Optional() private readonly sheet?: MarketSheetService,
   ) {}
 
   /**
@@ -721,6 +724,12 @@ export class SignalTraderService implements OnApplicationBootstrap, OnModuleDest
     return this.act(decisionId, s, channel, now, pg.gate.checks, pg.plan, j, base);
   }
 
+  /** The market sheet for the record; null on off, failure or 2 s. Never throws. */
+  private readSheet(s: SignalView, spot: number | null, now: Date): Promise<SignalSheet | null> {
+    if (!this.sheet) return Promise.resolve(null);
+    return withinDeadline(this.sheet.forSignal(s, spot, now).catch(() => null), 2_000, () => null);
+  }
+
   /** The trend block (domain/trend-tag). Never throws; a failure is an `unavailable` block with the reason. */
   private trendBlock(s: SignalView, now: Date): Promise<CtxBlock> {
     return Promise.resolve()
@@ -900,18 +909,22 @@ export class SignalTraderService implements OnApplicationBootstrap, OnModuleDest
       ...(events ? { events } : {}),
       ...(judgeLessons.length ? { lessons: judgeLessons } : {}),
     };
+    // Read while the judge thinks, so it adds no time.
+    const sheetRead = this.readSheet(s, facts.spot, now);
     const out = await this.timed('modelMs', () =>
       this.judge.judge(packet, {
         model: cfg.judgeModel, timeoutMs: cfg.judgeTimeoutMs, slotWaitMs: cfg.judgeSlotWaitMs, userId: owner,
         system: signalJudgeSystem(cfg.judgeDefault, cfg.judgeMinConfidence, verifiedNotes),
       }),
     );
+    const sheet = await sheetRead;
+    const extra = { packet, ...(sheet ? { sheet } : {}) };
     if (!out.ok) {
-      return { ok: false, reason: out.reason, detail: out.detail, record: { unavailable: out.reason, detail: out.detail, latencyMs: out.latencyMs, packet } };
+      return { ok: false, reason: out.reason, detail: out.detail, record: { unavailable: out.reason, detail: out.detail, latencyMs: out.latencyMs, ...extra } };
     }
     const v = out.verdict;
     const verdict = judgeDecision(v, { agreeCount, conflict }, cfg);
-    const record = { ...v, effectiveConfidence: verdict.effectiveConfidence, latencyMs: out.latencyMs, model: cfg.judgeModel, judgedAt: now.toISOString(), packet };
+    const record = { ...v, effectiveConfidence: verdict.effectiveConfidence, latencyMs: out.latencyMs, model: cfg.judgeModel, judgedAt: now.toISOString(), ...extra };
     if (!verdict.take) return { ok: false, reason: verdict.reason ?? 'judge_skip', detail: v.reasons[0] ?? '', record };
     return { ok: true, verdict: v, effectiveConfidence: verdict.effectiveConfidence, agreeCount, conflict, record, judgedAt: now.toISOString() };
   }

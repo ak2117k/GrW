@@ -38,6 +38,22 @@ describe('MarketSheetService', () => {
     expect(t.oi.read).toHaveBeenCalledWith('TCS', '2026-12-31', 100, T);
   });
 
+  describe('the plan', () => {
+    const contract = { price: 5, tick: 0.05, expiry: '2027-01-26' };
+    const call = { ...signal, strike: 100, entryLow: 5, entryHigh: 5, sl: null, targets: [9] };
+
+    it('fills what the message leaves out, from the sheet\'s own lines', async () => {
+      expect(await make().svc.forSignal(call, 100, T, contract)).toMatchObject({ plan: { sl: { from: 'level' }, targets: { values: [9], from: 'message' } } });
+    });
+    it('is absent without the contract\'s price or without a live price: lines are not compared with yesterday\'s close', async () => {
+      expect(await make().svc.forSignal(call, 100, T)).not.toHaveProperty('plan');
+      expect(await make().svc.forSignal(call, null, T, contract)).not.toHaveProperty('plan');
+    });
+    it('without levels it still says what it has', async () => {
+      expect(await make(null).svc.forSignal(call, 100, T, contract)).toMatchObject({ plan: { sl: { from: 'guess' } } });
+    });
+  });
+
   it('no live price → the last close, and it says so', async () => {
     expect(await make().svc.forSignal(signal, null, T)).toMatchObject({ levels: { price: 100, priceFrom: 'last close' } });
   });

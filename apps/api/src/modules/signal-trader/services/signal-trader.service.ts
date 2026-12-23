@@ -725,9 +725,9 @@ export class SignalTraderService implements OnApplicationBootstrap, OnModuleDest
   }
 
   /** The market sheet for the record; null when off or failed. Never throws. */
-  private readSheet(s: SignalView, spot: number | null, now: Date): Promise<SignalSheet | null> {
+  private readSheet(s: SignalView, spot: number | null, now: Date, contract: { price: number; tick: number; expiry: string | null }): Promise<SignalSheet | null> {
     if (!this.sheet) return Promise.resolve(null);
-    return this.sheet.forSignal(s, spot, now).catch(() => null);
+    return this.sheet.forSignal(s, spot, now, contract).catch(() => null);
   }
 
   /** The trend block (domain/trend-tag). Never throws; a failure is an `unavailable` block with the reason. */
@@ -910,7 +910,7 @@ export class SignalTraderService implements OnApplicationBootstrap, OnModuleDest
       ...(judgeLessons.length ? { lessons: judgeLessons } : {}),
     };
     // Read while the judge thinks, so it adds no time.
-    const sheetRead = this.readSheet(s, facts.spot, now);
+    const sheetRead = this.readSheet(s, facts.spot, now, { price: plan.limitPrice, tick: plan.tickSize, expiry: contract?.expiry ?? s.expiry });
     const out = await this.timed('modelMs', () =>
       this.judge.judge(packet, {
         model: cfg.judgeModel, timeoutMs: cfg.judgeTimeoutMs, slotWaitMs: cfg.judgeSlotWaitMs, userId: owner,

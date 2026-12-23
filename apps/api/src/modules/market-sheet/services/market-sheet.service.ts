@@ -4,6 +4,7 @@ import { promisify } from 'util';
 import { gunzip } from 'zlib';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { buildDaySheet, clueSheet, roomAt, type ClueInput, type ClueSheet, type DaySheet, type Room, type SheetBar } from '../domain/day-sheet';
+import { fillPlan, type FilledPlan } from '../domain/fill-plan';
 import { buildToday, type Bar15, type TodaySheet } from '../domain/today-sheet';
 import { stitchFutures } from '../domain/stitch-futures';
 import { analysisMinuteFilter } from '../../market-hub/candles/session-sql';
@@ -35,6 +36,8 @@ export interface SignalSheet {
   today: Today;
   oi: SheetOi;
   clues: ClueSheet;
+  /** The missing SL / target worked out; absent without the contract's and the underlying's live price. */
+  plan?: FilledPlan;
 }
 
 /**
@@ -56,11 +59,30 @@ export class MarketSheetService {
   ) {}
 
   /** Never throws: a failed read is an `unavailable` with its reason. Null = switched off. */
-  async forSignal(s: ClueInput & { underlying: string; expiry?: string | null }, livePrice: number | null, now: Date): Promise<SignalSheet | null> {
+  async forSignal(
+    s: ClueInput & { underlying: string; strike?: number | null; expiry?: string | null },
+    livePrice: number | null,
+    now: Date,
+    contract?: { price: number; tick: number; expiry: string | null },
+  ): Promise<SignalSheet | null> {
     if (process.env.MARKET_SHEET !== 'shadow') return null;
     const page = this.levels(s.underlying, livePrice, now).then(async (levels) => ({ levels, today: await this.today(s.underlying, now) }));
     const [{ levels, today }, oi] = await Promise.all([page, this.oi.read(s.underlying, s.expiry ?? null, livePrice, now)]);
-    return { mode: 'shadow', levels, today, oi, clues: clueSheet(s) };
+    const sheet: SignalSheet = { mode: 'shadow', levels, today, oi, clues: clueSheet(s) };
+    if (contract && contract.price > 0 && livePrice !== null && livePrice > 0) {
+      const has = levels.status === 'present';
+      sheet.plan = fillPlan({
+        signal: { ...s, strike: s.strike ?? null },
+        ...contract,
+        index: s.underlying.trim().toUpperCase() in INDEX_UNDERLYINGS,
+        now,
+        spot: livePrice,
+        atr: has ? levels.atr14 : null,
+        levels: has ? levels.levels : [],
+        walls: oi.status === 'present' ? [oi.callWall, oi.putWall].filter((w): w is number => typeof w === 'number' && w > 0) : [],
+      });
+    }
+    return sheet;
   }
 
   /** Reads a name's page ahead of need. OI is not read here: the hub stores it every 3 minutes by itself. */

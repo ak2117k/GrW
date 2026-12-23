@@ -102,6 +102,7 @@ describe('SignalTraderService', () => {
       const t = build({ sheet: { forSignal } });
       await t.svc.evaluate(ev);
       expect((t.repo.decisions[0].judge as { sheet?: unknown }).sheet).toEqual(sheet);
+      expect((forSignal.mock.calls as unknown[][])[0][3]).toMatchObject({ price: expect.any(Number), tick: expect.any(Number) });
       expect(JSON.stringify(t.judge.judge.mock.calls[0])).not.toContain('"mode":"shadow"');
     });
 

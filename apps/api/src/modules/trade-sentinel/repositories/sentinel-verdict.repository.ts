@@ -1,5 +1,7 @@
 import { Injectable, Logger, Optional } from '@nestjs/common';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Prisma, type SentinelVerdict } from '@prisma/client';
+import { SENTINEL_VERDICT_STORED_EVENT, type SentinelVerdictStoredEvent } from '../../../common/events/desk-facts';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { PaperLookRepository } from '../paper/paper-look.repository';
 import { isPaperTracker } from '../paper/paper-tracker';
@@ -67,9 +69,23 @@ export class SentinelVerdictRepository {
     // Paper sentinel: the packet builder reads prior looks through THIS repository, so a
     // `paper:` tracker's are served from paper_sentinel_looks. Optional: absent ⇒ none.
     @Optional() private readonly paperLooks?: PaperLookRepository,
+    @Optional() private readonly events?: EventEmitter2,
   ) {}
 
+  /** Stores the verdict, then announces it (SENTINEL_VERDICT_STORED_EVENT). */
   async record(input: RecordVerdictInput): Promise<SentinelVerdict> {
+    const row = await this.store(input);
+    try {
+      const evt: SentinelVerdictStoredEvent = { userId: input.userId, trackerId: input.trackerId, symbol: input.symbol, verdict: input.verdict, netPnl: input.netPnl };
+      this.events?.emit(SENTINEL_VERDICT_STORED_EVENT, evt);
+    } catch (err) {
+      // The row is the live exit path's input: a listener's failure must never look like a failed write.
+      this.logger.warn(`${SENTINEL_VERDICT_STORED_EVENT} listener failed for ${input.symbol}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return row;
+  }
+
+  private async store(input: RecordVerdictInput): Promise<SentinelVerdict> {
     // The live trigger watcher and auto-exit executor act on these rows: a paper look here could exit a real position.
     if (isPaperTracker(input.trackerId)) throw new Error(`refusing a paper look in sentinel_verdicts (${input.trackerId})`);
     const shadow = input.newsShadow !== undefined && input.newsShadow !== null;

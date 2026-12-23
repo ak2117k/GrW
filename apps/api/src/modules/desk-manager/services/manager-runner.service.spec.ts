@@ -431,7 +431,7 @@ describe('ManagerRunnerService: trade plans (M1 Task 15)', () => {
 describe('DeskWakeListener', () => {
   it("a 'plan_report' desk.wake event wakes the runner; unknown reasons are still dropped", () => {
     const runner = { wake: jest.fn() };
-    const l = new DeskWakeListener(runner as never);
+    const l = new DeskWakeListener(runner as never, { mode: 'off', maxEventWakes: 0 } as never, {} as never);
     l.onWake({ reason: 'plan_report' } as DeskWakeEvent);
     expect(runner.wake).toHaveBeenCalledWith('plan_report');
     l.onWake({ reason: 'bogus' } as unknown as DeskWakeEvent);

@@ -1,3 +1,4 @@
+import { DESK_GUARD_BLOCKED_EVENT } from '../../../common/events/desk-facts';
 import { parseDeskManagerConfig } from '../desk-manager.config';
 import type { ClosedTrade } from '../domain/desk.types';
 import type { GuardDayPath, GuardOpenTrade } from '../domain/pnl-path';
@@ -38,6 +39,20 @@ describe('DeskGuardService', () => {
     expect(g.blocked).toBe(true);
     expect(g.reasons).toEqual(['3 losers in a row ≥ 3']);
     expect(t.repo.recordEvent).toHaveBeenCalledWith(expect.objectContaining({ userId: 'owner', source: 'signal', blocked: true, reasons: g.reasons }));
+  });
+
+  it('a block is announced; an allowed entry is not; a throwing listener does not change the answer', async () => {
+    const events = { emit: jest.fn() };
+    const t = make([loser('a', 30), loser('b', 20), loser('c', 10)]);
+    const svc = new DeskGuardService(t.repo as never, cfg, events as never);
+    await svc.check('owner', 'signal', 'NIFTY', NOW);
+    expect(events.emit).toHaveBeenCalledWith(DESK_GUARD_BLOCKED_EVENT, { userId: 'owner', source: 'signal', reasons: ['3 losers in a row ≥ 3'] });
+    events.emit.mockImplementation(() => { throw new Error('listener'); });
+    expect((await svc.check('owner', 'signal', 'NIFTY', NOW)).blocked).toBe(true);
+
+    const quiet = { emit: jest.fn() };
+    await new DeskGuardService(make([]).repo as never, cfg, quiet as never).check('owner', 'signal', 'NIFTY', NOW);
+    expect(quiet.emit).not.toHaveBeenCalled();
   });
 
   it('allowed → no event row', async () => {

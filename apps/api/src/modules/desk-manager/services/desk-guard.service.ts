@@ -1,4 +1,6 @@
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
+import { EventEmitter2 } from '@nestjs/event-emitter';
+import { DESK_GUARD_BLOCKED_EVENT, type DeskGuardBlockedEvent } from '../../../common/events/desk-facts';
 import { DESK_MANAGER_CONFIG, type DeskManagerConfig } from '../desk-manager.config';
 import { evaluateGuard } from '../domain/desk-guard';
 import { guardDayPath } from '../domain/pnl-path';
@@ -34,6 +36,7 @@ export class DeskGuardService implements DeskGuardPort {
   constructor(
     private readonly repo: DeskDayRepository,
     @Inject(DESK_MANAGER_CONFIG) private readonly cfg: DeskManagerConfig,
+    @Optional() private readonly events?: EventEmitter2,
   ) {}
 
   async state(userId: string, now: Date, underlying: string | null = null): Promise<GuardState> {
@@ -60,6 +63,12 @@ export class DeskGuardService implements DeskGuardPort {
         await this.repo.recordEvent({ userId, at: now, source, blocked: true, reasons: g.reasons, path: g.path });
       } catch (err) {
         this.logger.warn(`[desk-guard] could not record the block event: ${errText(err)}`);
+      }
+      try {
+        const evt: DeskGuardBlockedEvent = { userId, source, reasons: g.reasons };
+        this.events?.emit(DESK_GUARD_BLOCKED_EVENT, evt);
+      } catch (err) {
+        this.logger.warn(`[desk-guard] ${DESK_GUARD_BLOCKED_EVENT} listener failed: ${errText(err)}`);
       }
     }
     return g;

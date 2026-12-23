@@ -15,6 +15,8 @@ export interface DeskManagerConfig {
   maxExits: number;
   /** DESK_MANAGER_MAX_CALLS — manager AI calls per IST day. */
   maxCalls: number;
+  /** DESK_EVENT_WAKES_MAX — early runs per IST day caused by events (trade opened / closed, AI exit, guard, news…); 0 = off. */
+  maxEventWakes: number;
   busyEveryMin: 3;
   idleEveryMin: 10;
   debounceMs: 20000;
@@ -60,6 +62,7 @@ export function parseDeskManagerConfig(env: Record<string, string | undefined>):
     maxEntries: int(env.DESK_MANAGER_MAX_ENTRIES, 5, 0, 20),
     maxExits: int(env.DESK_MANAGER_MAX_EXITS, 20, 0, 100),
     maxCalls: int(env.DESK_MANAGER_MAX_CALLS, 400, 0, 2000),
+    maxEventWakes: int(env.DESK_EVENT_WAKES_MAX, 40, 0, 500),
     busyEveryMin: 3,
     idleEveryMin: 10,
     debounceMs: 20000,

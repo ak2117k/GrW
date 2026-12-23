@@ -1,12 +1,13 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { performance } from 'node:perf_hooks';
 import { Inject, Injectable, Logger, Optional, type OnApplicationBootstrap, type OnModuleDestroy } from '@nestjs/common';
-import { OnEvent } from '@nestjs/event-emitter';
+import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
 import { contractValueFactor } from '@td/shared';
 import { LEARNING_PAPER_TAG, RiskManagerService } from '../../trade-engine/services/risk-manager.service';
 import type { ExecuteTradeDto } from '../../trade-engine/dto/trade.dto';
 import { isLiveTradingEnabled } from '../../trade-engine/live-trading';
 import { coreEntryAllowed } from '../../trade-core/risk-wall/kill-gate';
+import { SIGNAL_TAKE_SKIPPED_EVENT, type SignalTakeSkippedEvent } from '../../../common/events/desk-facts';
 import { sendOpsAlert } from '../../../common/utils/ops-alert';
 import { bootJobsEnabled } from '../../../common/utils/boot-jobs';
 import { SignalTraderRepository } from '../repositories/signal-trader.repository';
@@ -382,6 +383,8 @@ export class SignalTraderService implements OnApplicationBootstrap, OnModuleDest
     @Optional() @Inject(SESSION_TUNING) private readonly sessionTuning?: TuningReader,
     /** Owner Telegram alert (F4 risk-block alert); bound in signal-trader.module. Absent ⇒ logged only. */
     @Optional() @Inject(SIGNAL_OWNER_ALERTS) private readonly ownerAlerts?: OwnerTextAlertLike,
+    /** Announces an approved live call that was not sent (SIGNAL_TAKE_SKIPPED_EVENT). */
+    @Optional() private readonly events?: EventEmitter2,
   ) {}
 
   /**
@@ -947,6 +950,7 @@ export class SignalTraderService implements OnApplicationBootstrap, OnModuleDest
       const judge = routed ? { ...judgeWithChanges, liveRouted: routed } : judgeWithChanges;
       if (routed) this.logger.log(`[signal-trader] ${what}: live TAKE paper-traded — ${routed.reason}: ${routed.detail}`);
       await this.repo.finishDecision(decisionId, { gate: gateChecks, judge: this.stamp(judge), plan: finalPlan, decision: 'PAPER', skipReason: null });
+      this.announceNotPlaced(decisionId, routed?.reason ?? String(rec.liveGateBlocked ?? 'paper'), judge);
       const n: NoFundsContext = { decisionId, signal: s, plan: finalPlan, expiry: base.c?.expiry ?? null, channel, what, required: finalPlan.limitPrice * finalPlan.qty * contractValueFactor(finalPlan.exchange, finalPlan.tradingsymbol), available: null, method: 'premium' };
       const cause = paperCause({ trigger: 'paper_mode', mode: cfg.mode, record: j.record as Parameters<typeof paperCause>[0]['record'], routed });
       const paper = await this.openPaper(n, 'paper_mode', undefined, cause);
@@ -1417,6 +1421,7 @@ export class SignalTraderService implements OnApplicationBootstrap, OnModuleDest
       return this.skip(n.decisionId, SIGNAL_PAPER_SKIP_REASON, `${check.detail} — ${why}`, checks, judge, n.plan, n.channel, n.what);
     }
     await this.repo.finishDecision(n.decisionId, { gate: checks, judge: this.stamp(judge), plan: n.plan, decision: 'PAPER', skipReason: SIGNAL_PAPER_SKIP_REASON });
+    this.announceNotPlaced(n.decisionId, SIGNAL_PAPER_SKIP_REASON, judge);
     const paper = await this.openPaper(n, 'funds_check');
     return { decisionId: n.decisionId, decision: 'PAPER', skipReason: SIGNAL_PAPER_SKIP_REASON, paper };
   }
@@ -1467,6 +1472,22 @@ export class SignalTraderService implements OnApplicationBootstrap, OnModuleDest
     return res;
   }
 
+  /**
+   * Live mode: the judge approved this call and it was not sent to the broker (SKIP, or PAPER instead). The
+   * judge's own SKIP / low confidence is not such a case. Record only: never throws, never changes the decision.
+   */
+  private announceNotPlaced(decisionId: string, reason: string, judge: unknown): void {
+    if (!this.events || this.cfg.mode !== 'live' || !this.cfg.ownerUserId || reason === 'low_confidence') return;
+    const rec = (judge && typeof judge === 'object' ? judge : {}) as { verdict?: unknown; aiDecision?: unknown };
+    if ((rec.aiDecision ?? rec.verdict) !== 'TAKE') return;
+    try {
+      const evt: SignalTakeSkippedEvent = { userId: this.cfg.ownerUserId, decisionId, reason };
+      this.events.emit(SIGNAL_TAKE_SKIPPED_EVENT, evt);
+    } catch (err) {
+      this.logger.warn(`[signal-trader] ${SIGNAL_TAKE_SKIPPED_EVENT} listener failed for ${decisionId}: ${errText(err)}`);
+    }
+  }
+
   private async skip(
     decisionId: string,
     reason: string,
@@ -1491,6 +1512,7 @@ export class SignalTraderService implements OnApplicationBootstrap, OnModuleDest
     } catch (err) {
       this.logger.error(`[signal-trader] could not record SKIP for ${decisionId}: ${errText(err)}`);
     }
+    this.announceNotPlaced(decisionId, reason, judge);
     void sendOpsAlert(`signal-skip:${decisionId}`, skipAlert({ mode: this.cfg.mode, channel, what, reason, detail }));
     return { decisionId, decision: 'SKIP', skipReason: reason };
   }

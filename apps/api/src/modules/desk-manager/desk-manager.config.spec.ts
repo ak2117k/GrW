@@ -10,6 +10,11 @@ describe('parseDeskManagerConfig', () => {
     expect(c.ceilings).toEqual(DEFAULT_CEILINGS);
   });
 
+  it('event wakes: 40 a day by default, 0 switches them off', () => {
+    expect(parseDeskManagerConfig({}).maxEventWakes).toBe(40);
+    expect(parseDeskManagerConfig({ DESK_EVENT_WAKES_MAX: '0' }).maxEventWakes).toBe(0);
+  });
+
   it('mode is case-insensitive; paper and unknown are off', () => {
     expect(parseDeskManagerConfig({ DESK_MANAGER: 'LIVE' }).mode).toBe('live');
     expect(parseDeskManagerConfig({ DESK_MANAGER: ' shadow ' }).mode).toBe('shadow');

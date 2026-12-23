@@ -386,6 +386,7 @@ export type WakeReason =
   | 'sentinel_hold_loss'
   | 'judge_take_skipped'
   | 'guard_change'
+  | 'news_high'
   | 'target_crossed'
   | 'watch_recheck'
   | 'plan_report'

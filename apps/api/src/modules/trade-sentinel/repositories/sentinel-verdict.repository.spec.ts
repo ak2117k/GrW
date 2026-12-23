@@ -1,3 +1,4 @@
+import { SENTINEL_VERDICT_STORED_EVENT } from '../../../common/events/desk-facts';
 import { SentinelVerdictRepository, type RecordVerdictInput } from './sentinel-verdict.repository';
 
 describe('SentinelVerdictRepository', () => {
@@ -7,6 +8,34 @@ describe('SentinelVerdictRepository', () => {
   const repo = new SentinelVerdictRepository(prisma);
 
   beforeEach(() => jest.clearAllMocks());
+
+  describe('announces a stored verdict', () => {
+    const input = {
+      userId: 'u1', trackerId: 't1', symbol: 'INFY', verdict: 'EXIT_NOW', confidence: 'high', thesisStatus: 'BROKEN', recoveryAvailable: false,
+      reason: 'r', evidence: [], invalidationPoint: null, reviewInSec: 60, packet: {}, promptVersion: 'v1', triggeredBy: [], netPnl: -50, greenFloor: null,
+    } as RecordVerdictInput;
+
+    it('after the row is written', async () => {
+      const events = { emit: jest.fn() };
+      create.mockResolvedValue({ id: 'v1' });
+      await new SentinelVerdictRepository(prisma, undefined, events as never).record(input);
+      expect(events.emit).toHaveBeenCalledWith(SENTINEL_VERDICT_STORED_EVENT, { userId: 'u1', trackerId: 't1', symbol: 'INFY', verdict: 'EXIT_NOW', netPnl: -50 });
+    });
+
+    it('never when the write failed', async () => {
+      const events = { emit: jest.fn() };
+      create.mockRejectedValueOnce(new Error('db'));
+      await expect(new SentinelVerdictRepository(prisma, undefined, events as never).record(input)).rejects.toThrow('db');
+      expect(events.emit).not.toHaveBeenCalled();
+    });
+
+    it('and a listener that throws cannot lose the verdict', async () => {
+      const events = { emit: jest.fn(() => { throw new Error('listener'); }) };
+      create.mockResolvedValue({ id: 'v1' });
+      await expect(new SentinelVerdictRepository(prisma, undefined, events as never).record(input)).resolves.toEqual({ id: 'v1' });
+      expect(events.emit).toHaveBeenCalledTimes(1);
+    });
+  });
 
   it('stores the packet verbatim alongside the verdict', async () => {
     const packet = { position: { symbol: 'INFY' }, oi: { available: false, reason: 'no chain' } };

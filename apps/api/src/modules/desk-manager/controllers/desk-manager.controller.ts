@@ -75,6 +75,7 @@ export class DeskManagerController {
   async reset(@CurrentUser() user: Caller) {
     const owner = this.owner(user);
     await this.guard.reset(owner, new Date());
+    this.runner.wake('guard_change');
     return this.guard.state(owner, new Date());
   }
 
@@ -85,6 +86,7 @@ export class DeskManagerController {
     if (!Number.isInteger(minutes) || minutes < 1 || minutes > 390) throw new BadRequestException('minutes must be a whole number from 1 to 390');
     const scope = String(body?.scope ?? 'all').trim().toUpperCase();
     await this.guard.pause(owner, scope === 'ALL' || scope === '' ? 'all' : scope, minutes, new Date());
+    this.runner.wake('guard_change');
     return this.guard.state(owner, new Date());
   }
 
@@ -92,6 +94,7 @@ export class DeskManagerController {
   async resume(@CurrentUser() user: Caller) {
     const owner = this.owner(user);
     await this.guard.resume(owner, new Date());
+    this.runner.wake('guard_change');
     return this.guard.state(owner, new Date());
   }
 }

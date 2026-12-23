@@ -55,7 +55,7 @@ function makeRepo() {
 
 const takeVerdict = { verdict: 'TAKE', confidence: 80, reasons: ['OI supports'], entry: null, sl: null, targets: [], lots: null };
 
-function build(over: { cfg?: Partial<SignalTraderConfig>; env?: Record<string, string>; judge?: any; ltp?: number | null; funds?: number | null | 'throw'; place?: any; lessons?: any; marketEvents?: any; master?: unknown[]; signal?: SignalView; context?: Record<string, unknown> } = {}) {
+function build(over: { cfg?: Partial<SignalTraderConfig>; env?: Record<string, string>; judge?: any; ltp?: number | null; funds?: number | null | 'throw'; place?: any; lessons?: any; marketEvents?: any; master?: unknown[]; events?: unknown; signal?: SignalView; context?: Record<string, unknown> } = {}) {
   // liveFromIstMin 0: the specs run at any hour (the 09:45 live start has its own tests).
   const cfg = { ...parseSignalTraderConfig({ HUB_OWNER_USER_ID: 'owner' }), liveFromIstMin: 0, ...over.cfg };
   const repo = makeRepo();
@@ -74,7 +74,7 @@ function build(over: { cfg?: Partial<SignalTraderConfig>; env?: Record<string, s
     return fundsVal;
   }) };
   const paper = { open: jest.fn(async () => ({ ok: true as const, tradeId: 'pt1', entryPrice: 101.5, duplicate: false })) };
-  const svc = new SignalTraderService(cfg, over.env ?? LIVE_ENV, repo as never, judge as never, context as never, executor as never, risk as never, clock, master, quotes, funds, paper, over.lessons, over.marketEvents);
+  const svc = new SignalTraderService(cfg, over.env ?? LIVE_ENV, repo as never, judge as never, context as never, executor as never, risk as never, clock, master, quotes, funds, paper, over.lessons, over.marketEvents, undefined, undefined, over.events as never);
   return { svc, repo, judge, executor, risk, quotes, funds, paper };
 }
 
@@ -92,6 +92,47 @@ describe('SignalTraderService', () => {
   afterAll(() => {
     process.env.LIVE_TRADING_ENABLED = OLD;
     setCoreKillSwitchReader(null);
+  });
+
+  describe('announces an approved live call that was not placed', () => {
+    const fact = (reason: string) => ({ userId: 'owner', decisionId: 'd1', reason });
+    const run = async (over: Parameters<typeof build>[0], prep?: (t: ReturnType<typeof build>) => void) => {
+      const events = { emit: jest.fn() };
+      const t = build({ ...over, events });
+      prep?.(t);
+      const r = await t.svc.evaluate(ev);
+      return { r, calls: events.emit.mock.calls };
+    };
+
+    it('price moved away → SKIP', async () => {
+      const x = await run({ cfg: { mode: 'live' } }, (t) => void t.quotes.ltp.mockResolvedValueOnce(101).mockResolvedValueOnce(105));
+      expect(x.r?.decision).toBe('SKIP');
+      expect(x.calls).toEqual([['signal.take.skipped', fact('price_moved')]]);
+    });
+
+    it('funds short → PAPER', async () => {
+      const x = await run({ cfg: { mode: 'live' }, funds: 9_000 });
+      expect(x.r?.decision).toBe('PAPER');
+      expect(x.calls).toEqual([['signal.take.skipped', fact('insufficient_funds')]]);
+    });
+
+    it('a live limit refused it → learning PAPER, named by the limit', async () => {
+      const x = await run({ cfg: { mode: 'live', paperLearn: true, maxTradesPerDay: 0 } });
+      expect(x.r?.decision).toBe('PAPER');
+      expect(x.calls).toHaveLength(1);
+      expect(x.calls[0][1]).toMatchObject({ userId: 'owner', decisionId: 'd1' });
+    });
+
+    it('nothing when the judge said SKIP or was not confident, when it was placed, or in paper mode', async () => {
+      const judge = (v: object) => async () => ({ ok: true, verdict: { ...takeVerdict, ...v }, latencyMs: 1 });
+      expect((await run({ cfg: { mode: 'live' }, judge: judge({ verdict: 'SKIP' }) })).calls).toEqual([]);
+      expect((await run({ cfg: { mode: 'live' }, judge: judge({ confidence: 5 }) })).calls).toEqual([]);
+      expect((await run({ cfg: { mode: 'live', paperLearn: true }, judge: judge({ verdict: 'SKIP' }) })).calls).toEqual([]);
+      const placed = await run({ cfg: { mode: 'live' } });
+      expect(placed.r?.decision).toBe('TAKE');
+      expect(placed.calls).toEqual([]);
+      expect((await run({ cfg: { mode: 'paper' } })).calls).toEqual([]);
+    });
   });
 
   it('shadow: identical pipeline, TAKE recorded and alerted, NO order', async () => {

@@ -14,6 +14,7 @@ import { SentinelExecutorModule } from '../sentinel-executor/sentinel-executor.m
 import { SignalTraderModule } from '../signal-trader/signal-trader.module';
 import { TradeEngineModule } from '../trade-engine/trade-engine.module';
 import { TradeSentinelModule } from '../trade-sentinel/trade-sentinel.module';
+import { TradeTrackerModule } from '../trade-tracker/trade-tracker.module';
 import { PlanCoreModule } from '../trade-plans/plan-core.module';
 import { DeskMarketAdapter } from './adapters/desk-market.adapter';
 import { DeskManagerController } from './controllers/desk-manager.controller';
@@ -55,6 +56,8 @@ import { DESK_WAKE as TARGET_WATCH_WAKE, TargetWatchService } from './services/t
     SignalTraderModule,
     TradeEngineModule,
     TradeSentinelModule,
+    // DeskWakeListener: a trade opened / closed wakes the manager.
+    TradeTrackerModule,
     // Trade agent exit authority (2026-11-27): TRADE_ALARMS / TRADE_BRIEFS / AUTHORITY_STATE for DeskExitActions,
     // TargetWatchService, DeskActionsService, PendingEntryWatchService, DeskStateService and ManagerLlmService.
     // SUPREME_CONFIRM stays this module's own binding below (a local provider wins over the imported forwarder).

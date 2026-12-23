@@ -30,7 +30,8 @@ const JUDGE_MAX_TOKENS = 4_000;
 @Injectable()
 export class SignalJudgeService {
   private readonly logger = new Logger(SignalJudgeService.name);
-  private transport: MessagesTransport | null = null;
+  /** One per job label: the label decides which AI container serves the call. */
+  private readonly transports = new Map<string, MessagesTransport>();
 
   constructor(
     private readonly config: ConfigService,
@@ -43,9 +44,10 @@ export class SignalJudgeService {
   async judge(
     packet: Record<string, unknown>,
     /** `system`: the SIGNAL_JUDGE_DEFAULT prompt (signalJudgeSystem); unset = SIGNAL_JUDGE_SYSTEM (v5). */
-    opts: { model: string; timeoutMs: number; slotWaitMs: number; userId: string | null; system?: string },
+    opts: { model: string; timeoutMs: number; slotWaitMs: number; userId: string | null; system?: string; /** Default: the real judge's job. */ job?: string },
   ): Promise<JudgeOutcome> {
     const started = Date.now();
+    const job = opts.job ?? SIGNAL_JUDGE_JOB;
     const effort = signalJudgeEffort(this.config.get<string>('SIGNAL_JUDGE_EFFORT'));
     const request: TransportRequest = {
       model: opts.model,
@@ -60,11 +62,11 @@ export class SignalJudgeService {
       timer = setTimeout(() => reject(new Error(`no verdict within ${Math.round(opts.timeoutMs / 1000)} s`)), opts.timeoutMs);
     });
     try {
-      const transport = this.transportFor();
+      const transport = this.transportFor(job);
       const call = runInSharedSlot(
         this.cycle as unknown as SharedSlotRunner,
         () => withAiCallContext({ userId: opts.userId ?? undefined }, () => transport.messages.create(request)),
-        { maxWaitMs: Math.min(opts.slotWaitMs, opts.timeoutMs), lane: 'signals', job: SIGNAL_JUDGE_JOB, timeoutMs: opts.timeoutMs },
+        { maxWaitMs: Math.min(opts.slotWaitMs, opts.timeoutMs), lane: 'signals', job, timeoutMs: opts.timeoutMs },
       );
       call.catch(() => undefined); // a late rejection after the timeout is noise
       const message = await Promise.race([call, timeout]);
@@ -74,27 +76,29 @@ export class SignalJudgeService {
         return { ok: false, reason: 'judge_invalid', detail: errText(err), latencyMs: Date.now() - started };
       }
     } catch (err) {
-      this.logger.warn(`[signal-judge] unavailable: ${errText(err)}`);
+      this.logger.warn(`[signal-judge] ${job} unavailable: ${errText(err)}`);
       return { ok: false, reason: 'judge_unavailable', detail: errText(err), latencyMs: Date.now() - started };
     } finally {
       if (timer) clearTimeout(timer);
     }
   }
 
-  private transportFor(): MessagesTransport {
+  private transportFor(job: string): MessagesTransport {
     if (this.injected) return this.injected;
-    if (!this.transport) {
+    let transport = this.transports.get(job);
+    if (!transport) {
       if (!this.cli || !this.calls) throw new Error('the AI gateway is not wired into this module');
-      this.transport = directRecordedTransport({
+      transport = directRecordedTransport({
         judge: judgeTransportFrom(this.config.get<string>('SENTINEL_JUDGE')),
         cli: this.cli,
         apiKey: this.config.get<string>('ANTHROPIC_API_KEY'),
         record: aiCallsRecordingOn(this.config.get<string>('AI_CALLS_RECORD')),
         audit: this.calls,
-        jobOf: () => SIGNAL_JUDGE_JOB,
+        jobOf: () => job,
       });
+      this.transports.set(job, transport);
     }
-    return this.transport;
+    return transport;
   }
 }
 

@@ -16,6 +16,8 @@ import { applyJudgeTightening, evaluateGate, planEntry, riskCapFor, type EntryPl
 import { fullLotMisfit, miniFallbackOn, miniMaxLots, miniNameFor, planMini } from '../domain/mini-swap';
 import { judgeDecision, signalJudgePromptVersion, signalJudgeSystem, type JudgeVerdict } from '../domain/judge';
 import { MarketSheetService, type SignalSheet } from '../../market-sheet/services/market-sheet.service';
+import { SIGNAL_TRADER_CONFIG, SIGNAL_TRADER_ENV } from '../signal-trader.tokens';
+import { SignalSecondCheckService } from './signal-second-check.service';
 import { eventContextFor, type EventContext, type EventContextDeps } from '../../news-events/events/event-context';
 import { parseMessageReaderConfig } from '../../message-reader/message-reader.config';
 import { slEnforceability } from '../domain/execution';
@@ -153,8 +155,7 @@ const decisionClock = new AsyncLocalStorage<Stopwatch>();
 /** Claimed decisions still undecided after this are closed by the sweeper (must exceed EVAL_TIMEOUT_MS). */
 export const STUCK_DECISION_MS = 10 * 60_000;
 
-export const SIGNAL_TRADER_CONFIG = Symbol('SIGNAL_TRADER_CONFIG');
-export const SIGNAL_TRADER_ENV = Symbol('SIGNAL_TRADER_ENV');
+export { SIGNAL_TRADER_CONFIG, SIGNAL_TRADER_ENV };
 /** Holiday-aware session clock (market-hub SessionClock). */
 export const SIGNAL_SESSION_CLOCK = Symbol('SIGNAL_SESSION_CLOCK');
 /** The Angel scrip master (raw rows). */
@@ -388,6 +389,8 @@ export class SignalTraderService implements OnApplicationBootstrap, OnModuleDest
     @Optional() private readonly events?: EventEmitter2,
     /** MARKET_SHEET=shadow: stored on the decision as `sheet`; the judge never sees it. */
     @Optional() private readonly sheet?: MarketSheetService,
+    /** SIGNAL_SECOND_CHECK=shadow: the same question with the sheet, stored on its own; never read by a decision. */
+    @Optional() private readonly secondCheck?: SignalSecondCheckService,
   ) {}
 
   /**
@@ -911,10 +914,11 @@ export class SignalTraderService implements OnApplicationBootstrap, OnModuleDest
     };
     // Read while the judge thinks, so it adds no time.
     const sheetRead = this.readSheet(s, facts.spot, now, { price: plan.limitPrice, tick: plan.tickSize, expiry: contract?.expiry ?? s.expiry });
+    const system = signalJudgeSystem(cfg.judgeDefault, cfg.judgeMinConfidence, verifiedNotes);
     const out = await this.timed('modelMs', () =>
       this.judge.judge(packet, {
         model: cfg.judgeModel, timeoutMs: cfg.judgeTimeoutMs, slotWaitMs: cfg.judgeSlotWaitMs, userId: owner,
-        system: signalJudgeSystem(cfg.judgeDefault, cfg.judgeMinConfidence, verifiedNotes),
+        system,
       }),
     );
     // The decision never waits for the record: a sheet not ready by now is left out.
@@ -925,6 +929,11 @@ export class SignalTraderService implements OnApplicationBootstrap, OnModuleDest
     }
     const v = out.verdict;
     const verdict = judgeDecision(v, { agreeCount, conflict }, cfg);
+    // Not awaited: the decision goes on without it.
+    void this.secondCheck?.run({
+      decisionId, signalId: s.id, now, packet, system, sheet: sheetRead, cluster: { agreeCount, conflict },
+      first: { verdict: v, take: verdict.take, effectiveConfidence: verdict.effectiveConfidence, latencyMs: out.latencyMs },
+    });
     const record = { ...v, effectiveConfidence: verdict.effectiveConfidence, latencyMs: out.latencyMs, model: cfg.judgeModel, judgedAt: now.toISOString(), ...extra };
     if (!verdict.take) return { ok: false, reason: verdict.reason ?? 'judge_skip', detail: v.reasons[0] ?? '', record };
     return { ok: true, verdict: v, effectiveConfidence: verdict.effectiveConfidence, agreeCount, conflict, record, judgedAt: now.toISOString() };

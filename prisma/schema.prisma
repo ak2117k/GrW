@@ -3394,6 +3394,25 @@ model SignalDecision {
   @@map("signal_decisions")
 }
 
+/// The silent second signal check (SIGNAL_SECOND_CHECK=shadow): the real judge's answer and the same question with
+/// the market sheet, side by side. Record only; nothing reads it into a decision.
+model SignalSecondCheck {
+  id            String   @id
+  decisionId    String   @map("decision_id")
+  signalId      String   @map("signal_id")
+  at            DateTime @db.Timestamptz(6)
+  promptVersion String   @map("prompt_version")
+  model         String
+  first         Json
+  second        Json
+  sheet         Json
+  latencyMs     Int      @map("latency_ms")
+
+  @@index([decisionId])
+  @@index([at])
+  @@map("signal_second_checks")
+}
+
 /// The live entry order for one TAKE decision. Inserted CLAIMED before the broker call:
 /// UNIQUE(decisionId) makes placement at-most-once. Always a LIMIT order.
 model SignalOrder {

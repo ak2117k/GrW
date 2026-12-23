@@ -55,7 +55,7 @@ function makeRepo() {
 
 const takeVerdict = { verdict: 'TAKE', confidence: 80, reasons: ['OI supports'], entry: null, sl: null, targets: [], lots: null };
 
-function build(over: { cfg?: Partial<SignalTraderConfig>; env?: Record<string, string>; judge?: any; ltp?: number | null; funds?: number | null | 'throw'; place?: any; lessons?: any; marketEvents?: any; master?: unknown[]; events?: unknown; sheet?: unknown; signal?: SignalView; context?: Record<string, unknown> } = {}) {
+function build(over: { cfg?: Partial<SignalTraderConfig>; env?: Record<string, string>; judge?: any; ltp?: number | null; funds?: number | null | 'throw'; place?: any; lessons?: any; marketEvents?: any; master?: unknown[]; events?: unknown; sheet?: unknown; second?: unknown; signal?: SignalView; context?: Record<string, unknown> } = {}) {
   // liveFromIstMin 0: the specs run at any hour (the 09:45 live start has its own tests).
   const cfg = { ...parseSignalTraderConfig({ HUB_OWNER_USER_ID: 'owner' }), liveFromIstMin: 0, ...over.cfg };
   const repo = makeRepo();
@@ -74,7 +74,7 @@ function build(over: { cfg?: Partial<SignalTraderConfig>; env?: Record<string, s
     return fundsVal;
   }) };
   const paper = { open: jest.fn(async () => ({ ok: true as const, tradeId: 'pt1', entryPrice: 101.5, duplicate: false })) };
-  const svc = new SignalTraderService(cfg, over.env ?? LIVE_ENV, repo as never, judge as never, context as never, executor as never, risk as never, clock, master, quotes, funds, paper, over.lessons, over.marketEvents, undefined, undefined, over.events as never, over.sheet as never);
+  const svc = new SignalTraderService(cfg, over.env ?? LIVE_ENV, repo as never, judge as never, context as never, executor as never, risk as never, clock, master, quotes, funds, paper, over.lessons, over.marketEvents, undefined, undefined, over.events as never, over.sheet as never, over.second as never);
   return { svc, repo, judge, executor, risk, quotes, funds, paper };
 }
 
@@ -116,6 +116,18 @@ describe('SignalTraderService', () => {
         expect(t.repo.decisions[0].judge).not.toHaveProperty('sheet');
       }
     });
+  });
+
+  it('the second check gets exactly what the judge got, and a hanging one never holds the decision', async () => {
+    const plain = await build({}).svc.evaluate(ev);
+    const run = jest.fn(() => new Promise(() => undefined));
+    const t = build({ second: { run } });
+    expect((await t.svc.evaluate(ev))?.decision).toBe(plain?.decision);
+    const i = (run.mock.calls as unknown[][])[0][0] as { packet: unknown; system: string; first: unknown; decisionId: string };
+    const [packet, opts] = t.judge.judge.mock.calls[0] as unknown as [unknown, { system: string }];
+    expect(i.packet).toBe(packet);
+    expect(i.system).toBe(opts.system);
+    expect(i).toMatchObject({ decisionId: 'd1', first: { verdict: { verdict: 'TAKE' }, take: true } });
   });
 
   describe('announces an approved live call that was not placed', () => {

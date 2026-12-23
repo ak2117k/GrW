@@ -101,6 +101,7 @@ describe('agent registry', () => {
       'ops.diagnose',
       'self-review.diagnose',
       'sentinel.overnight',
+      'signal.second-check',
       'strategy.review',
       'strategy.suggest',
     ]);

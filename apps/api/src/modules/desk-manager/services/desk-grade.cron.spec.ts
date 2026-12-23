@@ -1,7 +1,7 @@
 import { Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import type { Bar15m } from '../../ai-setups/domain/setup-watch';
-import { DESK_GRADE_CRON, DESK_GRADE_LOOKBACK_MS, DeskGradeCron, summaryLine, type DeskGradeMarket } from './desk-grade.cron';
+import { BARS_RETRY_MS, DESK_GRADE_CRON, DESK_GRADE_LOOKBACK_MS, DeskGradeCron, summaryLine, type DeskGradeMarket } from './desk-grade.cron';
 
 const IST = (hhmm: string, day = '2026-11-24') => new Date(`${day}T${hhmm}:00+05:30`);
 const NIGHT = IST('23:45');
@@ -14,7 +14,7 @@ function flat(from: string, to: string, px: number): Bar15m[] {
 
 interface DecisionRow {
   id: string; runId: string; userId: string; action: string; status: string; underlying: string | null; trackerId: string | null;
-  payload: unknown; tradeId: string | null; orderRowId: string | null; grade: unknown; createdAt: Date;
+  result?: unknown; payload: unknown; tradeId: string | null; orderRowId: string | null; grade: unknown; createdAt: Date;
 }
 
 function decision(over: Partial<DecisionRow> = {}): DecisionRow {
@@ -26,13 +26,16 @@ function decision(over: Partial<DecisionRow> = {}): DecisionRow {
 }
 
 function harness(rows: DecisionRow[], opts: { tracker?: Record<string, unknown> | null; bars?: Bar15m[] | Error } = {}) {
-  const isNullGrade = (w: { grade?: { equals?: unknown } }) => w.grade?.equals === Prisma.AnyNull;
+  type W = { grade?: { equals?: unknown; path?: string[] }; action?: { in?: string[]; notIn?: string[] }; createdAt?: { gte: Date } };
+  const isNullGrade = (w: W) => w.grade?.equals === Prisma.AnyNull;
+  const matches = (r: DecisionRow, w: W) =>
+    (isNullGrade(w) ? r.grade === null : (r.grade as { version?: number } | null)?.version === w.grade?.equals) &&
+    (!w.action?.in || w.action.in.includes(r.action)) && !w.action?.notIn?.includes(r.action) && (!w.createdAt || r.createdAt >= w.createdAt.gte);
   const prisma = {
     deskManagerDecision: {
-      findMany: jest.fn(async ({ where }: { where: { grade: { equals: unknown }; createdAt: { gte: Date } } }) =>
-        rows.filter((r) => (isNullGrade(where) ? r.grade === null : true) && r.createdAt >= where.createdAt.gte)),
-      updateMany: jest.fn(async ({ where, data }: { where: { id: string; grade: { equals: unknown } }; data: { grade: unknown } }) => {
-        const r = rows.find((x) => x.id === where.id && (!isNullGrade(where) || x.grade === null));
+      findMany: jest.fn(async ({ where, skip = 0, take = 1e9 }: { where: W; skip?: number; take?: number }) => rows.filter((r) => matches(r, where)).slice(skip, skip + take)),
+      updateMany: jest.fn(async ({ where, data }: { where: W & { id: string }; data: { grade: unknown } }) => {
+        const r = rows.find((x) => x.id === where.id && matches(x, where));
         if (!r) return { count: 0 };
         r.grade = data.grade;
         return { count: 1 };
@@ -50,12 +53,14 @@ function harness(rows: DecisionRow[], opts: { tracker?: Record<string, unknown> 
     trade: { findUnique: jest.fn(async () => null) },
     deskManagerRun: { findUnique: jest.fn(async () => null) },
     deskGuardEvent: { findMany: jest.fn(async (_args?: unknown) => [] as unknown[]) },
+    $queryRaw: jest.fn(async (..._a: unknown[]) => [] as unknown[]),
   };
   const market: jest.Mocked<DeskGradeMarket> = {
     underlyingRef: jest.fn(async (_u: string, _n: Date) => ({ exchange: 'NSE', token: '99926000', symbol: 'Nifty 50' })),
-    bars15m: jest.fn(async (_r: Parameters<DeskGradeMarket['bars15m']>[0], _f: Date, _n: Date) => {
+    bars15m: jest.fn(async (_r: Parameters<DeskGradeMarket['bars15m']>[0], f: Date, n: Date) => {
       if (opts.bars instanceof Error) throw opts.bars;
-      return opts.bars ?? [...flat('10:00', '10:30', 24040), ...flat('10:30', '10:45', 24105), ...flat('10:45', '12:00', 24080)];
+      // Like the real loader: nothing that starts before the asked-for time.
+      return (opts.bars ?? [...flat('10:00', '10:30', 24040), ...flat('10:30', '10:45', 24105), ...flat('10:45', '12:00', 24080)]).filter((b) => b.ts >= f.getTime() && b.ts <= n.getTime());
     }),
   };
   const cron = new DeskGradeCron(prisma as never, market, undefined, () => NIGHT);
@@ -113,15 +118,17 @@ describe('DeskGradeCron', () => {
     expect(h.prisma.deskManagerDecision.updateMany).not.toHaveBeenCalled();
   });
 
-  it('the bar loader failing → graded with null bar fields and the reason, never a throw', async () => {
+  it('the bar loader failing → tried again for 5 days, then graded with null bar fields and the reason', async () => {
     const h = harness([decision()], { bars: new Error('hub timeout') });
-    const r = await h.cron.grade(NIGHT);
+    expect(await h.cron.grade(NIGHT)).toMatchObject({ graded: 0, notReady: 1 });
+    expect(h.rows[0].grade).toBeNull();
+    const r = await h.cron.grade(new Date(IST('10:02').getTime() + BARS_RETRY_MS + 60_000));
     expect(r.graded).toBe(1);
     expect(h.rows[0].grade).toMatchObject({ kind: 'OPEN', pnl: 3000, mfe: null, hit: null });
     expect((h.rows[0].grade as { note: string }).note).toContain('hub timeout');
   });
 
-  it('EXIT finds its underlying from the OPEN on the same tracker; one bad row does not stop the run', async () => {
+  it('EXIT finds its underlying from the contract, else from the OPEN on the same tracker; one bad row does not stop the run', async () => {
     const h = harness([
       decision({ id: 'bad' }),
       decision({ id: 'x1', action: 'EXIT', underlying: null, trackerId: 'k1', payload: { action: 'EXIT', trackerId: 'k1' }, orderRowId: null }),
@@ -129,8 +136,12 @@ describe('DeskGradeCron', () => {
     h.prisma.signalOrder.findUnique.mockRejectedValueOnce(new Error('db blip'));
     const r = await h.cron.grade(NIGHT);
     expect(r).toMatchObject({ graded: 1, failed: 1 });
-    expect(h.prisma.deskManagerDecision.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { trackerId: 'k1', underlying: { not: null } } }));
+    expect(h.market.underlyingRef).toHaveBeenCalledWith('NIFTY', expect.any(Date));
+    expect(h.prisma.deskManagerDecision.findFirst).not.toHaveBeenCalled();
     expect(h.rows.find((x) => x.id === 'x1')!.grade).toMatchObject({ kind: 'EXIT' });
+    const odd = harness([decision({ id: 'x2', action: 'EXIT', underlying: null, trackerId: 'k1', orderRowId: null })], { tracker: { id: 'k1', status: 'CLOSED', symbol: '???', exchange: 'NFO', kind: 'POSITION', entryPrice: 1, exitPrice: 1, qty: 1, entryTime: IST('10:05'), exitTime: IST('11:05'), pnl: 0 } });
+    await odd.cron.grade(NIGHT);
+    expect(odd.prisma.deskManagerDecision.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { trackerId: 'k1', underlying: { not: null } } }));
   });
 
   it('NO_ACTION reads the proposal from its run packet', async () => {
@@ -142,6 +153,49 @@ describe('DeskGradeCron', () => {
     } as never);
     await h.cron.grade(NIGHT);
     expect(h.rows[0].grade).toMatchObject({ kind: 'NO_ACTION', hit: 'TARGET' });
+  });
+
+  it('a backlog larger than one batch is finished the same night, entries first', async () => {
+    const many = Array.from({ length: 1201 }, (_, i) => decision({ id: `w${i}`, action: 'WATCH', status: 'RECORDED', orderRowId: null }));
+    const h = harness([...many, decision({ id: 'open' })]);
+    const r = await h.cron.grade(NIGHT);
+    expect(r.graded).toBe(1202);
+    expect(r.grades[0].kind).toBe('OPEN');
+  });
+
+  it('an entry a v1 grade could not score is scored again, once', async () => {
+    const h = harness([decision({ grade: { kind: 'OPEN', version: 1, hit: null } })]);
+    expect((await h.cron.grade(NIGHT)).graded).toBe(1);
+    expect(h.rows[0].grade).toMatchObject({ version: 2, hit: 'TARGET' });
+    expect((await h.cron.grade(NIGHT)).graded).toBe(0);
+  });
+
+  it('our own recorded prices are used first, read once per underlying and day', async () => {
+    const h = harness([decision(), decision({ id: 'd2' })]);
+    h.prisma.$queryRaw.mockResolvedValue([...flat('10:00', '10:30', 24040), ...flat('10:30', '12:00', 24105)].map((b) => ({ ...b, ts: new Date(b.ts) })));
+    expect((await h.cron.grade(NIGHT)).graded).toBe(2);
+    expect(h.rows[1].grade).toMatchObject({ hit: 'TARGET' });
+    expect(h.prisma.$queryRaw).toHaveBeenCalledTimes(1);
+    expect(h.market.bars15m).not.toHaveBeenCalled();
+  });
+
+  it('a refused idea is scored for what it would have done, with whether a signal stood behind it; a repeat is not', async () => {
+    const payload = { action: 'OPEN', underlying: 'NIFTY', side: 'BUY_CE', proposalRef: 'engine:1', entry: { type: 'BREAKOUT', triggerAbove: 24050, validMin: 60 }, stop: { underlying: 24000 }, targets: { underlying: [24100] } };
+    const h = harness([
+      decision({ id: 'a', status: 'REFUSED', orderRowId: null, payload, result: { detail: 'EXPIRED' } }),
+      decision({ id: 'b', status: 'REFUSED', orderRowId: null, payload: { ...payload, proposalRef: null }, result: { detail: 'NIFTY already has pending manager entry' } }),
+    ]);
+    h.prisma.deskManagerRun.findUnique.mockResolvedValue({ packet: { proposals: { status: 'present', value: [{ ref: 'engine:1', kind: 'engine', underlying: 'NIFTY', detail: { action: 'ENTER_CE' } }] } } } as never);
+    await h.cron.grade(NIGHT);
+    expect(h.rows[0].grade).toMatchObject({ kind: 'OPEN', pnl: null, signal: true, whatIf: { entered: true, hit: 'TARGET' } });
+    expect(h.rows[1].grade).toMatchObject({ signal: false, note: expect.stringMatching(/repeat/) });
+    expect(h.rows[1].grade).not.toHaveProperty('whatIf');
+  });
+
+  it('an exit the trade agent was asked for is judged from the moment of asking', async () => {
+    const h = harness([decision({ id: 'x', action: 'EXIT', status: 'PENDING', trackerId: 'k1', payload: { action: 'EXIT' } })], { bars: [...flat('10:00', '10:15', 24100), ...flat('10:15', '12:00', 24060)] });
+    await h.cron.grade(NIGHT);
+    expect(h.rows[0].grade).toMatchObject({ kind: 'EXIT', asked: true, vsHold60: 40 });
   });
 
   it('PAUSE counts blocked guard events inside its window', async () => {

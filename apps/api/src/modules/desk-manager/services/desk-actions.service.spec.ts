@@ -729,6 +729,29 @@ describe('DISPATCH_PLAN and plan-owned trades (M1 Task 15)', () => {
   });
 });
 
+describe('signals only (owner 2026-12-24)', () => {
+  const packet = (action: string) => ({ proposals: { status: 'present', source: 't', value: [{ ref: 'engine:1', kind: 'engine', at: '', underlying: 'NIFTY', text: '', detail: { action } }] } });
+  const go = async (env: Record<string, string>, proposalRef: string | null, action = 'ENTER_CE') => {
+    const t = setup({ spot: 26020, env });
+    const r = await t.svc.execute(open({ proposalRef } as never), { ...t.ctx(), packet: packet(action) } as never);
+    return { r, sent: t.place.mock.calls.length + t.rows.size };
+  };
+  it('on: an OPEN with no signal, or whose signal says no, is refused before anything is sent or stored', async () => {
+    for (const [ref, action] of [[null, 'ENTER_CE'], ['engine:1', 'NO_TRADE'], ['engine:1', 'ENTER_PE']] as const) {
+      const { r, sent } = await go({ DESK_SIGNALS_ONLY: 'on' }, ref, action);
+      expect(r).toMatchObject({ status: 'REFUSED', detail: expect.stringMatching(/^signals only/) });
+      expect(sent).toBe(0);
+    }
+  });
+  it('on with a matching signal, or off: goes on as before', async () => {
+    const off = await go({}, null);
+    const on = await go({ DESK_SIGNALS_ONLY: 'on' }, 'engine:1');
+    expect(off.r.status).not.toBe('REFUSED');
+    expect(on.r.status).toBe(off.r.status);
+    expect(on.sent).toBe(off.sent);
+  });
+});
+
 describe('12-10 replay rules: breakouts on paper only with DESK_BREAKOUT_PAPER=on, volume + OI flow gate', () => {
   const P = { DESK_BREAKOUT_PAPER: 'on' };
   const brk = () => open({ entry: { type: 'BREAKOUT', triggerAbove: 26030, validMin: 15 } });
@@ -750,6 +773,17 @@ describe('12-10 replay rules: breakouts on paper only with DESK_BREAKOUT_PAPER=o
     expect(arg.brand.tags).toContain('desk-breakout-paper');
     expect(arg.brand.label).toBe('Desk manager (breakout, paper)');
     expect([...t.rows.values()][0]).toMatchObject({ status: 'FILLED', tradeId: 'trade-1' });
+  });
+
+  it('DESK_ENTRIES_PAPER=on: a NOW and a ZONE entry are PAPER trades too, never a live order', async () => {
+    for (const entry of [{ type: 'NOW', validMin: 15 }, { type: 'ZONE', low: 26000, high: 26040, validMin: 15 }]) {
+      const t = setup({ spot: 26020, env: { DESK_ENTRIES_PAPER: 'on' } });
+      await t.svc.execute(open({ entry } as never), t.ctx());
+      if (entry.type === 'ZONE') await fire(t);
+      expect(t.place).not.toHaveBeenCalled();
+      expect(t.paper.open).toHaveBeenCalledTimes(1);
+      expect([...t.rows.values()][0]).toMatchObject({ mode: 'paper-desk', status: 'FILLED' });
+    }
   });
 
   it('a paper breakout uses no live slot: with the live cap full of paper breakouts a live ZONE entry still goes', async () => {

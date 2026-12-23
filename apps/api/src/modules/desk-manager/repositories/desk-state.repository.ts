@@ -17,7 +17,9 @@ import {
   WATCH_MEMORY_CAP,
 } from '../domain/packet-blocks';
 import { positionOpenPnl } from '../domain/pnl-path';
-import { DESK_MANAGER_TAG, DESK_NEWS, NEWS_LEAD_TAG, type ChannelView, type DeskNewsPort, type Proposal, type Scorecard, type TradeOrigin } from '../domain/desk.types';
+import { DESK_MANAGER_TAG, DESK_NEWS, NEWS_LEAD_TAG, type ChannelView, type DeskNewsPort, type Proposal, type IdeaStats, type Scorecard, type TradeOrigin } from '../domain/desk.types';
+import { signalsOnlyOn } from '../domain/signal-basis';
+import type { WhatIf } from '../domain/what-if';
 import { isDrillReason } from '../../exit-authority/domain/drill';
 import { originsOf } from './desk-day.repository';
 import { resultPostReason } from '../../signal-intake/domain/result-post';
@@ -175,6 +177,10 @@ interface GradeJson {
   bucket?: string;
   pnl?: number | null;
   netPnl?: number | null;
+  signal?: boolean;
+  whatIf?: WhatIf;
+  vsHold60?: number | null;
+  mfe?: number | null;
 }
 
 const DECISION_TAG_PREFIX = 'desk-decision:';
@@ -590,8 +596,8 @@ export class DeskStateRepository {
    */
   async scorecard(userId: string, sessions: number, now: Date): Promise<Scorecard | null> {
     const rows = await this.prisma.deskManagerDecision.findMany({
-      where: { userId, createdAt: { gte: new Date(now.getTime() - 45 * 24 * 3600_000), lt: now }, NOT: { grade: { equals: Prisma.AnyNull } } },
-      select: { createdAt: true, underlying: true, grade: true },
+      where: { userId, action: { in: ['OPEN', 'EXIT', 'BOOK'] }, createdAt: { gte: new Date(now.getTime() - 45 * 24 * 3600_000), lt: now }, NOT: { grade: { equals: Prisma.AnyNull } } },
+      select: { createdAt: true, underlying: true, grade: true, trackerId: true, payload: true },
       orderBy: { createdAt: 'desc' },
       take: 3000,
     });
@@ -620,6 +626,39 @@ export class DeskStateRepository {
       winRate: opens.length > 0 ? Math.round((wins / opens.length) * 1000) / 1000 : null,
       best: sorted.filter((o) => o.net > 0).slice(0, 3).map(label),
       worst: [...sorted].reverse().filter((o) => o.net < 0).slice(0, 3).map(label),
+      ...(signalsOnlyOn(process.env) ? learned(graded.filter((r) => r.createdAt.getTime() >= now.getTime() - 30 * 24 * 3600_000)) : {}),
     };
   }
+}
+
+/** What the manager's scored ideas and exit requests came to (scorecard.ideas / .exits). */
+function learned(rows: ReadonlyArray<{ createdAt: Date; grade: unknown; trackerId?: string | null; payload?: unknown }>): Pick<Scorecard, 'ideas' | 'exits'> {
+  const opens = rows.flatMap((r) => {
+    const g = r.grade as GradeJson;
+    const w = g.whatIf;
+    if (g.kind !== 'OPEN' || g.bucket === 'paper-news' || !w?.entered || typeof w.r !== 'number') return [];
+    const entry = (r.payload as { entry?: { type?: string } } | null)?.entry?.type;
+    return [{ r: w.r, signal: g.signal === true, entry }];
+  });
+  const stats = (l: Array<{ r: number }>): IdeaStats => ({
+    entered: l.length,
+    winRate: l.length ? Math.round((l.filter((x) => x.r > 0).length / l.length) * 100) / 100 : null,
+    avgR: l.length ? Math.round((l.reduce((s, x) => s + x.r, 0) / l.length) * 100) / 100 : null,
+  });
+  // Rows are newest first: the last one kept per trade and day is the first time it asked.
+  const asks = new Map<string, number>();
+  for (const r of rows) {
+    const g = r.grade as GradeJson;
+    if (g.kind === 'EXIT' && typeof g.vsHold60 === 'number') asks.set(`${r.trackerId}|${istYmdOf(r.createdAt)}`, g.vsHold60);
+  }
+  const v = [...asks.values()];
+  return {
+    ideas: {
+      withSignal: stats(opens.filter((o) => o.signal)),
+      ownIdea: stats(opens.filter((o) => !o.signal)),
+      zone: stats(opens.filter((o) => o.entry === 'ZONE')),
+      breakout: stats(opens.filter((o) => o.entry === 'BREAKOUT')),
+    },
+    exits: { graded: v.length, right: v.filter((x) => x > 0).length, wrong: v.filter((x) => x < 0).length },
+  };
 }

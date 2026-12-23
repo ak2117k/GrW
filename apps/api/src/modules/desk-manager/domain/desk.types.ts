@@ -205,6 +205,17 @@ export interface Scorecard {
   winRate: number | null;
   best: string[];
   worst: string[];
+  /** DESK_SIGNALS_ONLY=on: every scored entry idea of the last 30 days, traded or not, by what stood behind it. */
+  ideas?: { withSignal: IdeaStats; ownIdea: IdeaStats; zone: IdeaStats; breakout: IdeaStats };
+  /** DESK_SIGNALS_ONLY=on: exits asked for (the first per trade and day): was the price worse an hour later? */
+  exits?: { graded: number; right: number; wrong: number };
+}
+
+/** r = result / distance to the stop, before costs. */
+export interface IdeaStats {
+  entered: number;
+  winRate: number | null;
+  avgR: number | null;
 }
 
 export interface MemoryView {

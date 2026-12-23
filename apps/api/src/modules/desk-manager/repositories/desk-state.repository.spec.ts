@@ -144,6 +144,26 @@ describe('DeskStateRepository', () => {
     expect(s).toMatchObject({ opens: 1, netPnl: 1900, worst: [] });
   });
 
+  it('DESK_SIGNALS_ONLY=on adds what the ideas and exit requests came to; off = unchanged', async () => {
+    const at = (h: number) => new Date(NOW.getTime() - h * 3600_000);
+    const idea = (h: number, r: number | null, signal: boolean, type: string) => ({ createdAt: at(h), underlying: 'NIFTY', payload: { entry: { type } }, grade: { kind: 'OPEN', pnl: null, signal, whatIf: { entered: r !== null, r, hit: null } } });
+    const ask = (h: number, v: number) => ({ createdAt: at(h), underlying: null, trackerId: 't1', grade: { kind: 'EXIT', vsHold60: v } });
+    const rows = [ask(1, -5), idea(2, 2, true, 'ZONE'), ask(2, 7), idea(3, -1, false, 'BREAKOUT'), idea(3, null, false, 'ZONE'), idea(24 * 31, 9, true, 'ZONE')];
+    const read = async () => {
+      const p = prismaMock();
+      p.deskManagerDecision.findMany.mockResolvedValueOnce(rows as never);
+      return new DeskStateRepository(p as never).scorecard('owner', 5, NOW);
+    };
+    expect(await read()).not.toHaveProperty('ideas');
+    process.env.DESK_SIGNALS_ONLY = 'on';
+    try {
+      const one = (avgR: number) => ({ entered: 1, winRate: avgR > 0 ? 1 : 0, avgR });
+      expect(await read()).toMatchObject({ ideas: { withSignal: one(2), ownIdea: one(-1), zone: one(2), breakout: one(-1) }, exits: { graded: 1, right: 1, wrong: 0 } });
+    } finally {
+      delete process.env.DESK_SIGNALS_ONLY;
+    }
+  });
+
   it('scorecard null when nothing is graded', async () => {
     expect(await new DeskStateRepository(prismaMock() as never).scorecard('owner', 5, NOW)).toBeNull();
   });

@@ -2,14 +2,18 @@ import { istYmd } from '../../mbm/domain/chain-snapshot';
 import { BAR_15M_MS, type Bar15m } from '../../ai-setups/domain/setup-watch';
 import { segmentFor } from '../../signal-trader/domain/contract-resolver';
 import { DESK_PAPER_MODE, NEWS_PAPER_MODE, type Proposal } from './desk.types';
+import { signalProblem, type OpenLike } from './signal-basis';
+import { ideaOf, whatIf, type WhatIf } from './what-if';
 
 /**
  * Nightly grade of one desk-manager decision (plan 2026-11-26 Task 6, spec §5.8). Pure.
  *
  * - OPEN: the trade it opened — P&L net of charges, MFE / MAE on the underlying from 15m bars between entry and
- *   exit, and whether the manager's own stop or first target was hit first.
+ *   exit, and whether the manager's own stop or first target was hit first. Not executed (expired, no funds, refused):
+ *   `whatIf` = what the idea would have done, in R. A repeat of an entry already waiting is not scored twice.
  * - EXIT / BOOK: the underlying 60 min after the exit vs at the exit, signed for the position. `vsHold60` > 0 means
- *   the exit SAVED points (holding would have lost them); < 0 means holding would have made more.
+ *   the exit SAVED points (holding would have lost them); < 0 means holding would have made more. PENDING = the trade
+ *   agent was asked: measured from the moment of asking (`asked`).
  * - NO_ACTION on a proposal with concrete levels: what the proposal's own entry / SL / target would have done on
  *   15m bars over the rest of its session (`hit` only, no ₹).
  * - PAUSE: the automatic entries the guard blocked while the pause was in force.
@@ -25,7 +29,8 @@ import { DESK_PAPER_MODE, NEWS_PAPER_MODE, type Proposal } from './desk.types';
  * Prices are "the close of the 15m bar containing t" — 15m resolution, never 1m.
  */
 
-export const DESK_GRADE_VERSION = 1;
+/** 2 (2026-12-24): v1 asked for bars from the entry minute, so the entry's own bar was always missing and nothing was scored. */
+export const DESK_GRADE_VERSION = 2;
 const HOLD_WINDOW_MS = 60 * 60_000;
 
 export type DeskGradeKind = 'OPEN' | 'NO_ACTION' | 'EXIT' | 'PAUSE' | 'OTHER';
@@ -50,6 +55,12 @@ export interface DeskGrade {
   blocked?: number;
   /** 'paper-news': an OPEN on a paper-kind news lead (news engine) — its own bucket, never in the manager's scorecard. */
   bucket?: 'paper-news' | 'paper-breakout';
+  /** OPEN: a real entry signal stood behind it (domain/signal-basis). */
+  signal?: boolean;
+  /** OPEN not executed: what it would have done. */
+  whatIf?: WhatIf;
+  /** EXIT / BOOK the trade agent was asked for (not a sale by the manager). */
+  asked?: boolean;
   version: number;
   at: string;
 }
@@ -64,6 +75,8 @@ export interface GradeDecisionRow {
   underlying: string | null;
   trackerId: string | null;
   payload: unknown;
+  /** What became of it ({ detail }). */
+  result?: unknown;
   createdAt: Date;
 }
 
@@ -94,7 +107,7 @@ export interface GradeInput {
   /** The underlying's 15m bars over `barsWindow` (null = not read: see barsError). */
   bars?: readonly Bar15m[] | null;
   barsError?: string | null;
-  /** NO_ACTION: the proposal it passed on (from the run's packet). */
+  /** NO_ACTION: the proposal it passed on; OPEN: the one it names (from the run's packet). */
   proposal?: Proposal | null;
   /** PAUSE: blocked desk_guard_events of the user inside the pause window. */
   guardEvents?: ReadonlyArray<{ at: Date; reasons: unknown }> | null;
@@ -126,18 +139,32 @@ export function directionOf(sideOrSymbol: unknown): 1 | -1 | null {
   const s = String(sideOrSymbol ?? '').trim().toUpperCase();
   if (!s) return null;
   if (/(^|_)PE$|\dPE$/.test(s) || s === 'PE' || s === 'SELL' || s === 'SHORT' || s === 'BEAR' || s === 'BEARISH') return -1;
+  // A share the owner holds (NSE cash line) gains as it rises.
+  if (/-(EQ|BE)$/.test(s)) return 1;
   if (/(^|_)(CE|FUT)$|\d(CE|FUT)$/.test(s) || s === 'CE' || s === 'FUT' || s === 'BUY' || s === 'LONG' || s === 'BULL' || s === 'BULLISH') return 1;
   return null;
 }
 
-/** The [from, to] window of 15m bars the grade needs (null = no bars needed / not ready to say). */
-export function barsWindow(i: Pick<GradeInput, 'row' | 'trade' | 'underlying'>): { from: Date; to: Date } | null {
+/** Refused only because the same entry was already waiting or open. */
+const isRepeat = (row: GradeDecisionRow) => isRec(row.result) && /already has/i.test(String(row.result.detail ?? ''));
+const notExecuted = (i: Pick<GradeInput, 'row' | 'trade' | 'pendingStatus'>) => NOT_EXECUTED.has(i.row.status) || (!i.trade && !!i.pendingStatus && i.pendingStatus !== 'PENDING');
+
+/** The [from, to] window of 15m bars the grade needs (null = no bars needed / not ready to say). `from` is a bar start. */
+export function barsWindow(i: Pick<GradeInput, 'row' | 'trade' | 'underlying' | 'pendingStatus'>): { from: Date; to: Date } | null {
+  const w = eventWindow(i);
+  return w && { from: new Date(slotOf(w.from.getTime())), to: w.to };
+}
+
+function eventWindow(i: Pick<GradeInput, 'row' | 'trade' | 'underlying' | 'pendingStatus'>): { from: Date; to: Date } | null {
   const kind = gradeKindOf(i.row.action);
   if (kind === 'OPEN') {
+    const u = i.underlying ?? i.row.underlying;
+    if (notExecuted(i)) return u && !isRepeat(i.row) && ideaOf(i.row.payload) ? { from: i.row.createdAt, to: sessionEnd(u, i.row.createdAt) } : null;
     if (!i.trade?.entryAt || !i.trade.exitAt) return null;
     return { from: i.trade.entryAt, to: new Date(i.trade.exitAt.getTime() + BAR_15M_MS) };
   }
   if (kind === 'EXIT') {
+    if (i.row.status === 'PENDING') return { from: i.row.createdAt, to: new Date(i.row.createdAt.getTime() + HOLD_WINDOW_MS + BAR_15M_MS) };
     if (!i.trade?.exitAt) return null;
     return { from: i.trade.exitAt, to: new Date(i.trade.exitAt.getTime() + HOLD_WINDOW_MS + BAR_15M_MS) };
   }
@@ -210,13 +237,29 @@ const base = (kind: DeskGradeKind, now: Date, note: string): DeskGrade => ({
 
 const barsWhy = (i: GradeInput) => `15m bars unavailable: ${i.barsError ?? 'not read'}`;
 
+/** An OPEN that was never traded: what it would have done over the rest of its session. */
+function gradeIdea(i: GradeInput, why: string): DeskGrade | null {
+  const { row, now } = i;
+  const g = base('OPEN', now, why);
+  if (isRepeat(row)) return { ...g, note: `${why}; a repeat of an entry already waiting or open: not scored twice` };
+  const idea = ideaOf(row.payload);
+  const u = i.underlying ?? row.underlying;
+  if (!idea || !u) return { ...g, note: `${why}; levels unreadable: not scored` };
+  const end = sessionEnd(u, row.createdAt).getTime();
+  if (now.getTime() < end) return null;
+  if (!i.bars) return { ...g, note: `${why}; ${barsWhy(i)}` };
+  const w = whatIf(idea, [...closedBars(i.bars, now).values()], row.createdAt.getTime(), end);
+  if (!w) return { ...g, note: `${why}; no closed 15m bar at ${istHm(slotOf(row.createdAt.getTime()))} IST: not scored` };
+  return { ...g, whatIf: w, note: `${why}; ${w.entered ? `would have made ${w.r} R (${w.hit})` : 'its entry price never came in time'}` };
+}
+
 function gradeOpen(i: GradeInput): DeskGrade | null {
   const { row, now } = i;
-  if (NOT_EXECUTED.has(row.status)) return base('OPEN', now, `not executed (${row.status})`);
+  if (NOT_EXECUTED.has(row.status)) return gradeIdea(i, `not executed (${row.status})`);
   if (i.pendingStatus === 'PENDING') return null;
   const t = i.trade;
   if (!t) {
-    if (i.pendingStatus) return base('OPEN', now, `pending entry ${i.pendingStatus} — never filled`);
+    if (i.pendingStatus) return gradeIdea(i, `pending entry ${i.pendingStatus} — never filled`);
     if (row.status === 'PENDING') return null;
     return base('OPEN', now, `no trade linked to the decision (status ${row.status})`);
   }
@@ -250,8 +293,25 @@ function gradeOpen(i: GradeInput): DeskGrade | null {
   return g;
 }
 
+/** The manager asked the trade agent to exit: was the price worse an hour later? */
+function gradeAsked(i: GradeInput): DeskGrade | null {
+  const at = i.row.createdAt.getTime();
+  if (i.now.getTime() < slotOf(at + HOLD_WINDOW_MS) + BAR_15M_MS) return null;
+  const g: DeskGrade = { ...base('EXIT', i.now, ''), asked: true };
+  const head = `asked the trade agent ${istHm(at)} IST`;
+  const dir = directionOf(i.trade?.symbol);
+  if (dir === null || !i.underlying) return { ...g, note: `${head}; position or underlying unknown: vsHold60 not graded` };
+  if (!i.bars) return { ...g, note: `${head}; ${barsWhy(i)}` };
+  const byTs = closedBars(i.bars, i.now);
+  const [px0, px60] = [priceAt(byTs, at), priceAt(byTs, at + HOLD_WINDOW_MS)];
+  if (px0 === null || px60 === null) return { ...g, note: `${head}; no closed 15m bar at ${px0 === null ? 'the ask' : 'ask + 60 min'}: vsHold60 not graded` };
+  const v = r2(dir * (px0 - px60));
+  return { ...g, vsHold60: v, note: `${head}; ${i.underlying} ${px0} then, ${px60} 60 min later (${v > 0 ? 'right' : v < 0 ? 'wrong' : 'no difference'}, ${Math.abs(v)} pts)` };
+}
+
 function gradeExit(i: GradeInput): DeskGrade | null {
   const { row, now } = i;
+  if (row.status === 'PENDING') return gradeAsked(i);
   if (row.status !== 'DONE') return base('EXIT', now, `not executed (${row.status})`);
   const t = i.trade;
   if (!t) return base('EXIT', now, `position ${row.trackerId ?? '—'} not found`);
@@ -361,7 +421,8 @@ function gradePause(i: GradeInput): DeskGrade | null {
 export function gradeDecision(i: GradeInput): DeskGrade | null {
   switch (gradeKindOf(i.row.action)) {
     case 'OPEN': {
-      const g = gradeOpen(i);
+      const o = gradeOpen(i);
+      const g = o && { ...o, signal: isRec(i.row.payload) && signalProblem(i.row.payload as unknown as OpenLike, i.proposal) === null };
       if (g && i.pendingMode === NEWS_PAPER_MODE) return { ...g, bucket: 'paper-news' };
       return g && i.pendingMode === DESK_PAPER_MODE ? { ...g, bucket: 'paper-breakout' } : g;
     }

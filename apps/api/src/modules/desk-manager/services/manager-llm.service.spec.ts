@@ -1,7 +1,7 @@
 import * as slot from '../../ai-assist/assist-slot';
 import { parseDeskManagerConfig } from '../desk-manager.config';
 import type { DeskPacket } from '../domain/desk.types';
-import { managerPromptVersion, managerSystemPrompt } from '../domain/manager-prompt';
+import { SIGNALS_SECTION, managerPromptVersion, managerSystemPrompt } from '../domain/manager-prompt';
 import { MANAGER_JOB, ManagerLlmService, SUPREME_CONFIRM_JOB } from './manager-llm.service';
 
 const REPLY = { summary: 'quiet', decisions: [{ action: 'NO_ACTION', reason: 'nothing', evidence: ['ltp 1'] }] };
@@ -111,6 +111,20 @@ describe('ManagerLlmService.decide', () => {
     expect(b.req().system[0].text).toBe(managerSystemPrompt(b.cfg, { news: true }));
     expect(outB.promptVersion).toBe('desk-manager-v7');
     expect(b.svc.systemPrompt()).toBe(managerSystemPrompt(b.cfg));
+  });
+});
+
+describe('ManagerLlmService: signals only (DESK_SIGNALS_ONLY)', () => {
+  it('on adds the section last and marks the version; off is byte-identical (the test above)', async () => {
+    process.env.DESK_SIGNALS_ONLY = 'on';
+    try {
+      const t = make();
+      const out = await t.svc.decide('owner-1', packet);
+      expect(t.req().system[0].text).toBe(`${managerSystemPrompt(t.cfg)}\n\n${SIGNALS_SECTION}`);
+      expect(out.promptVersion).toBe('desk-manager-v6+signals1');
+    } finally {
+      delete process.env.DESK_SIGNALS_ONLY;
+    }
   });
 });
 

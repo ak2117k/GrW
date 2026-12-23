@@ -37,6 +37,7 @@ import {
 import { flowVerdict } from '../domain/entry-flow';
 import { normaliseUnderlyingKey } from '../domain/packet-blocks';
 import { ceilingFor, estimatePremiumLoss, estimateSpread, pickContractSpec, premiumStop } from '../domain/premium-risk';
+import { signalRefusal, signalsOnlyOn } from '../domain/signal-basis';
 import { DeskActionsRepository, type PendingEntryRow } from '../repositories/desk-actions.repository';
 import {
   DESK_ACTIONS_ENV,
@@ -347,6 +348,9 @@ export class DeskActionsService implements DeskActionsPort {
       const stale = await this.leadNow(lead, ctx.decisionId);
       if (stale) return refused(stale);
     }
+    // Owner 2026-12-24: no entry without a real signal. A news lead has its own rule above (graded kinds only).
+    const noSignal = !lead && signalsOnlyOn(this.env) ? signalRefusal(d, ctx.packet) : null;
+    if (noSignal) return refused(noSignal);
     const deskPaper = !lead && this.breakoutToPaper(d, leadMode(ctx.cfg.mode, lead));
     const mode: DeskMode = deskPaper ? 'shadow' : leadMode(ctx.cfg.mode, lead);
     const refusal = await this.openRefusal(d, mode, ctx.cfg, ctx.now, undefined, lead, deskPaper);
@@ -367,7 +371,7 @@ export class DeskActionsService implements DeskActionsPort {
       const validUntil = new Date(ctx.now.getTime() + d.entry.validMin * 60_000);
       const id = await this.store.insertPending({ decisionId: ctx.decisionId, userId: owner, underlying: d.underlying, mode: rowMode, decision, validUntil, status: 'PENDING' });
       if (!id) return refused('this decision already has an entry');
-      return { status: 'PENDING', detail: `${describeEntry(d)} — watched until ${validUntil.toISOString()}${deskPaper ? ` — ${BREAKOUT_PAPER_WHY}` : ''}`, ref: id };
+      return { status: 'PENDING', detail: `${describeEntry(d)} — watched until ${validUntil.toISOString()}${deskPaper ? ` — ${paperWhy(d)}` : ''}`, ref: id };
     }
 
     const id = await this.store.insertPending({ decisionId: ctx.decisionId, userId: owner, underlying: d.underlying, mode: rowMode, decision, validUntil: ctx.now, status: 'FILLED', result: { stage: 'acting' } });
@@ -376,11 +380,13 @@ export class DeskActionsService implements DeskActionsPort {
   }
 
   /**
+   * DESK_ENTRIES_PAPER=on sends every live-desk OPEN to paper (2026-12-24: 99 replayed ideas made about 0 R before costs);
    * DESK_BREAKOUT_PAPER=on sends a live-desk BREAKOUT to paper (12-10 replay: breakouts −9.1R, zone pullbacks +3.5R).
    * Default OFF: the owner kept breakouts live (12-10); the flow gate below still checks every live entry.
    */
   private breakoutToPaper(d: OpenDecision, mode: DeskMode): boolean {
-    return mode === 'live' && d.entry?.type === 'BREAKOUT' && String(this.env.DESK_BREAKOUT_PAPER ?? '').trim().toLowerCase() === 'on';
+    const on = (k: string) => String(this.env[k] ?? '').trim().toLowerCase() === 'on';
+    return mode === 'live' && (on('DESK_ENTRIES_PAPER') || (d.entry?.type === 'BREAKOUT' && on('DESK_BREAKOUT_PAPER')));
   }
 
   /** The flow gate's refusal for a live OPEN (null = sent). Off / not wired / no answer in 4 s ⇒ null (never blocks on missing data). */
@@ -615,10 +621,10 @@ export class DeskActionsService implements DeskActionsPort {
         brand:
           lead?.acts === 'paper'
             ? { strategy: NEWS_LEAD_STRATEGY, source: NEWS_LEAD_SOURCE, tags: [NEWS_LEAD_TAG, newsThreadTag(lead.threadId)], label: 'News lead' }
-            : { strategy: DESK_MANAGER_STRATEGY, source: DESK_MANAGER_SOURCE, tags: [DESK_MANAGER_TAG, deskDecisionTag(decisionId), ...(deskPaper ? [DESK_PAPER_TAG] : [])], label: deskPaper ? 'Desk manager (breakout, paper)' : 'Desk manager' },
+            : { strategy: DESK_MANAGER_STRATEGY, source: DESK_MANAGER_SOURCE, tags: [DESK_MANAGER_TAG, deskDecisionTag(decisionId), ...(deskPaper ? [DESK_PAPER_TAG] : [])], label: deskPaper ? (d.entry?.type === 'BREAKOUT' ? 'Desk manager (breakout, paper)' : 'Desk manager (paper)') : 'Desk manager' },
       });
       if (!r.ok) return { result: failed(`paper open failed: ${r.reason}`), keepFilled: false, entry };
-      const label = lead?.acts === 'paper' ? `news-lead paper (${lead.kind}, thread ${lead.threadId})` : deskPaper ? `paper (${BREAKOUT_PAPER_WHY})` : 'shadow paper';
+      const label = lead?.acts === 'paper' ? `news-lead paper (${lead.kind}, thread ${lead.threadId})` : deskPaper ? `paper (${paperWhy(d)})` : 'shadow paper';
       return { result: { status: 'DONE', detail: `${label} ${what}`, ref: r.tradeId, ...(lead?.acts === 'paper' || deskPaper ? { refKind: 'trade' as const } : {}) }, keepFilled: true, entry, stop: stopState, tradeId: r.tradeId };
     }
 
@@ -697,7 +703,10 @@ interface Acted {
 }
 
 const refused = (detail: string): ActionResult => ({ status: 'REFUSED', detail });
-const BREAKOUT_PAPER_WHY = 'breakout entries run on paper (12-10 replay: breakouts lost, zone pullbacks made money)';
+const paperWhy = (d: OpenDecision) =>
+  d.entry?.type === 'BREAKOUT'
+    ? 'breakout entries run on paper (12-10 replay: breakouts lost, zone pullbacks made money)'
+    : 'desk entries run on paper until their record is good (DESK_ENTRIES_PAPER)';
 /** The flow read's time box before a live OPEN. */
 export const FLOW_READ_MS = 4_000;
 const failed = (detail: string): ActionResult => ({ status: 'FAILED', detail });

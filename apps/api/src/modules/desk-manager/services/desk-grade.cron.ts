@@ -8,7 +8,9 @@ import { BOOT_JOBS_DISABLED, bootJobsEnabled } from '../../../common/utils/boot-
 import type { Bar15m } from '../../ai-setups/domain/setup-watch';
 import type { SetupWatchMarket } from '../../ai-setups/services/setup-watch.service';
 import { estimateCharges, segmentFor as chargeSegmentFor } from '../../trade-sentinel/charges';
-import { barsWindow, gradeDecision, gradeKindOf, type DeskGrade, type GradeDecisionRow, type GradeInput, type GradeTrade } from '../domain/desk-grade';
+import { rollToSessionBuckets } from '../../exit-discipline/session-bars';
+import { normaliseUnderlyingKey, underlyingFromSymbol } from '../domain/packet-blocks';
+import { barsWindow, DESK_GRADE_VERSION, gradeDecision, gradeKindOf, type DeskGrade, type GradeDecisionRow, type GradeInput, type GradeTrade } from '../domain/desk-grade';
 import type { Proposal } from '../domain/desk.types';
 
 /** 23:45 IST Mon–Fri, after the MCX close. */
@@ -25,10 +27,19 @@ const LEASE_TTL_MS = 30 * 60_000;
 /** Ungraded rows created this far back are (re)tried each night. */
 export const DESK_GRADE_LOOKBACK_MS = 7 * 86_400_000;
 const BATCH = 500;
+/** At most this many batches per kind per night (a normal day is about 1,000 decisions). */
+const MAX_BATCHES = 20;
+/** Prices that cannot be read are asked for again for this long; then the row is graded without them. */
+export const BARS_RETRY_MS = 5 * 86_400_000;
+/** Rows scored by an older grader (v1 never found its bars) are scored again this far back. */
+export const REGRADE_LOOKBACK_MS = 30 * 86_400_000;
+const MONEY = ['OPEN', 'EXIT', 'BOOK'];
 
+const istMidnight = (d: Date) => new Date(Math.floor((d.getTime() + 330 * 60_000) / 86_400_000) * 86_400_000 - 330 * 60_000);
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const isRec = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const PAPER_PREFIX = 'paper:';
+type Row = GradeDecisionRow & { tradeId: string | null; orderRowId: string | null };
 
 export interface DeskGradeRunResult {
   graded: number;
@@ -39,7 +50,8 @@ export interface DeskGradeRunResult {
 
 /**
  * Nightly grading of desk-manager decisions (plan 2026-11-26 Task 6; rules in domain/desk-grade.ts).
- * Reads every ungraded decision of the last 7 days, gathers what its kind needs (the trade / position, the
+ * Reads every ungraded decision of the last 7 days (entries and exits first), then the entries and exits an older
+ * grader version scored, gathers what its kind needs (the trade / position, the
  * underlying's 15m bars, the run packet's proposal, the guard events), and writes `grade` with a conditional
  * update (`where grade is null`) so a re-run or a second instance never overwrites a grade. A decision not ready
  * yet (trade still open, window not over) stays null and is retried the next night. One summary line per run.
@@ -70,22 +82,46 @@ export class DeskGradeCron {
 
   /** One grading pass. */
   async grade(now: Date): Promise<DeskGradeRunResult> {
-    const rows = (await this.prisma.deskManagerDecision.findMany({
-      where: { grade: { equals: Prisma.AnyNull }, createdAt: { gte: new Date(now.getTime() - DESK_GRADE_LOOKBACK_MS), lte: now } },
-      orderBy: { createdAt: 'asc' },
-      take: BATCH,
-    })) as unknown as Array<GradeDecisionRow & { tradeId: string | null; orderRowId: string | null }>;
     const out: DeskGradeRunResult = { graded: 0, notReady: 0, failed: 0, grades: [] };
+    this.barsCache.clear();
+    const since = (ms: number) => ({ gte: new Date(now.getTime() - ms), lte: now });
+    const ungraded = { equals: Prisma.AnyNull };
+    await this.pass(now, out, { grade: ungraded, action: { in: MONEY }, createdAt: since(DESK_GRADE_LOOKBACK_MS) }, ungraded);
+    await this.pass(now, out, { grade: ungraded, action: { notIn: MONEY }, createdAt: since(DESK_GRADE_LOOKBACK_MS) }, ungraded);
+    for (let v = 1; v < DESK_GRADE_VERSION; v++) {
+      const old = { path: ['version'], equals: v };
+      await this.pass(now, out, { grade: old, action: { in: MONEY }, createdAt: since(REGRADE_LOOKBACK_MS) }, old);
+    }
+    this.barsCache.clear();
+    this.logger.log(summaryLine(out));
+    return out;
+  }
+
+  /** Every row of `where`, oldest first, in batches; a graded row leaves `where`, the others are skipped over. */
+  private async pass(now: Date, out: DeskGradeRunResult, where: Prisma.DeskManagerDecisionWhereInput, still: Prisma.JsonNullableFilter): Promise<void> {
+    let left = 0;
+    for (let n = 0; n < MAX_BATCHES; n++) {
+      const rows = (await this.prisma.deskManagerDecision.findMany({ where, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], take: BATCH, skip: left })) as unknown as Row[];
+      const before = out.notReady + out.failed;
+      await this.gradeRows(rows, now, out, still);
+      left += out.notReady + out.failed - before;
+      if (rows.length < BATCH) return;
+    }
+    this.logger.warn(`[desk-grade] stopped after ${MAX_BATCHES} batches: the rest waits for the next night`);
+  }
+
+  private async gradeRows(rows: Row[], now: Date, out: DeskGradeRunResult, still: Prisma.JsonNullableFilter): Promise<void> {
     for (const row of rows) {
       try {
         const input = await this.inputFor(row, now);
-        const grade = gradeDecision(input);
+        const retry = !!input.barsError && now.getTime() - row.createdAt.getTime() < BARS_RETRY_MS;
+        const grade = retry ? null : gradeDecision(input);
         if (!grade) {
           out.notReady++;
           continue;
         }
         const res = await this.prisma.deskManagerDecision.updateMany({
-          where: { id: row.id, grade: { equals: Prisma.AnyNull } },
+          where: { id: row.id, grade: still },
           data: { grade: grade as unknown as Prisma.InputJsonValue },
         });
         if (res.count === 1) {
@@ -97,11 +133,9 @@ export class DeskGradeCron {
         this.logger.warn(`[desk-grade] ${row.action} ${row.id}: ${errText(e)}`);
       }
     }
-    this.logger.log(summaryLine(out));
-    return out;
   }
 
-  private async inputFor(row: GradeDecisionRow & { tradeId: string | null; orderRowId: string | null }, now: Date): Promise<GradeInput> {
+  private async inputFor(row: Row, now: Date): Promise<GradeInput> {
     const input: GradeInput = { row, now };
     const kind = gradeKindOf(row.action);
     if (kind === 'OPEN') {
@@ -117,9 +151,10 @@ export class DeskGradeCron {
       }
       input.trade = tradeId ? await this.paperTrade(tradeId) : trackerId ? await this.position(trackerId) : null;
       input.underlying = row.underlying;
+      input.proposal = await this.proposalFor(row);
     } else if (kind === 'EXIT') {
       input.trade = row.trackerId ? await this.position(row.trackerId) : null;
-      input.underlying = row.underlying ?? (await this.underlyingOfTracker(row.trackerId));
+      input.underlying = row.underlying ?? underlyingFromSymbol(input.trade?.symbol) ?? (await this.underlyingOfTracker(row.trackerId));
     } else if (kind === 'NO_ACTION') {
       input.proposal = await this.proposalFor(row);
       input.underlying = row.underlying ?? input.proposal?.underlying ?? null;
@@ -192,13 +227,41 @@ export class DeskGradeCron {
   }
 
   private async barsFor(underlying: string, from: Date, to: Date): Promise<{ bars: Bar15m[] | null; error: string | null }> {
+    // Levels are on the parent's price (a mini tracks it), and many decisions share one underlying and day.
+    const u = normaliseUnderlyingKey(underlying) ?? underlying;
+    // So whole IST days are read, once each.
+    const d0 = istMidnight(from);
+    const d1 = new Date(istMidnight(to).getTime() + 86_400_000);
+    const key = `${u}|${d0.getTime()}|${d1.getTime()}`;
+    let hit = this.barsCache.get(key);
+    if (!hit) this.barsCache.set(key, (hit = this.readBars(u, d0, d1)));
+    return hit;
+  }
+
+  private readonly barsCache = new Map<string, Promise<{ bars: Bar15m[] | null; error: string | null }>>();
+
+  /** Our own recorded prices first (the broker refuses most history requests), the broker's history when we have none. */
+  private async readBars(u: string, from: Date, to: Date): Promise<{ bars: Bar15m[] | null; error: string | null }> {
     try {
-      const ref = await this.market.underlyingRef(underlying, from);
-      if (!ref) return { bars: null, error: `no priced line for ${underlying} in the instrument master` };
+      const ref = await this.market.underlyingRef(u, from);
+      if (!ref) return { bars: null, error: `no priced line for ${u} in the instrument master` };
+      const own = await this.recorded(ref, from, to).catch((e) => {
+        this.logger.warn(`[desk-grade] recorded prices of ${u}: ${errText(e)}`);
+        return [] as Bar15m[];
+      });
+      if (own.length > 0) return { bars: own, error: null };
       return { bars: await this.market.bars15m(ref, from, to), error: null };
     } catch (e) {
       return { bars: null, error: errText(e) };
     }
+  }
+
+  private async recorded(ref: { exchange: string; token: string }, from: Date, to: Date): Promise<Bar15m[]> {
+    const rows = await this.prisma.$queryRaw<Array<{ ts: Date; open: number; high: number; low: number; close: number }>>`
+      SELECT ts, open, high, low, close FROM candles_1m
+      WHERE exchange = ${ref.exchange} AND token = ${ref.token} AND ts >= ${from} AND ts < ${to} ORDER BY ts`;
+    const ones = rows.map((r) => ({ ts: new Date(r.ts).getTime(), open: Number(r.open), high: Number(r.high), low: Number(r.low), close: Number(r.close) }));
+    return rollToSessionBuckets(ones, ref.exchange, 15).map((b) => ({ ts: b.ts, open: b.open, high: b.high, low: b.low, close: b.close }));
   }
 }
 

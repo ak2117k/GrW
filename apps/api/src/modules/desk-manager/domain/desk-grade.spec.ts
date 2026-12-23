@@ -173,6 +173,8 @@ describe('gradeDecision — PAUSE / OTHER', () => {
 });
 
 describe('helpers', () => {
+  it('a held share gains as it rises', () => expect([directionOf('HFCL-BE'), directionOf('TALBROAUTO-EQ')]).toEqual([1, 1]));
+
   it('directionOf', () => {
     expect(directionOf('BUY_CE')).toBe(1);
     expect(directionOf('BUY_FUT')).toBe(1);
@@ -183,8 +185,8 @@ describe('helpers', () => {
   });
 
   it('barsWindow: OPEN entry→exit, EXIT exit→+75 min, NO_ACTION to the session end (MCX 23:30)', () => {
-    expect(barsWindow({ row: row(), trade: trade() })).toEqual({ from: IST('10:05'), to: IST('11:35') });
-    expect(barsWindow({ row: row({ action: 'EXIT' }), trade: trade({ exitAt: IST('11:05') }) })).toEqual({ from: IST('11:05'), to: IST('12:20') });
+    expect(barsWindow({ row: row(), trade: trade() })).toEqual({ from: IST('10:00'), to: IST('11:35') });
+    expect(barsWindow({ row: row({ action: 'EXIT' }), trade: trade({ exitAt: IST('11:05') }) })).toEqual({ from: IST('11:00'), to: IST('12:20') });
     expect(barsWindow({ row: row({ action: 'NO_ACTION', underlying: 'GOLD' }) })!.to).toEqual(IST('23:30'));
   });
 });

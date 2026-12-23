@@ -5,10 +5,12 @@ import { PLAN_DESK, type PlanDeskPort } from '../../trade-plans/trade-plans.toke
 import { isAnyVenueOpen, istYmd, liveSessionClock } from '../../trade-sentinel/overnight/overnight-calendar';
 import { DESK_MANAGER_CONFIG, type DeskManagerConfig } from '../desk-manager.config';
 import type { PlansPromptMode } from '../domain/manager-prompt';
+import { eventView } from '../domain/desk-events';
 import { DESK_ACTIONS, type ActionResult, type DeskActionsPort, type DeskPacket, type DeskWakePort, type ManagerDecision, type WakeReason } from '../domain/desk.types';
 import { validateDecision } from '../domain/decision-validate';
 import { parseManagerReply } from '../domain/manager-schema';
 import { DeskManagerRepository } from '../repositories/desk-manager.repository';
+import { DeskEventLog } from './desk-event-log.service';
 import { ManagerLlmService } from './manager-llm.service';
 
 /** What the manager sees (Task 3 binds DeskStateService + DeskStateRepository.busy behind it in Task 8). */
@@ -92,6 +94,7 @@ export class ManagerRunnerService implements DeskWakePort, OnModuleInit, OnModul
     // M1 Task 15 (Task 27 wires): enabled() ⇒ the reply may carry DISPATCH_PLAN and the prompt has the PLANS section.
     // Absent / disabled ⇒ parse, prompt and wakes exactly as before.
     @Optional() @Inject(PLAN_DESK) private readonly planDesk?: Pick<PlanDeskPort, 'enabled'> | null,
+    @Optional() private readonly events?: DeskEventLog,
   ) {}
 
   onModuleInit(): void {
@@ -215,10 +218,13 @@ export class ManagerRunnerService implements DeskWakePort, OnModuleInit, OnModul
     // One read per run: the prompt and the parser agree on whether DISPATCH_PLAN exists.
     const plans = this.plansOn();
 
+    // Read before the packet: an event that arrives while this run works stays open for the next one.
+    const happened = this.events?.open(now) ?? [];
     const p0 = Date.now();
     let packet: DeskPacket;
     try {
       packet = await this.builder.build(owner, now, this.cfg);
+      if (this.events?.shown) packet = { ...packet, events: { status: 'present', value: happened.map(eventView), source: 'desk_events' } };
     } catch (e) {
       this.runFailed(now, `packet: ${errText(e)}`);
       await finish({ finishedAt: this.at(now, startedReal), packetMs: Date.now() - p0, error: `packet: ${errText(e)}` });
@@ -271,6 +277,7 @@ export class ManagerRunnerService implements DeskWakePort, OnModuleInit, OnModul
 
     const finishedAt = this.at(now, startedReal);
     await finish({ finishedAt, packet, packetMs, aiMs, reply: parsed.reply, summary: parsed.reply.summary });
+    this.events?.seenBy(runId, happened.map((e) => e.id), finishedAt);
     this.lastCompleted = finishedAt;
     this.openBlocked = this.capped();
     return { runId, decisions: parsed.reply.decisions.length };

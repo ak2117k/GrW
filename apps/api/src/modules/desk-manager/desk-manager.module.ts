@@ -23,10 +23,12 @@ import { DeskGuardModule } from './desk-guard.module';
 import { DESK_ACTIONS, DESK_NEWS, DESK_TRADE_CHART, DESK_WAKE } from './domain/desk.types';
 import { DeskTradeChartAdapter } from './adapters/desk-trade-chart.adapter';
 import { DeskActionsRepository } from './repositories/desk-actions.repository';
+import { DeskEventRepository } from './repositories/desk-event.repository';
 import { DeskManagerRepository } from './repositories/desk-manager.repository';
 import { DeskStateRepository } from './repositories/desk-state.repository';
 import { DESK_ENTRY_FLOW, DESK_EXIT_ACTIONS, DESK_MARKET as DESK_ACTIONS_MARKET, DESK_OPEN_GUARD, DESK_RUNNER_HEALTH } from './services/desk-actions.ports';
 import { DeskActionsService } from './services/desk-actions.service';
+import { DeskEventLog } from './services/desk-event-log.service';
 import { DeskExitActions } from './services/desk-exit-actions.service';
 import { DESK_GRADE_MARKET, DeskGradeCron } from './services/desk-grade.cron';
 import { DeskGuardService } from './services/desk-guard.service';
@@ -92,6 +94,9 @@ import { DESK_WAKE as TARGET_WATCH_WAKE, TargetWatchService } from './services/t
     { provide: DESK_TRADE_CHART, useExisting: DeskTradeChartAdapter },
     // The manager (Task 4).
     DeskManagerRepository,
+    // What happened and which run saw it (DESK_EVENTS=off by default: nothing kept, stored or read).
+    DeskEventRepository,
+    DeskEventLog,
     ManagerLlmService,
     ManagerRunnerService,
     {

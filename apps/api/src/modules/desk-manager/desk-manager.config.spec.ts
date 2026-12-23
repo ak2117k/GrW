@@ -15,6 +15,13 @@ describe('parseDeskManagerConfig', () => {
     expect(parseDeskManagerConfig({ DESK_EVENT_WAKES_MAX: '0' }).maxEventWakes).toBe(0);
   });
 
+  it('DESK_EVENTS: off unless record or on', () => {
+    expect(parseDeskManagerConfig({}).events).toBe('off');
+    expect(parseDeskManagerConfig({ DESK_EVENTS: 'yes' }).events).toBe('off');
+    expect(parseDeskManagerConfig({ DESK_EVENTS: 'Record' }).events).toBe('record');
+    expect(parseDeskManagerConfig({ DESK_EVENTS: 'on' }).events).toBe('on');
+  });
+
   it('mode is case-insensitive; paper and unknown are off', () => {
     expect(parseDeskManagerConfig({ DESK_MANAGER: 'LIVE' }).mode).toBe('live');
     expect(parseDeskManagerConfig({ DESK_MANAGER: ' shadow ' }).mode).toBe('shadow');

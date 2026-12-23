@@ -2,6 +2,7 @@
  * Desk manager shared contract (docs/superpowers/specs/2026-11-26-desk-manager-design.md).
  * Every desk-manager workstream codes against these names; change them only with every consumer.
  */
+import type { DeskEventView } from './desk-events';
 import type { NewsKind, NewsKindState, ThreadView } from '../../news-engine/domain/news-engine.types';
 import type { DeskManagerConfig } from '../desk-manager.config';
 import type { DispatchPlanInput, PlanDeskBlock } from '../../trade-plans/domain/plan.types';
@@ -238,6 +239,8 @@ export interface DeskPacket {
   news?: Block<DeskNewsBlock>;
   /** Trade plans + their reports (the Supreme's plans port). Absent (no key at all) while TRADE_PLANS is off or not wired. */
   plans?: Block<PlanDeskBlock>;
+  /** What happened since the last finished run. Absent (no key at all) unless DESK_EVENTS=on. */
+  events?: Block<DeskEventView[]>;
 }
 
 /** What an OPEN on a news lead may do: context = never OPEN on it; paper = NEWS_LEAD paper ledger; live = the normal path. */

@@ -4181,6 +4181,23 @@ model DeskManagerRun {
   @@map("desk_manager_runs")
 }
 
+/// What happened in the app and which desk run saw it (DESK_EVENTS=record / on).
+model DeskEvent {
+  id        String    @id
+  userId    String    @map("user_id")
+  at        DateTime  @db.Timestamptz(6)
+  kind      String
+  key       String?
+  what      Json
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz(6)
+  closedAt  DateTime? @map("closed_at") @db.Timestamptz(6)
+  outcome   String? // seen | old
+  runId     String?   @map("run_id")
+
+  @@index([userId, at])
+  @@map("desk_events")
+}
+
 /// One manager decision: its payload, the code validation, what acting on it did, and the nightly grade.
 model DeskManagerDecision {
   id         String   @id @default(cuid())

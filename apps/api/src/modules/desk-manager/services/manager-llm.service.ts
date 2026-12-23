@@ -13,7 +13,7 @@ import { SentinelCycleService } from '../../trade-sentinel/services/sentinel-cyc
 import { DESK_MANAGER_CONFIG, type DeskManagerConfig } from '../desk-manager.config';
 import { authorityLive } from '../domain/authority';
 import type { DeskPacket } from '../domain/desk.types';
-import { managerPromptVersion, managerSystemPrompt, managerUserMessage, type PlansPromptMode } from '../domain/manager-prompt';
+import { EVENTS_PROMPT_SUFFIX, EVENTS_SECTION, managerPromptVersion, managerSystemPrompt, managerUserMessage, type PlansPromptMode } from '../domain/manager-prompt';
 
 /** `ai_calls.job` for every manager call; config/ai-agents.json routes it to the trading agent (1 at once, 120 s). */
 export const MANAGER_JOB = 'desk.manager';
@@ -122,13 +122,15 @@ export class ManagerLlmService {
     const started = Date.now();
     const news = packet.news !== undefined;
     const plans: PlansPromptMode | false = opts.plans === 'shadow' ? 'shadow' : opts.plans === true || opts.plans === 'on' ? 'on' : false;
+    const base = plans ? this.systemPrompt({ news, plans }) : this.systemPrompt({ news });
+    const events = packet.events !== undefined;
     const request: TransportRequest = {
       model: this.cfg.model,
       max_tokens: MAX_TOKENS,
       // No output_config.format: Vertex refused this schema ("compiled grammar is too large", 2026-11-27). The
       // prompt states the reply contract and parseManagerReply re-checks every field, so nothing is lost.
       output_config: { effort: 'high' },
-      system: [{ type: 'text', text: plans ? this.systemPrompt({ news, plans }) : this.systemPrompt({ news }), cache_control: { type: 'ephemeral' } }],
+      system: [{ type: 'text', text: events ? `${base}\n\n${EVENTS_SECTION}` : base, cache_control: { type: 'ephemeral' } }],
       messages: [{ role: 'user', content: managerUserMessage(packet) }],
       cli: { effort: 'high' },
     };
@@ -145,7 +147,7 @@ export class ManagerLlmService {
       .filter((b) => b.type === 'text')
       .map((b) => b.text ?? '')
       .join('');
-    return { text, ms: Date.now() - started, model: this.cfg.model, promptVersion: plans ? managerPromptVersion({ news, plans }) : managerPromptVersion({ news }) };
+    return { text, ms: Date.now() - started, model: this.cfg.model, promptVersion: `${plans ? managerPromptVersion({ news, plans }) : managerPromptVersion({ news })}${events ? EVENTS_PROMPT_SUFFIX : ''}` };
   }
 
   /**

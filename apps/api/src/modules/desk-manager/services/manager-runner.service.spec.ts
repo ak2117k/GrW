@@ -26,7 +26,7 @@ const PAUSE = { action: 'PAUSE_ENTRIES', scope: 'all', minutes: 30, ...ev };
 const NO_ACTION = { action: 'NO_ACTION', ...ev };
 const reply = (...decisions: unknown[]) => JSON.stringify({ summary: 'ok', decisions });
 
-function make(o: { env?: Record<string, string>; busy?: boolean; text?: string; venueOpen?: boolean; calls?: number; planDesk?: { enabled: () => boolean }; packet?: DeskPacket } = {}) {
+function make(o: { env?: Record<string, string>; busy?: boolean; text?: string; venueOpen?: boolean; calls?: number; planDesk?: { enabled: () => boolean }; packet?: DeskPacket; events?: unknown } = {}) {
   const cfg = parseDeskManagerConfig({ DESK_MANAGER: 'shadow', HUB_OWNER_USER_ID: 'owner', ...o.env });
   const builder = { build: jest.fn(async () => o.packet ?? PACKET), busy: jest.fn(async () => o.busy ?? false) };
   const actions = { execute: jest.fn(async (_d: ManagerDecision): Promise<ActionResult> => ({ status: 'RECORDED', detail: 'ok' })) };
@@ -39,7 +39,7 @@ function make(o: { env?: Record<string, string>; busy?: boolean; text?: string; 
     setDecisionResult: jest.fn(async () => undefined),
     countAiCallsSince: jest.fn(async () => o.calls ?? 0),
   };
-  const svc = new ManagerRunnerService(cfg, builder, actions, llm as never, repo as never, o.planDesk);
+  const svc = new ManagerRunnerService(cfg, builder, actions, llm as never, repo as never, o.planDesk, o.events as never);
   const alerts: string[] = [];
   const texts: string[] = [];
   svc.venueOpen = () => o.venueOpen ?? true;
@@ -98,6 +98,21 @@ describe('ManagerRunnerService', () => {
     await jest.advanceTimersByTimeAsync(20_000);
     await jest.advanceTimersByTimeAsync(0);
     expect(llm.decide).toHaveBeenCalledTimes(2);
+  });
+
+  it('events: seen only after a run that finished; in the packet only when shown', async () => {
+    const one = { id: 'e1', at: T0, kind: 'news_high', key: 'c1', what: { headline: 'x' } };
+    const events = { shown: false, open: jest.fn(() => [one]), seenBy: jest.fn() };
+    const m = make({ events });
+    m.llm.decide.mockRejectedValueOnce(new Error('down'));
+    await m.svc.runOnce(['news_high'], T0);
+    expect(events.seenBy).not.toHaveBeenCalled();
+    await m.svc.runOnce(['news_high'], min(3));
+    expect(events.seenBy).toHaveBeenCalledWith('run2', ['e1'], expect.any(Date));
+    expect(m.llm.decide.mock.calls[1][1]).not.toHaveProperty('events');
+    events.shown = true;
+    await m.svc.runOnce(['news_high'], min(6));
+    expect(m.llm.decide.mock.calls[2][1]).toMatchObject({ events: { status: 'present', value: [{ at: T0.toISOString(), kind: 'news_high', key: 'c1', what: { headline: 'x' } }] } });
   });
 
   it('single-flight', async () => {

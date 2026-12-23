@@ -17,6 +17,8 @@ export interface DeskManagerConfig {
   maxCalls: number;
   /** DESK_EVENT_WAKES_MAX — early runs per IST day caused by events (trade opened / closed, AI exit, guard, news…); 0 = off. */
   maxEventWakes: number;
+  /** DESK_EVENTS — off (default) | record (saved, never shown to the manager) | on (also in the packet the manager reads). */
+  events: 'off' | 'record' | 'on';
   busyEveryMin: 3;
   idleEveryMin: 10;
   debounceMs: 20000;
@@ -51,6 +53,7 @@ const int = (v: string | undefined, d: number, min: number, max: number) => {
 
 export function parseDeskManagerConfig(env: Record<string, string | undefined>): DeskManagerConfig {
   const raw = String(env.DESK_MANAGER ?? '').trim().toLowerCase() as DeskMode;
+  const events = String(env.DESK_EVENTS ?? '').trim().toLowerCase();
   const owner = String(env.HUB_OWNER_USER_ID ?? '').trim();
   const fromEnv = parseCeilingByClass(env.HARD_LOSS_CEILING_BY_CLASS) as Record<string, number | undefined>;
   const ceilings: Record<string, number> = { ...DEFAULT_CEILINGS };
@@ -63,6 +66,7 @@ export function parseDeskManagerConfig(env: Record<string, string | undefined>):
     maxExits: int(env.DESK_MANAGER_MAX_EXITS, 20, 0, 100),
     maxCalls: int(env.DESK_MANAGER_MAX_CALLS, 1000, 0, 2000),
     maxEventWakes: int(env.DESK_EVENT_WAKES_MAX, 300, 0, 500),
+    events: events === 'record' || events === 'on' ? events : 'off',
     busyEveryMin: 3,
     idleEveryMin: 10,
     debounceMs: 20000,

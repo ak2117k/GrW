@@ -4,19 +4,20 @@ import { DeskWakeListener } from './desk-wake.listener';
 
 const T0 = new Date('2026-12-23T05:00:00Z'); // 10:30 IST
 
-function make(env: Record<string, string> = {}, open: string[] = ['TCS']) {
+function make(env: Record<string, string> = {}, open: string[] = ['TCS'], stored: unknown[] = []) {
   const cfg = parseDeskManagerConfig({ DESK_MANAGER: 'live', HUB_OWNER_USER_ID: 'owner', ...env });
   const runner = { wake: jest.fn() };
   const positions = { openPositions: jest.fn(async () => open.map((underlying) => ({ underlying }))) };
   let onChange: ((u: string, c: { opened: number; closed: number }) => void) | null = null;
   const off = jest.fn();
   const trackers = { onOpenSetChanged: jest.fn((fn: typeof onChange) => ((onChange = fn), off)) };
-  const l = new DeskWakeListener(runner as never, cfg, positions as never, trackers as never);
+  const events = { record: jest.fn(), restore: jest.fn(async () => stored) };
+  const l = new DeskWakeListener(runner as never, cfg, positions as never, trackers as never, events as never);
   let now = T0;
   l.now = () => now;
   l.onModuleInit();
   return {
-    l, runner, positions, off,
+    l, runner, positions, off, events,
     reasons: () => runner.wake.mock.calls.map((c) => c[0]),
     setNow: (d: Date) => void (now = d),
     openSet: (u: string, c: { opened: number; closed: number }) => onChange?.(u, c),
@@ -143,6 +144,33 @@ describe('DeskWakeListener', () => {
     t.openSet('owner', { opened: 1, closed: 0 });
     t.l.onVerdict(verdict());
     expect(t.reasons()).toEqual([]);
+  });
+
+  it('records the facts of an event once, also when the allowance is used up', () => {
+    const t = make({ DESK_EVENT_WAKES_MAX: '1' });
+    t.l.onVerdict(verdict());
+    t.l.onVerdict(verdict());
+    t.l.onVerdict(verdict({ trackerId: 't2' }));
+    t.l.onVerdict(verdict({ trackerId: 't2' }));
+    expect(t.reasons()).toEqual(['sentinel_exit']);
+    expect(t.events.record.mock.calls).toEqual([
+      ['sentinel_exit', 't1', { symbol: 'TCS', netPnl: -500 }, T0],
+      ['sentinel_exit', 't2', { symbol: 'TCS', netPnl: -500 }, T0],
+    ]);
+  });
+
+  it('after a restart, what already woke the manager today does not wake it again and the allowance continues', async () => {
+    const t = make({ DESK_EVENT_WAKES_MAX: '3' }, ['TCS'], [
+      { kind: 'sentinel_exit', key: 't1' },
+      { kind: 'tracker_opened', key: null },
+      { kind: 'reading_call', key: 'm1' },
+    ]);
+    await new Promise((r) => setImmediate(r));
+    t.l.onVerdict(verdict());
+    expect(t.reasons()).toEqual([]);
+    t.l.onVerdict(verdict({ trackerId: 't2' }));
+    t.l.onVerdict(verdict({ trackerId: 't3' }));
+    expect(t.reasons()).toEqual(['sentinel_exit']);
   });
 
   it('unsubscribes from the tracker on shutdown', () => {

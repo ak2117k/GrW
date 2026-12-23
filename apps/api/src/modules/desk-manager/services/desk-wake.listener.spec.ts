@@ -130,12 +130,12 @@ describe('DeskWakeListener', () => {
     expect(t.reasons()).toEqual(['reading_call', 'reading_call', 'reading_call', 'reading_call', 'reading_call', 'sentinel_exit']);
   });
 
-  it('event wakes stop at the daily allowance (default 40), claims at 10 of it', async () => {
-    const t = make({}, Array.from({ length: 30 }, (_, i) => `S${i}`));
-    for (let i = 0; i < 30; i++) await t.l.onReading(reading({ messageId: `m${i}` }, { subject: `S${i}` }));
-    expect(t.reasons()).toHaveLength(10);
-    for (let i = 0; i < 60; i++) t.l.onVerdict(verdict({ trackerId: `t${i}` }));
-    expect(t.reasons()).toHaveLength(40);
+  it('event wakes stop at the daily allowance (default 300), claims at a quarter of it', async () => {
+    const t = make({}, Array.from({ length: 100 }, (_, i) => `S${i}`));
+    for (let i = 0; i < 100; i++) await t.l.onReading(reading({ messageId: `m${i}` }, { subject: `S${i}` }));
+    expect(t.reasons()).toHaveLength(75);
+    for (let i = 0; i < 400; i++) t.l.onVerdict(verdict({ trackerId: `t${i}` }));
+    expect(t.reasons()).toHaveLength(300);
   });
 
   it('DESK_EVENT_WAKES_MAX=0 switches the event wakes off', () => {

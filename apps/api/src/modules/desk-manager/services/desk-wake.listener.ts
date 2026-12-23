@@ -30,8 +30,8 @@ const REASONS: ReadonlySet<string> = new Set<WakeReason>([
   'plan_report',
 ]);
 
-/** Channel claims may use at most this much of the day's event wakes: posts must not crowd out trades and exits. */
-const MAX_CLAIM_WAKES = 10;
+/** Channel claims may use at most this share of the day's event wakes: posts must not crowd out trades and exits. */
+const CLAIM_SHARE = 0.25;
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -140,7 +140,7 @@ export class DeskWakeListener implements OnModuleInit, OnModuleDestroy {
     const day = this.day;
     const id = `${reason}:${key}`;
     if (key !== undefined && day.seen.has(id)) return;
-    if (reason === 'claim_on_open' && day.claims >= MAX_CLAIM_WAKES) return;
+    if (reason === 'claim_on_open' && day.claims >= max * CLAIM_SHARE) return;
     if (day.used >= max) {
       if (!day.capLogged) this.logger.warn(`[desk-manager] ${max} event wakes used on ${ymd}: further events wait for the timed runs`);
       day.capLogged = true;

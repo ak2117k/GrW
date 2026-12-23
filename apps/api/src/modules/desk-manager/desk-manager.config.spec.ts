@@ -5,13 +5,13 @@ describe('parseDeskManagerConfig', () => {
     const c = parseDeskManagerConfig({});
     expect(c.mode).toBe('off');
     expect(c.ownerUserId).toBeNull();
-    expect(c).toEqual(expect.objectContaining({ maxEntries: 5, maxExits: 20, maxCalls: 400, busyEveryMin: 3, idleEveryMin: 10, noEntryLastMin: 30, minRewardRisk: 1.2 }));
+    expect(c).toEqual(expect.objectContaining({ maxEntries: 5, maxExits: 20, maxCalls: 1000, busyEveryMin: 3, idleEveryMin: 10, noEntryLastMin: 30, minRewardRisk: 1.2 }));
     expect(c.guard).toEqual({ drawdownRupees: 5000, dayLossRupees: 8000, lossStreak: 3 });
     expect(c.ceilings).toEqual(DEFAULT_CEILINGS);
   });
 
-  it('event wakes: 40 a day by default, 0 switches them off', () => {
-    expect(parseDeskManagerConfig({}).maxEventWakes).toBe(40);
+  it('event wakes: 300 a day by default, 0 switches them off', () => {
+    expect(parseDeskManagerConfig({}).maxEventWakes).toBe(300);
     expect(parseDeskManagerConfig({ DESK_EVENT_WAKES_MAX: '0' }).maxEventWakes).toBe(0);
   });
 
@@ -25,7 +25,7 @@ describe('parseDeskManagerConfig', () => {
     const c = parseDeskManagerConfig({ DESK_MANAGER_MAX_ENTRIES: '99', DESK_GUARD_LOSS_STREAK: '0', DESK_MANAGER_MAX_CALLS: 'x' });
     expect(c.maxEntries).toBe(5);
     expect(c.guard.lossStreak).toBe(3);
-    expect(c.maxCalls).toBe(400);
+    expect(c.maxCalls).toBe(1000);
   });
 
   it('ceilings from HARD_LOSS_CEILING_BY_CLASS override the defaults', () => {

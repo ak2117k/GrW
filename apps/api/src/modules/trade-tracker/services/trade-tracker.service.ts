@@ -405,7 +405,9 @@ export function blinkCloseDue(kind: string, squaredOff: boolean, firstMissingMs:
  * held: 1 sold 7 Dec, 11 on 8 Dec, 15 on 9 Dec) or the owner selling. Each showed in the day's positions as netqty -N, was
  * tracked as a short, and the trade agent and the desk manager tried to "cover" it (buy it back) all day. Nothing can
  * or should be done with it, so it is never tracked as a trade. A holding = one in this read or an OPEN HOLDING tracker,
- * matched by token or by symbol without its -EQ style suffix.
+ * matched by token or by symbol without its -EQ style suffix. A holding sold WHOLE has already left the book (VENUSPIPES,
+ * 23 Dec: 13 of 13 sold, holding closed at 10:30:03, the sale read as a short at 10:30:04), so reconcile also passes the
+ * HOLDING trackers closed today.
  */
 const CASH_EXCHANGES = new Set(['NSE', 'BSE']);
 const baseSymbol = (s: string) => String(s ?? '').trim().toUpperCase().replace(/-(EQ|BE|BZ|BL|SM|ST)$/, '');
@@ -710,7 +712,11 @@ export class TradeTrackerService implements OnModuleDestroy {
 
     // Sales of owned shares are not trades (see ownedShareSales): never opened, and one already tracked as a short is
     // closed now at its entry price (P&L 0: the money is the holding's), so no agent, alarm or exit acts on it again.
-    for (const sale of ownedShareSales(book, open)) {
+    const cashSell = book.some((i) => i.kind === 'POSITION' && i.qty < 0 && CASH_EXCHANGES.has(String(i.exchange ?? '').toUpperCase()));
+    const soldToday = cashSell
+      ? await this.prisma.tradeTracker.findMany({ where: { userId, kind: 'HOLDING', status: 'CLOSED', exitTime: { gte: new Date(`${today}T00:00:00+05:30`) } } })
+      : [];
+    for (const sale of ownedShareSales(book, [...open, ...soldToday])) {
       const key = bookKey(sale.token, sale.kind);
       bookByKey.delete(key);
       const t = openByKey.get(key);

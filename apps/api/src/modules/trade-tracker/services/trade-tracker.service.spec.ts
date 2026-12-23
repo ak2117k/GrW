@@ -382,6 +382,26 @@ describe('TradeTrackerService', () => {
         expect(r.closed).toBe(1);
       });
 
+      it('the WHOLE holding sold (VENUSPIPES 23 Dec: 13 of 13): the holding left the book first, the sale is still not a short', async () => {
+        const short = tracker({ id: 'short', token: '13648', symbol: 'TALBROAUTO-EQ', exchange: 'NSE', kind: 'POSITION', entryPrice: 413.21, qty: -15, lastLtp: 422.45 });
+        const soldToday = tracker({ id: 'hold', token: '13648', symbol: 'TALBROAUTO-EQ', kind: 'HOLDING', status: 'CLOSED', qty: 15 });
+        const db = (open: unknown[]) => prisma.tradeTracker.findMany.mockImplementation(async (q: any) => (q.where.status === 'OPEN' ? open : [soldToday]));
+
+        db([]);
+        await service.reconcile('user_1', [sale], []);
+        expect(prisma.tradeTracker.create).not.toHaveBeenCalled();
+        // Only a holding that closed since midnight IST counts: a short of a stock sold on an earlier day is a real one.
+        const q = prisma.tradeTracker.findMany.mock.calls.map((c: any) => c[0].where).find((w: any) => w.status === 'CLOSED');
+        expect(q).toMatchObject({ userId: 'user_1', kind: 'HOLDING' });
+        const since = q.exitTime.gte as Date;
+        expect((since.getTime() + 19_800_000) % 86_400_000).toBe(0);
+        expect(Date.now() - since.getTime()).toBeLessThan(86_400_000);
+
+        db([short]);
+        expect((await service.reconcile('user_1', [sale], [])).closed).toBe(1);
+        expect(prisma.tradeTracker.updateMany.mock.calls[0][0]).toMatchObject({ where: { id: 'short' }, data: { status: 'CLOSED', pnl: 0 } });
+      });
+
       it('a cash short of a stock NOT held, an F&O short, and a cash BUY are still tracked as before', async () => {
         prisma.tradeTracker.findMany.mockResolvedValue([]);
         await service.reconcile('user_1', [

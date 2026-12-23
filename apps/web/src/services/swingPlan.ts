@@ -96,3 +96,40 @@ export interface SwingPlanRealTrade {
 export async function getSwingPlanRealTrades(): Promise<SwingPlanRealTrade[]> {
   return (await api.get<SwingPlanRealTrade[]>('/swing-plan/real')).data;
 }
+
+/** ANAND SWING: paper only. */
+export interface AnandSwingTrade {
+  id: string;
+  symbol: string;
+  buyDay: string;
+  buy: number;
+  price: number;
+  /** Trading days since the first buy, out of 180. */
+  days: number;
+  state: 'HOLDING' | 'WAITING' | 'PROFIT_LEFT_IN' | 'CLOSED';
+  stop: number | null;
+  buyBackAt: number | null;
+  boughtBack: boolean;
+  /** Booked profit still invested, in rupees. */
+  keptIn: number;
+  closedDay: string | null;
+  /** Rupees after charges. */
+  profit: number;
+}
+
+export interface AnandSwingPick {
+  symbol: string;
+  price: number;
+  result: 'BUY' | 'ALREADY_HOLDING' | 'SOLD_TODAY' | 'FULL' | 'KILL_SWITCH' | 'NO_SELLERS' | 'LOW_CAP';
+  macdRules: boolean;
+}
+
+export interface AnandSwingOverview {
+  on: boolean;
+  scans: { day: string; checked: number; unread: number; picks: AnandSwingPick[] }[];
+  trades: AnandSwingTrade[];
+}
+
+export async function getAnandSwing(): Promise<AnandSwingOverview> {
+  return (await api.get<AnandSwingOverview>('/swing-plan/anand')).data;
+}

@@ -4760,6 +4760,32 @@ model SwingPlanTrade {
   @@map("swing_plan_trades")
 }
 
+/// ANAND SWING paper trades (swing-plan/anand). `state` is the whole trade (anand-trade.ts AnandTrade).
+model AnandSwingTrade {
+  id        String   @id @default(cuid())
+  symbol    String
+  signalDay String   @map("signal_day") // YYYYMMDD
+  done      Boolean  @default(false)
+  state     Json
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@unique([symbol, signalDay])
+  @@index([done])
+  @@map("anand_swing_trades")
+}
+
+/// One row per completed 15:10 scan: every stock that passed and what was done. A day with a row is never scanned again.
+model AnandSwingScan {
+  day       String   @id // YYYYMMDD
+  checked   Int
+  unread    Int
+  picks     Json // [{ symbol, price, result, macdRules }]
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@map("anand_swing_scans")
+}
+
 /// Yearly net profit in crore, usable from 61 days after the year ends.
 model SwingPlanProfit {
   symbol     String

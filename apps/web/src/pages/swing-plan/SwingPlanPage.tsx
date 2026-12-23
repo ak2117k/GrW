@@ -2,6 +2,7 @@ import { type ReactNode, useState } from 'react';
 import clsx from 'clsx';
 import { useSwingPlan } from '../../hooks/useSwingPlan';
 import type { SwingPlanOverview, SwingPlanSignal, SwingPlanTrade } from '../../services/swingPlan';
+import { AnandSwing } from './AnandSwing';
 import { SwingPlanReal } from './SwingPlanReal';
 import { SwingPlanSettings } from './SwingPlanSettings';
 import { colour, day, name, rupees, signed, Table } from './swingPlanParts';
@@ -32,7 +33,7 @@ function Tile({ label, note, children }: { label: string; note?: string; childre
 
 const profit = (t: SwingPlanTrade) => <span className={clsx('font-semibold', colour(t.profit))}>{signed(t.profit)}</span>;
 
-type Tab = 'today' | 'open' | 'closed' | 'skipped' | 'real' | 'settings';
+type Tab = 'today' | 'open' | 'closed' | 'skipped' | 'real' | 'anand' | 'settings';
 
 export function SwingPlanView({ data, initialTab = 'today' }: { data: SwingPlanOverview; initialTab?: Tab }) {
   const [tab, setTab] = useState<Tab>(initialTab);
@@ -48,6 +49,7 @@ export function SwingPlanView({ data, initialTab = 'today' }: { data: SwingPlanO
     ['closed', `Closed trades (${closed.length})`],
     ['skipped', 'Skipped'],
     ['real', 'Real trades'],
+    ['anand', 'ANAND SWING'],
     ['settings', 'Settings'],
   ];
 
@@ -122,6 +124,7 @@ export function SwingPlanView({ data, initialTab = 'today' }: { data: SwingPlanO
         <Table heads={['Date', 'Stock', 'Close', 'Why']} empty="Nothing skipped yet." rows={data.skipped.map((s) => ({ key: s.id, cells: [day(s.day), name(s.symbol), rupees(s.close, 2), RESULTS[s.result]] }))} />
       )}
       {tab === 'real' && <SwingPlanReal />}
+      {tab === 'anand' && <AnandSwing />}
       {tab === 'settings' && <SwingPlanSettings />}
     </div>
   );

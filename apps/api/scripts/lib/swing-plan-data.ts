@@ -106,8 +106,8 @@ export function loadResearch(DATA: string) {
     const [m, y] = year.split(' ');
     return new Date(Date.UTC(+y, MONTHS.indexOf(m.toUpperCase()) + 1, 0) + 61 * 864e5).toISOString().slice(0, 10).replace(/-/g, '');
   };
-  /** The two latest profit years usable on `d`, oldest first: consolidated figures, or standalone when there are none. */
-  function profitYears(sym: string, d: string): [string, number][] {
+  /** The `keep` latest profit years usable on `d`, oldest first: consolidated figures, or standalone when there are none. */
+  function profitYears(sym: string, d: string, keep = 2): [string, number][] {
     let name: string | undefined = sym;
     for (let hop = 0; name && !profits[name] && hop < 4; hop++) name = oldName.get(name);
     const p = name ? profits[name] : undefined;
@@ -117,7 +117,7 @@ export function loadResearch(DATA: string) {
         .map((y) => [usableFrom(y[0]), y[1]] as [string, number])
         .filter(([on]) => on <= d)
         .sort();
-      if (usable.length) return usable.slice(-2);
+      if (usable.length) return usable.slice(-keep);
     }
     return [];
   }

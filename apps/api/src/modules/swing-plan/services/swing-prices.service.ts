@@ -3,7 +3,7 @@ import { AngelOneAdapterService } from '../../market-data/services/angel-one-ada
 import { UserFeedManager } from '../../market-data/services/user-feed-manager.service';
 
 /** `prevClose` and `volume` show whether `open` is really from today. */
-export interface SwingQuote { open: number; ltp: number; prevClose: number; volume: number }
+export interface SwingQuote { open: number; ltp: number; prevClose: number; volume: number; high?: number; low?: number }
 /** Angel One's limit for one quote call. */
 const MAX_PER_CALL = 50;
 
@@ -33,7 +33,7 @@ export class SwingPricesService {
         const quotes = await this.feeds.fetchQuotes(owner, part.map(([, token]) => ({ token, exchange: 'NSE' })));
         for (const [symbol, token] of part) {
           const q = quotes.get(token);
-          if (q && q.ltp > 0) out.set(symbol, { open: q.open ?? 0, ltp: q.ltp, prevClose: q.close ?? 0, volume: q.volume ?? 0 });
+          if (q && q.ltp > 0) out.set(symbol, { open: q.open ?? 0, ltp: q.ltp, prevClose: q.close ?? 0, volume: q.volume ?? 0, high: q.high, low: q.low });
         }
       }
     } catch (err) {

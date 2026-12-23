@@ -5,6 +5,9 @@ import { ExitAuthorityModule } from '../exit-authority/exit-authority.module';
 import { SWING_BUTTONS } from '../exit-authority/exit-authority.tokens';
 import { TelegramBotClient } from '../exit-authority/telegram/telegram-bot.client';
 import { SentinelExecutorModule } from '../sentinel-executor/sentinel-executor.module';
+import { AnandController } from './anand/anand.controller';
+import { AnandRepository } from './anand/anand.repository';
+import { AnandService } from './anand/anand.service';
 import { SwingPlanController } from './controllers/swing-plan.controller';
 import { LiveSettingsController } from './live/live-settings.controller';
 import { LiveSettingsService } from './live/live-settings.service';
@@ -28,7 +31,7 @@ import { SwingPricesService } from './services/swing-prices.service';
  */
 @Module({
   imports: [PrismaModule, MarketDataModule, ExitAuthorityModule, SentinelExecutorModule],
-  controllers: [SwingPlanController, LiveSettingsController],
+  controllers: [SwingPlanController, AnandController, LiveSettingsController],
   providers: [
     SwingPlanRepository,
     NseEodClient,
@@ -37,6 +40,8 @@ import { SwingPricesService } from './services/swing-prices.service';
     SwingPlanNightlyService,
     SwingPlanMorningService,
     SwingPlanKillService,
+    AnandRepository,
+    AnandService,
     SwingLiveRepository,
     LiveSettingsService,
     SwingBroker,

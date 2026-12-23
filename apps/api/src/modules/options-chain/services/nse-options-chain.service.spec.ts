@@ -126,6 +126,20 @@ describe('NseOptionsChainService (option-chain-v3)', () => {
     });
   });
 
+  it.each([
+    ['12-Oct-2026 15:30:00', '2026-10-12T10:00:00.000Z'],
+    ['garbage', null],
+    [undefined, null],
+  ])('gives NSE\'s own time of the data: %s', async (timestamp, want) => {
+    const v3 = NIFTY_V3 as { records: object };
+    routeFetch([
+      [/option-chain-contract-info/, () => jsonResponse(NIFTY_INFO)],
+      [/option-chain-v3\?/, () => jsonResponse({ ...v3, records: { ...v3.records, timestamp } })],
+    ]);
+    const res = await new NseOptionsChainService(makeConfig()).getChain('NIFTY', '2026-10-13');
+    expect(res!.at?.toISOString() ?? null).toBe(want);
+  });
+
   describe('expiry selection', () => {
     it('fetches the requested expiry when NSE lists it', async () => {
       const fetchMock = routeFetch([

@@ -1,9 +1,10 @@
 import { Injectable } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
+import type { OptionsChainEntry } from '@td/shared/types';
 import { istYmd } from '../../market-cues/fetchers/ist-dates';
 import { lookupHubLiveChain } from '../../market-hub/hub-live-chain';
-import type { HubChain } from '../../market-hub/chain/chain.types';
 import { istDayStart } from '../../signal-trader/domain/execution';
+import { NseOptionsChainService } from '../../options-chain/services/nse-options-chain.service';
 import { chainBlockValue, mcxChainSnapshot, mcxExpiryOrder, type McxChainInput } from '../../signal-trader/domain/mcx-chain';
 import { SignalTraderRepository } from '../../signal-trader/repositories/signal-trader.repository';
 
@@ -11,21 +12,25 @@ import { SignalTraderRepository } from '../../signal-trader/repositories/signal-
 const FRESH_MIN = 10;
 /** A held option is stored on its own; fewer strikes than this is not a chain. */
 const MIN_STRIKES = 5;
-const FETCH_MS = 5_000;
+/** The broker's and NSE's limit each. */
+const FETCH_MS = 4_000;
 
-type OiValue = { status: 'present'; from: 'stored' | 'fetched'; strikes: number } & ReturnType<typeof chainBlockValue>;
+type OiValue = { status: 'present'; from: 'stored' | 'fetched' | 'nse'; strikes: number } & ReturnType<typeof chainBlockValue>;
 export type SheetOi = OiValue | { status: 'none' | 'unavailable'; reason: string };
 
 /**
  * OI for the market sheet, NSE / BSE / MCX alike (2026-12-23). The signal judge reads mbm_chain_snapshots, which has no
  * SENSEX and few stocks, while the hub already stores SENSEX and its other chains in oi_snapshots: read those first, and
- * only when there is no recent one ask the hub for a chain from live quotes (not price history, so not throttled with it).
+ * only when there is no recent one ask the hub for a chain from live quotes (not price history, so not throttled with it),
+ * and last NSE's own chain (NSE stocks and indices only). `from` says which. NSE counts OI in lots and the broker in
+ * shares: only ratios and strikes are carried, never a raw OI figure.
  */
 @Injectable()
 export class SheetOiService {
   constructor(
     private readonly repo: SignalTraderRepository,
     private readonly moduleRef: ModuleRef,
+    private readonly nse: NseOptionsChainService,
   ) {}
 
   /** Never throws. `none` = the instrument has no options, so there is no OI to miss. */
@@ -45,24 +50,36 @@ export class SheetOiService {
         older ??= v;
       }
 
-      const live = await this.fetch(name, order[0]);
-      const fetched = live.chain && value(fromHub(live.chain, name, order[0], price), 'fetched', now);
-      return fetched ?? older ?? { status: 'unavailable', reason: `no OI stored today for ${name}; ${live.miss ?? 'the live chain has too few strikes'}` };
+      const hub = lookupHubLiveChain(this.moduleRef);
+      const live = await inTime(hub?.liveChain(name, order[0]));
+      const fetched = live && value(fromEntries(live.entries, live.at, name, order[0], live.spot ?? price), 'fetched', now);
+      if (fetched) return fetched;
+
+      const nse = await this.fromNse(name, order[0], price, now);
+      // Outside market hours NSE answers with the last session's chain, so its own time decides.
+      const best = nse && older ? (nse.ageMin < older.ageMin ? nse : older) : nse ?? older;
+      return best ?? { status: 'unavailable', reason: `no OI for ${name}: none stored today, and neither the broker nor NSE gave a usable chain in time` };
     } catch (err) {
       return { status: 'unavailable', reason: err instanceof Error ? err.message : String(err) };
     }
   }
 
-  private async fetch(name: string, expiry: string): Promise<{ chain: HubChain | null; miss?: string }> {
-    const hub = lookupHubLiveChain(this.moduleRef);
-    if (!hub) return { chain: null, miss: 'the market hub is not running' };
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const limit = new Promise<{ chain: null; miss: string }>((resolve) => {
-      timer = setTimeout(() => resolve({ chain: null, miss: `the live chain timed out after ${FETCH_MS} ms` }), FETCH_MS);
-    });
-    const read = hub.liveChain(name, expiry).then((chain) => ({ chain, ...(chain ? {} : { miss: 'the broker gave no live chain (or the market is closed)' }) }));
-    return Promise.race([read, limit]).finally(() => clearTimeout(timer));
+  private async fromNse(name: string, expiry: string, price: number | null, now: Date): Promise<OiValue | null> {
+    // SENSEX (BSE) and commodities (MCX) are not on NSE.
+    if ((await this.repo.nearestFuture(name, istDayStart(now)))?.exchange !== 'NFO') return null;
+    const r = await inTime(this.nse.getChain(name, expiry));
+    return r?.at ? value(fromEntries(r.chain, r.at.getTime(), name, expiry, r.spotPrice || price), 'nse', now) : null;
   }
+}
+
+/** The answer, or null when there is none within FETCH_MS. */
+async function inTime<T>(work: Promise<T | null> | undefined): Promise<T | null> {
+  if (!work) return null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), FETCH_MS);
+  });
+  return Promise.race([work, limit]).finally(() => clearTimeout(timer));
 }
 
 /** PCR, walls and max pain by the same calculator the judge's chain block uses. Null = not a usable chain. */
@@ -71,12 +88,12 @@ function value(input: McxChainInput, from: OiValue['from'], now: Date): OiValue 
   return r.ok && r.strikes >= MIN_STRIKES ? { status: 'present', from, strikes: r.strikes, ...chainBlockValue(r.row, now) } : null;
 }
 
-function fromHub(chain: HubChain, underlying: string, expiry: string, price: number | null): McxChainInput {
-  const legs = chain.entries.flatMap((e) =>
+function fromEntries(entries: readonly OptionsChainEntry[], at: number, underlying: string, expiry: string, price: number | null): McxChainInput {
+  const legs = entries.flatMap((e) =>
     (['CE', 'PE'] as const).flatMap((optionType) => {
       const d = optionType === 'CE' ? e.ceData : e.peData;
       return d ? [{ instrumentId: `${e.strikePrice}:${optionType}`, strike: e.strikePrice, optionType, oi: d.oi, oiChange: d.oiChange, volume: d.volume, ltp: d.ltp }] : [];
     }),
   );
-  return { underlying, expiry, capturedAt: new Date(chain.at), contracts: legs, rows: legs, futBar: chain.spot ?? price };
+  return { underlying, expiry, capturedAt: new Date(at), contracts: legs, rows: legs, futBar: price };
 }

@@ -162,7 +162,7 @@ export class NseOptionsChainService {
   async getChain(
     underlying: string,
     expiry?: string,
-  ): Promise<{ chain: OptionsChainEntry[]; spotPrice: number } | null> {
+  ): Promise<{ chain: OptionsChainEntry[]; spotPrice: number; at: Date | null } | null> {
     const symbol = underlying.toUpperCase();
     if (!SYMBOL_PATTERN.test(symbol)) {
       this.logger.debug(`NSE chain: ${symbol} is not an NSE symbol, skipping`);
@@ -206,7 +206,7 @@ export class NseOptionsChainService {
     this.logger.log(
       `NSE chain: ${chain.length} strikes for ${symbol} ${nseExpiry}, spot=${spotPrice}`,
     );
-    return { chain, spotPrice };
+    return { chain, spotPrice, at: this.fromNseTime(raw.records.timestamp) };
   }
 
   private mapLeg(leg?: NseV3Leg) {
@@ -291,6 +291,13 @@ export class NseOptionsChainService {
     }
     this.chainCache.set(key, { data, fetchedAt: Date.now() });
     return data;
+  }
+
+  /** NSE's own time of the data, "23-Dec-2026 15:30:00" (IST); null when absent or unparseable. */
+  private fromNseTime(label: string | undefined): Date | null {
+    const [day, time] = (label ?? '').split(' ');
+    const iso = this.fromNseExpiry(day);
+    return iso && /^\d{2}:\d{2}:\d{2}$/.test(time ?? '') ? new Date(`${iso}T${time}+05:30`) : null;
   }
 
   /**

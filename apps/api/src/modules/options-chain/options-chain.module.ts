@@ -18,6 +18,6 @@ import { OptionStrikeSelectorService } from './services/option-strike-selector.s
     // BROKER_ADAPTER_TOKEN is exported by MarketDataModule and available
     // via injection — no need to re-provide it here.
   ],
-  exports: [OptionsChainService, GreeksCalculatorService, OptionStrikeSelectorService],
+  exports: [OptionsChainService, NseOptionsChainService, GreeksCalculatorService, OptionStrikeSelectorService],
 })
 export class OptionsChainModule {}

@@ -7,7 +7,7 @@ const signal = { underlying: 'TCS', instrumentKind: 'CE', side: 'BUY', entryLow:
 function make(row: unknown = { data: gzipSync(JSON.stringify({ days })) }) {
   const prisma = {
     swingPlanSeries: { findUnique: jest.fn(async () => row) },
-    instrument: { findMany: jest.fn(async (_q: unknown): Promise<unknown[]> => []) },
+    instrument: { findFirst: jest.fn(async (): Promise<unknown> => null), findMany: jest.fn(async (_q: unknown): Promise<unknown[]> => []) },
     $queryRaw: jest.fn(async (): Promise<unknown[]> => []),
   };
   const oi = { read: jest.fn(async (..._a: unknown[]) => ({ status: 'present', pcr: 1.2 })) };
@@ -77,5 +77,33 @@ describe('MarketSheetService', () => {
     });
     t.prisma.$queryRaw.mockResolvedValueOnce(days.slice(0, 3).map((b) => ({ ...b, token: 'CRUDEOILM' }))).mockResolvedValueOnce([]).mockResolvedValueOnce(days.map((b) => ({ ...b, token: 'CRUDEOIL' })));
     expect(await t.svc.forSignal({ ...signal, underlying: 'CRUDEOILM' }, 100, T)).toMatchObject({ levels: { status: 'present', from: 'CRUDEOIL' } });
+  });
+
+  describe('today', () => {
+    // T is 10:30 IST: the 10:15 candle has closed, the 10:30 one has not.
+    const bars = [{ d: '20261223', t: '10:00', o: 99, h: 103, l: 97, c: 101 }, { d: '20261223', t: '10:15', o: 101, h: 104, l: 100, c: 102 }];
+
+    it('prepare() makes the page ready; the signal then reads nothing more for it', async () => {
+      const t = make();
+      t.prisma.instrument.findFirst.mockResolvedValue({ exchange: 'NSE', token: '11536' });
+      t.prisma.$queryRaw.mockResolvedValueOnce(bars);
+      await t.svc.prepare('TCS', T);
+      const reads = [t.find.mock.calls.length, t.prisma.$queryRaw.mock.calls.length];
+      expect(await t.svc.forSignal(signal, 100, new Date(T.getTime() + 5 * 60_000))).toMatchObject({ today: { status: 'present', lastCandle: '10:15', high: 104, low: 97, last: 102 } });
+      expect([t.find.mock.calls.length, t.prisma.$queryRaw.mock.calls.length]).toEqual(reads);
+    });
+
+    it('a page older than the next candle is read again', async () => {
+      const t = make();
+      t.prisma.instrument.findFirst.mockResolvedValue({ exchange: 'NSE', token: '11536' });
+      t.prisma.$queryRaw.mockResolvedValue(bars);
+      await t.svc.prepare('TCS', T);
+      await t.svc.forSignal(signal, 100, new Date(T.getTime() + 17 * 60_000));
+      expect(t.prisma.$queryRaw).toHaveBeenCalledTimes(2);
+    });
+
+    it('nothing recorded today → unavailable with the reason; levels still come', async () => {
+      expect(await make().svc.forSignal(signal, 100, T)).toMatchObject({ levels: { status: 'present' }, today: { status: 'unavailable', reason: expect.stringContaining('TCS') } });
+    });
   });
 });

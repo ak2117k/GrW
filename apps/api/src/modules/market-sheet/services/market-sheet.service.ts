@@ -4,6 +4,7 @@ import { promisify } from 'util';
 import { gunzip } from 'zlib';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { buildDaySheet, clueSheet, roomAt, type ClueInput, type ClueSheet, type DaySheet, type Room, type SheetBar } from '../domain/day-sheet';
+import { buildToday, type Bar15, type TodaySheet } from '../domain/today-sheet';
 import { stitchFutures } from '../domain/stitch-futures';
 import { analysisMinuteFilter } from '../../market-hub/candles/session-sql';
 import { INDEX_UNDERLYINGS } from '../../market-hub/underlying';
@@ -13,6 +14,9 @@ import { SheetOiService, type SheetOi } from './sheet-oi.service';
 const unzip = promisify(gunzip);
 const KEEP_MS = 60 * 60_000;
 const MAX_KEPT = 300;
+const CANDLE_MS = 15 * 60_000;
+/** Calendar days of 15-minute candles read for the trend. */
+const INTRADAY_DAYS = 8;
 const DAY_MS = 86_400_000;
 /** Recorded minutes are read this far back. */
 const LOOK_BACK_DAYS = 90;
@@ -24,9 +28,11 @@ const istYmd = (ms: number) => new Date(ms + 19_800_000).toISOString().slice(0, 
 type Levels =
   | ({ status: 'present'; /** The instrument the lines belong to (a mini may use its big contract). */ from: string; price: number; priceFrom: 'live' | 'last close' } & DaySheet & Room)
   | { status: 'unavailable'; reason: string };
+type Today = ({ status: 'present' } & TodaySheet) | { status: 'unavailable'; reason: string };
 export interface SignalSheet {
   mode: 'shadow';
   levels: Levels;
+  today: Today;
   oi: SheetOi;
   clues: ClueSheet;
 }
@@ -41,6 +47,9 @@ export interface SignalSheet {
 export class MarketSheetService {
   private readonly kept = new Map<string, { at: number; sheet: DaySheet; from: string }>();
 
+  /** Today's part per name, good until the next 15-minute candle closes. */
+  private readonly intraday = new Map<string, { slot: number; today: Today }>();
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly oi: SheetOiService,
@@ -49,8 +58,62 @@ export class MarketSheetService {
   /** Never throws: a failed read is an `unavailable` with its reason. Null = switched off. */
   async forSignal(s: ClueInput & { underlying: string; expiry?: string | null }, livePrice: number | null, now: Date): Promise<SignalSheet | null> {
     if (process.env.MARKET_SHEET !== 'shadow') return null;
-    const [levels, oi] = await Promise.all([this.levels(s.underlying, livePrice, now), this.oi.read(s.underlying, s.expiry ?? null, livePrice, now)]);
-    return { mode: 'shadow', levels, oi, clues: clueSheet(s) };
+    const page = this.levels(s.underlying, livePrice, now).then(async (levels) => ({ levels, today: await this.today(s.underlying, now) }));
+    const [{ levels, today }, oi] = await Promise.all([page, this.oi.read(s.underlying, s.expiry ?? null, livePrice, now)]);
+    return { mode: 'shadow', levels, today, oi, clues: clueSheet(s) };
+  }
+
+  /** Reads a name's page ahead of need. OI is not read here: the hub stores it every 3 minutes by itself. */
+  async prepare(underlying: string, now: Date): Promise<void> {
+    await this.levels(underlying, null, now);
+    await this.today(underlying, now);
+  }
+
+  private async today(underlying: string, now: Date): Promise<Today> {
+    const name = underlying.trim().toUpperCase();
+    const slot = Math.floor(now.getTime() / CANDLE_MS);
+    const hit = this.intraday.get(name);
+    if (hit?.slot === slot) return hit.today;
+    try {
+      let found: TodaySheet | null = null;
+      for (const n of [name, mcxProxyParent(name)]) {
+        const line = n && !found ? await this.priceLine(n, now) : null;
+        if (line) found = buildToday(await this.closed15m(line, now), istYmd(now.getTime()));
+      }
+      const today: Today = found ? { status: 'present', ...found } : { status: 'unavailable', reason: `the app has recorded no closed 15-minute candle of ${name} today` };
+      if (this.intraday.size >= MAX_KEPT) this.intraday.clear();
+      this.intraday.set(name, { slot, today });
+      return today;
+    } catch (err) {
+      return { status: 'unavailable', reason: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /** The recorded line of a name: the index, the commodity's nearest future, or the NSE share. */
+  private async priceLine(name: string, now: Date): Promise<{ exchange: string; token: string } | null> {
+    const index = INDEX_UNDERLYINGS[name];
+    if (index) return { exchange: index.exchange, token: index.token };
+    const select = { exchange: true, token: true } as const;
+    return (
+      (await this.prisma.instrument.findFirst({
+        where: { name, exchange: 'MCX', optionType: null, symbol: { endsWith: 'FUT' }, expiry: { gte: new Date(now.getTime() - DAY_MS) } },
+        orderBy: { expiry: 'asc' },
+        select,
+      })) ?? (await this.prisma.instrument.findFirst({ where: { exchange: 'NSE', symbol: `${name}-EQ` }, select }))
+    );
+  }
+
+  /** Closed 15-minute candles from the recorded session minutes, oldest first. */
+  private closed15m(line: { exchange: string; token: string }, now: Date): Promise<Bar15[]> {
+    const until = new Date(Math.floor(now.getTime() / CANDLE_MS) * CANDLE_MS);
+    return this.prisma.$queryRaw<Bar15[]>`
+      SELECT to_char(b AT TIME ZONE 'Asia/Kolkata', 'YYYYMMDD') AS d, to_char(b AT TIME ZONE 'Asia/Kolkata', 'HH24:MI') AS t, o, h, l, c FROM (
+        SELECT date_bin('15 minutes', ts, '2000-01-01T00:00:00Z'::timestamptz) AS b, (array_agg(open ORDER BY ts))[1]::float8 AS o,
+               max(high)::float8 AS h, min(low)::float8 AS l, (array_agg(close ORDER BY ts DESC))[1]::float8 AS c
+        FROM "candles_1m"
+        WHERE exchange = ${line.exchange} AND token = ${line.token} AND ts >= ${new Date(until.getTime() - INTRADAY_DAYS * DAY_MS)} AND ts < ${until}${analysisMinuteFilter(line.exchange)}
+        GROUP BY b
+      ) x ORDER BY b`;
   }
 
   private async levels(underlying: string, livePrice: number | null, now: Date): Promise<Levels> {

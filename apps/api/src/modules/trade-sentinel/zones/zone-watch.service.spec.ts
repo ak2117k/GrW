@@ -237,7 +237,7 @@ describe('ZoneWatchService', () => {
       const stored = session('12-04', 1608).map(asRow); // Friday is already stored
       const findMany = jest.fn(async () => stored);
       const createMany = jest.fn(async (q: { data: unknown[] }) => ({ count: q.data.length }));
-      const prisma = { candle: { findMany, createMany }, instrument: { findFirst: async () => ({ id: 'inst881' }) }, $queryRaw: async () => [], optionChainSnapshot: { findMany: async () => [] } };
+      const prisma = { candle: { findMany, createMany }, instrument: { findMany: async () => [{ id: 'inst881', exchange: 'NSE', token: '881' }] }, $queryRaw: async () => [], optionChainSnapshot: { findMany: async () => [] } };
       const charts = { fifteen: async () => ({ exchange: 'NSE', token: '881', bars: session('12-07', 1412).slice(0, 2) }) };
       const calls: string[] = [];
       const feeds = { fetchCandleWindow: jest.fn(async (_u: string, _r: unknown, interval: string, from: Date) => {
@@ -262,7 +262,7 @@ describe('ZoneWatchService', () => {
 
     it('a throttled day is skipped and the other days are still fetched and saved', async () => {
       const createMany = jest.fn(async (q: { data: unknown[] }) => ({ count: q.data.length }));
-      const prisma = { candle: { findMany: async () => [], createMany }, instrument: { findFirst: async () => ({ id: 'i' }) }, $queryRaw: async () => [], optionChainSnapshot: { findMany: async () => [] } };
+      const prisma = { candle: { findMany: async () => [], createMany }, instrument: { findMany: async () => [{ id: 'i', exchange: 'NSE', token: '881' }] }, $queryRaw: async () => [], optionChainSnapshot: { findMany: async () => [] } };
       let n = 0;
       const feeds = { fetchCandleWindow: jest.fn(async (_u: string, _r: unknown, _i: string, from: Date) => {
         if (n++ === 0) throw new Error('throttled: data:null');

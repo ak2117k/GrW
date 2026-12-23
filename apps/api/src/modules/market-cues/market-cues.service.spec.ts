@@ -371,11 +371,14 @@ describe('boot warm-up', () => {
   ];
 
   it('with the flag on: runs after init, in the background, once per enabled source', async () => {
+    // Boot reads the clock itself; the fixtures are from 9 Oct 2026, so pin the date (timers stay real).
+    jest.useFakeTimers({ now: ist('2026-10-09T09:10:00'), doNotFake: ['setImmediate', 'clearImmediate', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'nextTick', 'queueMicrotask', 'performance', 'hrtime'] });
     const { svc, calls } = make({ MARKET_CUES_FII_OI: 'false' }, ROUTES);
     svc.onApplicationBootstrap();
     expect(calls).toHaveLength(0); // nothing on the boot path itself
     await svc.warmUpDone;
     const snap = svc.snapshot();
+    jest.useRealTimers();
     expect(snap.us.nasdaq.values?.last).toBe(27366.17);
     expect(snap.fiiDii.values?.fii.net).toBe(-3568.9);
     expect(snap.gift.values?.gift.price).toBe(22575.5);

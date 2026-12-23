@@ -1,5 +1,6 @@
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
+import { contractByToken } from '../../../common/instruments/contract-by-token';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { sendOpsAlert } from '../../../common/utils/ops-alert';
 import { exposureOf } from '../../exit-discipline/exposure';
@@ -415,7 +416,7 @@ export class ZoneWatchService {
 
   /** The newest BACKFILL_DAYS weekdays not already stored, one broker call each (stocks only answer sub-hour bars per session). */
   private async backfill(key: string, exchange: string, token: string, userId: string, now: Date): Promise<void> {
-    const inst = await this.prisma.instrument.findFirst({ where: { token, exchange }, select: { id: true } });
+    const inst = await contractByToken(this.prisma, exchange, token, { at: now });
     if (!inst) return;
     const ist = (ms: number) => new Date(ms + 19_800_000).toISOString().slice(0, 10);
     const rows = await this.prisma.candle.findMany({

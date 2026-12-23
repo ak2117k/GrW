@@ -1,0 +1,22 @@
+# Checked 2026-12-24: test values, placeholders and public hostnames; none matches a value in use.
+# One line per finding (commit:file:rule:line), so any NEW secret still fails the check.
+179aa945eff1c65b140895011149bc732b30be70:.env.production.example:generic-api-key:30
+1c0346110c1ab33e2fe7ad5c01ee8aa14b4316e6:docs/superpowers/plans/2026-07-26-per-user-realtime-market-feed.md:generic-api-key:43
+213abcf4bf26aa48484ba6dd7a0870dfbb91b314:apps/api/src/modules/auto-execution/services/auto-execution.service.spec.ts:generic-api-key:17
+3d2a86a3451af6de0dfec2579752b81c3df67d59:.github/workflows/ops-fix-merge.yml:generic-api-key:248
+3d2a86a3451af6de0dfec2579752b81c3df67d59:.github/workflows/ops-fix-merge.yml:generic-api-key:34
+3d2a86a3451af6de0dfec2579752b81c3df67d59:.github/workflows/ops-fix-merge.yml:generic-api-key:70
+3d2a86a3451af6de0dfec2579752b81c3df67d59:.github/workflows/ops-fix.yml:generic-api-key:203
+3d2a86a3451af6de0dfec2579752b81c3df67d59:.github/workflows/ops-fix.yml:generic-api-key:35
+3d2a86a3451af6de0dfec2579752b81c3df67d59:.github/workflows/ops-fix.yml:generic-api-key:76
+68c8957880f012719deafed331ee7d5a953cf8dc:apps/api/src/modules/chartink/controllers/__tests__/chartink-webhook.controller.spec.ts:generic-api-key:10
+68c8957880f012719deafed331ee7d5a953cf8dc:docs/superpowers/plans/2026-05-06-chartink-webhook-integration.md:generic-api-key:575
+7ea01f3eda49be2f96eb9ed3fc1619de48c6984f:apps/api/test/tda015/razorpay-provider.spec.ts:generic-api-key:17
+7ee735c58200c36f4ec0f6d928a711b13178fc90:apps/api/src/modules/telegram-reader/__tests__/telegram-session.store.spec.ts:generic-api-key:39
+7ee735c58200c36f4ec0f6d928a711b13178fc90:apps/web/src/pages/settings/telegram-connect.spec.ts:generic-api-key:14
+89695fd1d69534894818ef840150cb29c8507013:apps/api/src/common/filters/http-exception.filter.spec.ts:generic-api-key:16
+89695fd1d69534894818ef840150cb29c8507013:apps/api/src/common/interceptors/logging.interceptor.spec.ts:generic-api-key:12
+89695fd1d69534894818ef840150cb29c8507013:apps/api/src/common/utils/redact-secret-path.spec.ts:generic-api-key:68
+89695fd1d69534894818ef840150cb29c8507013:apps/api/src/modules/signal-generator/controllers/ml-trigger.controller.spec.ts:generic-api-key:18
+b2b35a3ee7b433758a4f066aef38e6cfa0e9a75f:apps/api/src/modules/sentinel-executor/domain/exit-failure-alert.spec.ts:jwt:51
+c4dc288a5deb433becdbe3173e8b532c2ed9b5e3:apps/api/src/common/utils/redact-secret-path.spec.ts:generic-api-key:102

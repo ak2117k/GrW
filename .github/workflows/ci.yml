@@ -1,0 +1,107 @@
+# The checks every commit must pass before it can reach production.
+#
+# api-image.yml calls this file and builds the image only when every job here is green. The production
+# host deploys only a published image (scripts/deploy/deploy.sh), so a red check = no deploy, whoever
+# or whatever pushed to main. It also runs on pull requests, with a read-only token and no secrets.
+#
+# Actions are pinned to a commit: a moved tag must not be able to change what runs here.
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_call: {}
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+env:
+  TZ: Asia/Kolkata # the tests are written and run on IST machines
+
+jobs:
+  secrets:
+    name: No secrets in git
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan the whole history (gitleaks, checksum verified)
+        env:
+          VERSION: 8.30.1
+          SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/gitleaks.tgz" "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_linux_x64.tar.gz"
+          echo "${SHA256}  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
+          # --redact: this log is public. A false alarm goes in .gitleaksignore, by fingerprint.
+          "$RUNNER_TEMP/gitleaks" git --redact --no-banner --verbose .
+
+  api-tests:
+    name: API tests (${{ matrix.shard }}/6)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - run: npx jest --silent --shard=${{ matrix.shard }}/6
+        working-directory: apps/api
+
+  api-types:
+    name: API type check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      # The image is built with SWC, which does not check types. Fails on NEW errors only.
+      - run: node scripts/ci/typecheck-ratchet.mjs
+
+  web:
+    name: Web build and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - run: pnpm --filter @td/web build
+      - run: pnpm --filter @td/web test
+
+  scripts:
+    name: Deploy and ops scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - run: node --test "scripts/ops-fix/__tests__/*.test.mjs" "scripts/ci/__tests__/*.test.mjs"
+      - run: bash scripts/deploy/deploy.test.sh
+
+  dependencies:
+    # A report, not a gate: a newly published advisory must not be able to hold back an urgent fix.
+    name: Known vulnerabilities (warning only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - run: pnpm audit --prod --audit-level=critical || echo "::warning::critical known vulnerabilities in the dependencies, see this log"

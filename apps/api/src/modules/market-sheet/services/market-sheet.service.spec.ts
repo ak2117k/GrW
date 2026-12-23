@@ -5,8 +5,12 @@ const days = Array.from({ length: 60 }, (_, i) => ({ d: String(20260100 + i), h:
 const signal = { underlying: 'TCS', instrumentKind: 'CE', side: 'BUY', entryLow: 40, entryHigh: 40, sl: 30, targets: [60] };
 
 function make(row: unknown = { data: gzipSync(JSON.stringify({ days })) }) {
-  const prisma = { swingPlanSeries: { findUnique: jest.fn(async () => row) } };
-  return { svc: new MarketSheetService(prisma as never), find: prisma.swingPlanSeries.findUnique };
+  const prisma = {
+    swingPlanSeries: { findUnique: jest.fn(async () => row) },
+    instrument: { findMany: jest.fn(async (_q: unknown): Promise<unknown[]> => []) },
+    $queryRaw: jest.fn(async (): Promise<unknown[]> => []),
+  };
+  return { svc: new MarketSheetService(prisma as never), find: prisma.swingPlanSeries.findUnique, prisma };
 }
 const T = new Date('2026-12-23T05:00:00Z');
 
@@ -49,5 +53,22 @@ describe('MarketSheetService', () => {
     await u.svc.forSignal(signal, 100, T);
     await u.svc.forSignal(signal, 100, T);
     expect(u.find).toHaveBeenCalledTimes(2);
+  });
+
+  it('an index is read from the recorded minute prices, never as a stock', async () => {
+    const t = make(null);
+    t.prisma.$queryRaw.mockResolvedValue(days.map((b) => ({ ...b, token: '99926000' })));
+    expect(await t.svc.forSignal({ ...signal, underlying: 'NIFTY' }, 100, T)).toMatchObject({ levels: { status: 'present', support: 98 } });
+    expect(t.find).not.toHaveBeenCalled();
+  });
+
+  it('a commodity uses its futures; a mini with too little history uses the big contract', async () => {
+    const t = make(null);
+    t.prisma.instrument.findMany.mockImplementation(async (q: unknown) => {
+      const name = (q as { where: { name: string } }).where.name;
+      return name === 'TCS' ? [] : [{ token: name, expiry: new Date('2027-01-19T00:00:00Z') }];
+    });
+    t.prisma.$queryRaw.mockResolvedValueOnce(days.slice(0, 3).map((b) => ({ ...b, token: 'CRUDEOILM' }))).mockResolvedValueOnce([]).mockResolvedValueOnce(days.map((b) => ({ ...b, token: 'CRUDEOIL' })));
+    expect(await t.svc.forSignal({ ...signal, underlying: 'CRUDEOILM' }, 100, T)).toMatchObject({ levels: { status: 'present', from: 'CRUDEOIL' } });
   });
 });

@@ -245,7 +245,7 @@ describe('PaperTradeService.simulateOrder — position netting', () => {
     expect(positions).toHaveLength(1);
     expect(positions[0].side).toBe('SELL');
     expect(positions[0].quantity).toBe(1000);
-    expect(positions[0].averagePrice).toBeCloseTo(102, 1);
+    expect(Math.abs(positions[0].averagePrice - 102)).toBeLessThanOrEqual(102 * 0.0005 + 1e-9); // the largest simulated slippage
   });
 
   it('account equity tracks correctly through the full partial-exit + trailing-stop flow', async () => {

@@ -7,6 +7,8 @@ import {
   failoverChainFrom,
   failoverTransport,
   NO_AI_HEALTH,
+  oneCliAtATime,
+  RouteBusyError,
 } from './failover-transport';
 import type { ClaudeCliTransport } from '../providers/claude-cli.provider';
 import type { MessagesTransport, TransportMessage, TransportRequest } from '../transport.types';
@@ -257,5 +259,53 @@ describe('aiFailoverOn', () => {
     expect(aiFailoverOn({ AI_FAILOVER: ' OFF ', TRADE_AGENT_AUTHORITY: 'live' })).toBe(false);
     expect(aiFailoverOn({ AI_FAILOVER: 'junk', TRADE_AGENT_AUTHORITY: 'live' })).toBe(true);
     expect(aiFailoverOn({ AI_FAILOVER: 'junk' })).toBe(false);
+  });
+});
+
+describe('oneCliAtATime', () => {
+  const req = (name: string) => ({ ...REQ, output_config: { effort: 'low' }, system: [{ type: 'text', text: name }] }) as unknown as TransportRequest;
+  /** Calls stay open until released. */
+  function slow() {
+    const started: string[] = [];
+    const open: Array<() => void> = [];
+    const seen: TransportRequest[] = [];
+    const transport = { messages: { create: (r: TransportRequest) => new Promise<TransportMessage>((res, rej) => {
+      seen.push(r);
+      const name = (r.system as { text: string }[])[0].text;
+      started.push(name);
+      open.push(() => (name.startsWith('bad') ? rej(new Error('x')) : res(reply(name))));
+    }) } } as unknown as MessagesTransport;
+    return { transport, started, seen, next: async () => { open.shift()!(); await new Promise((r) => setTimeout(r, 5)); } };
+  }
+  const settle = () => new Promise((r) => setTimeout(r, 5));
+
+  it('runs one at a time, the judge before waiting readers, and goes on after an error', async () => {
+    const s = slow();
+    const reader = oneCliAtATime(s.transport, 'reader');
+    const judge = oneCliAtATime(s.transport, 'judge');
+    const calls = [reader.messages.create(req('bad1')), reader.messages.create(req('r2')), reader.messages.create(req('r3')), judge.messages.create(req('j1')), judge.messages.create(req('j2'))].map((p) => p.catch(() => null));
+    await settle();
+    expect(s.started).toEqual(['bad1']);
+    for (let i = 0; i < 5; i++) await s.next();
+    await Promise.all(calls);
+    expect(s.started).toEqual(['bad1', 'j1', 'j2', 'r2', 'r3']);
+    expect(s.seen[0]).toMatchObject({ model: 'claude-opus-5-5', cli: { effort: 'low' } });
+  });
+
+  it('a call that waited too long never starts, and does not mark the route as broken', async () => {
+    const s = slow();
+    const first = oneCliAtATime(s.transport, 'judge').messages.create(req('long'));
+    await settle();
+    const t = failoverTransport([{ name: 'cli', transport: oneCliAtATime(s.transport, 'reader', 10) }], { failuresToSkip: 1 });
+    await expect(t.messages.create(req('late'))).rejects.toThrow('no free turn');
+    expect(t.health().cli.failures).toBe(0);
+    await s.next();
+    await first;
+    const after = t.messages.create(req('after'));
+    await settle();
+    await s.next();
+    await after;
+    expect(s.started).toEqual(['long', 'after']);
+    expect(new RouteBusyError('x')).toBeInstanceOf(Error);
   });
 });

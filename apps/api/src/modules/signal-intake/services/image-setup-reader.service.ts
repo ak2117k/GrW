@@ -3,7 +3,8 @@ import { Inject, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { runInSharedSlot, type SharedSlotRunner } from '../../ai-assist/assist-slot';
 import { AiCallRepository } from '../../ai-gateway/audit/ai-call.repository';
-import { aiCallsRecordingOn, directRecordedTransport } from '../../ai-gateway/audit/recorded-transport';
+import { directOrFailoverTransport, failoverEnv } from '../../ai-gateway/audit/failover-transport';
+import { aiCallsRecordingOn } from '../../ai-gateway/audit/recorded-transport';
 import { ClaudeCliTransport } from '../../ai-gateway/providers/claude-cli.provider';
 import type { MessagesTransport, TransportImage, TransportRequest } from '../../ai-gateway/transport.types';
 import { judgeTransportFrom } from '../../trade-sentinel/services/llm-transport';
@@ -108,13 +109,16 @@ export class ImageSetupVisionReader implements ImageSetupReader {
   }
 
   private transportOf(): MessagesTransport {
-    this.transport ??= directRecordedTransport({
+    this.transport ??= directOrFailoverTransport({
       judge: judgeTransportFrom(this.config.get<string>('SENTINEL_JUDGE')),
       cli: this.cli,
       apiKey: this.config.get<string>('ANTHROPIC_API_KEY'),
       record: aiCallsRecordingOn(this.config.get<string>('AI_CALLS_RECORD')),
       audit: this.calls,
       jobOf: () => IMAGE_SETUP_JOB,
+      env: failoverEnv(this.config),
+      caller: IMAGE_SETUP_JOB,
+      cliTurn: 'reader',
     });
     return this.transport;
   }

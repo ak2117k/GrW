@@ -3,7 +3,8 @@ import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../../common/prisma/prisma.service';
 import { ClaudeCliTransport } from '../../ai-gateway/providers/claude-cli.provider';
 import { AiCallRepository } from '../../ai-gateway/audit/ai-call.repository';
-import { aiCallsRecordingOn, directRecordedTransport } from '../../ai-gateway/audit/recorded-transport';
+import { directOrFailoverTransport, failoverEnv } from '../../ai-gateway/audit/failover-transport';
+import { aiCallsRecordingOn } from '../../ai-gateway/audit/recorded-transport';
 import { withAiCallContext } from '../../ai-gateway/audit/ai-call-context';
 import type { MessagesTransport, TransportRequest } from '../../ai-gateway/transport.types';
 import { runInSharedSlot, type SharedSlotRunner } from '../../ai-assist/assist-slot';
@@ -180,13 +181,16 @@ export class EntryJudgeService {
     if (this.injected) return this.injected;
     if (!this.transport) {
       if (!this.cli || !this.calls) throw new Error('the AI gateway is not wired into this module');
-      this.transport = directRecordedTransport({
+      this.transport = directOrFailoverTransport({
         judge: judgeTransportFrom(this.config.get<string>('SENTINEL_JUDGE')),
         cli: this.cli,
         apiKey: this.config.get<string>('ANTHROPIC_API_KEY'),
         record: aiCallsRecordingOn(this.config.get<string>('AI_CALLS_RECORD')),
         audit: this.calls,
         jobOf: () => ENTRY_JUDGE_JOB,
+        env: failoverEnv(this.config),
+        caller: ENTRY_JUDGE_JOB,
+        cliTurn: 'judge',
       });
     }
     return this.transport;

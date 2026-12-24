@@ -1,5 +1,5 @@
 import { Logger } from '@nestjs/common';
-import type { JudgeTransportName } from '../../trade-sentinel/services/llm-transport';
+import { vertexModelId, type JudgeTransportName } from '../../trade-sentinel/services/llm-transport';
 import { parseAuthorityMode } from '../../exit-authority/exit-authority.config';
 import type { MessagesTransport, TransportMessage, TransportRequest } from '../transport.types';
 import { directRecordedTransport } from './recorded-transport';
@@ -40,6 +40,55 @@ export class AllRoutesFailedError extends Error {
     this.name = 'AllRoutesFailedError';
   }
 }
+
+/** The call waited too long for its turn and never started. */
+export class RouteBusyError extends Error {}
+
+/**
+ * ONE `claude` CLI process at a time for the signal and message jobs (2026-12-25, when Vertex was blocked). Each process
+ * takes about 210 MB and the server has under 500 MB free, so their usual concurrency would endanger the live app. The
+ * judges go before the readers; a call that waits too long never starts. The exits do not use this queue.
+ */
+const CLI_WAIT_MS = { judge: 60_000, reader: 20_000 } as const;
+export type CliTurn = keyof typeof CLI_WAIT_MS;
+let cliBusy = false;
+const cliQueue: Array<{ turn: CliTurn; go: () => void }> = [];
+export function oneCliAtATime(inner: MessagesTransport, turn: CliTurn, waitMs: number = CLI_WAIT_MS[turn]): MessagesTransport {
+  const myTurn = () =>
+    new Promise<void>((resolve, reject) => {
+      if (!cliBusy) {
+        cliBusy = true;
+        return resolve();
+      }
+      const timer = setTimeout(() => {
+        cliQueue.splice(cliQueue.indexOf(me), 1);
+        reject(new RouteBusyError(`no free turn on the Claude login within ${waitMs / 1000} s`));
+      }, waitMs);
+      const me = { turn, go: () => { clearTimeout(timer); resolve(); } };
+      const at = turn === 'judge' ? cliQueue.findIndex((q) => q.turn === 'reader') : -1;
+      cliQueue.splice(at < 0 ? cliQueue.length : at, 0, me);
+    });
+  return {
+    messages: {
+      create: async (params) => {
+        await myTurn();
+        try {
+          // The CLI ignores output_config.effort and would think at its own default. It also takes the model name as it
+          // is, where Vertex serves the 5.5 release of it: without this the judge changes with the route.
+          return await inner.messages.create({ ...params, model: vertexModelId(params.model), cli: { effort: params.output_config.effort, ...params.cli } } as TransportRequest);
+        } finally {
+          const next = cliQueue.shift();
+          if (next) next.go();
+          else cliBusy = false;
+        }
+      },
+    },
+  };
+}
+
+/** The settings `directOrFailoverTransport` reads. */
+export const failoverEnv = (config: { get<T>(key: string): T | undefined }): Record<string, string | undefined> =>
+  Object.fromEntries(['AI_FAILOVER', 'AI_FAILOVER_CHAIN', 'TRADE_AGENT_AUTHORITY', 'ANTHROPIC_API_KEY'].map((k) => [k, config.get<string>(k)]));
 
 export const DEFAULT_FAILURES_TO_SKIP = 3;
 export const DEFAULT_SKIP_MS = 180_000;
@@ -88,6 +137,7 @@ export function failoverTransport(
       } catch (err) {
         const msg = messageOf(err);
         errors.push(`${name}: ${msg}`);
+        if (err instanceof RouteBusyError) continue; // a full queue says nothing about the route's health
         h.failures += 1;
         // Kept (not reset) when the skip starts, so one more failure after the window re-skips at once.
         if (h.failures >= failuresToSkip) h.skipUntil = clock() + skipMs;
@@ -152,15 +202,20 @@ export function directOrFailoverTransport(
   opts: Parameters<typeof directRecordedTransport>[0] & {
     env: Record<string, string | undefined>;
     caller: string;
+    /** Set for the signal and message jobs: they share one CLI process (see {@link oneCliAtATime}). */
+    cliTurn?: CliTurn;
   },
 ): MessagesTransport {
-  const { env, caller, ...direct } = opts;
+  const { env, caller, cliTurn, ...direct } = opts;
   if (!aiFailoverOn(env)) return directRecordedTransport(direct);
   const chain = failoverChainFrom(env);
   const logger = new Logger('AiFailover');
   logger.log(`${caller}: AI failover on, routes ${chain.join(' → ')}`);
   return failoverTransport(
-    chain.map((name) => ({ name, transport: directRecordedTransport({ ...direct, judge: name }) })),
+    chain.map((name) => {
+      const transport = directRecordedTransport({ ...direct, judge: name });
+      return { name, transport: name === 'cli' && cliTurn ? oneCliAtATime(transport, cliTurn) : transport };
+    }),
     { onAllFailed: (errors) => logger.error(`${caller}: every AI route failed — ${errors.join(' | ')}`) },
   );
 }

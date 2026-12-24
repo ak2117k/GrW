@@ -1,6 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { aiCallsRecordingOn, directRecordedTransport } from '../../ai-gateway/audit/recorded-transport';
+import { directOrFailoverTransport, failoverEnv } from '../../ai-gateway/audit/failover-transport';
+import { aiCallsRecordingOn } from '../../ai-gateway/audit/recorded-transport';
 import { AiCallRepository } from '../../ai-gateway/audit/ai-call.repository';
 import { ClaudeCliTransport } from '../../ai-gateway/providers/claude-cli.provider';
 import type { MessagesTransport, TransportRequest } from '../../ai-gateway/transport.types';
@@ -111,13 +112,16 @@ export class MessageReaderLlm {
   }
 
   private recorded(): MessagesTransport {
-    return directRecordedTransport({
+    return directOrFailoverTransport({
       judge: judgeTransportFrom(this.config.get<string>('SENTINEL_JUDGE')),
       cli: this.cli,
       apiKey: this.config.get<string>('ANTHROPIC_API_KEY'),
       record: aiCallsRecordingOn(this.config.get<string>('AI_CALLS_RECORD')),
       audit: this.calls,
       jobOf: () => READER_JOB,
+      env: failoverEnv(this.config),
+      caller: READER_JOB,
+      cliTurn: 'reader',
     });
   }
 }

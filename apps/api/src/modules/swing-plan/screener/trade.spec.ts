@@ -1,11 +1,11 @@
-import { type AnandTrade, type Bar, closeAll, finished, MAX_DAYS, onSignal, openTrade, profit, restateTrade, step } from './anand-trade';
+import { type SwingTrade, type Bar, closeAll, type ExitRule, finished, onSignal, openTrade, OWNER_RULE, profit, restateTrade, step } from './trade';
 
 let n = 0;
 const day = () => `d${String(++n).padStart(4, '0')}`;
 const bar = (o: number, h: number, l: number, c: number, more: Partial<Bar> = {}): Bar => ({ d: day(), o, h, l, c, eod: true, ...more });
 const at = (p: number) => bar(p, p, p, p);
-const start = () => openTrade('ABC', day(), 100);
-const run = (t: AnandTrade, ...bars: Bar[]) => bars.flatMap((b) => step(t, b)).map((e) => e.type);
+const start = () => openTrade('ABC', day(), 100, OWNER_RULE);
+const run = (t: SwingTrade, ...bars: Bar[]) => bars.flatMap((b) => step(t, b)).map((e) => e.type);
 /** Touched +10%, fell back, Rs 1 lakh out. */
 const booked = () => {
   const t = start();
@@ -82,11 +82,11 @@ describe('winning side', () => {
   });
   it('ends on day 180, both the lakh and the profit left in', () => {
     const t = start();
-    for (let i = 0; i < MAX_DAYS; i++) run(t, at(105));
-    expect(t.legs[0].why).toBe('DAY_180');
+    for (let i = 0; i < OWNER_RULE.maxDays; i++) run(t, at(105));
+    expect(t.legs[0].why).toBe('TIME');
     const k = booked();
-    while (k.days < MAX_DAYS) run(k, at(105));
-    expect(k.kept?.why).toBe('DAY_180');
+    while (k.days < OWNER_RULE.maxDays) run(k, at(105));
+    expect(k.kept?.why).toBe('TIME');
     expect(finished(k)).toBe(true);
   });
 });
@@ -136,5 +136,30 @@ describe('splits, kill switch and new signals', () => {
     expect(onSignal([w], 'ABC', w.lastDay, 0, 20).verdict).toBe('SOLD_TODAY');
     expect(onSignal([w], 'ABC', 'new', 0, 20)).toEqual({ verdict: 'BUY', endWait: [w] });
     expect(onSignal([], 'NEW', 'new', 20, 20).verdict).toBe('FULL');
+  });
+});
+
+describe('a plain rule without a buy-back', () => {
+  const rule = (more: Partial<ExitRule> = {}): ExitRule => ({ stop: 0.1, target: 0.3, maxDays: 5, lock: null, trail: null, buyBack: null, ...more });
+  const plain = (more: Partial<ExitRule> = {}) => openTrade('ABC', day(), 100, rule(more));
+  it('sells everything at the stop, the target or the last day', () => {
+    for (const [bars, why, gain] of [[[at(89)], 'STOP', -11_300], [[at(110), at(131)], 'TARGET', 30_700], [[1, 2, 3, 4, 5].map(() => at(105)), 'TIME', 4_700]] as [Bar[], string, number][]) {
+      const t = plain();
+      run(t, ...bars);
+      expect(t.legs[0].why).toBe(why);
+      expect(profit(t)).toBeCloseTo(gain);
+      expect(finished(t)).toBe(true);
+    }
+  });
+  it('a lock sells at the lock and never buys back', () => {
+    const t = plain({ lock: { at: 0.1, to: 0.02 }, target: null });
+    run(t, bar(100, 111, 100, 111), at(101), at(140));
+    expect(t).toMatchObject({ phase: 'DONE', kept: null });
+    expect(t.legs[0].sell).toBe(101);
+  });
+  it('has no target when it is left out', () => {
+    const t = plain({ target: null });
+    run(t, at(900));
+    expect(t.phase).toBe('HOLD');
   });
 });

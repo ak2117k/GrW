@@ -97,7 +97,7 @@ class PrismaStore implements SwingStore {
     await this.db.swingPlanSeries.update(move);
     await this.db.swingPlanSignal.updateMany(move);
     await this.db.swingPlanTrade.updateMany(move);
-    await this.db.anandSwingTrade.updateMany(move);
+    await this.db.screenerTrade.updateMany(move);
     if (!(await this.db.swingPlanProfit.count({ where: { symbol: to } }))) await this.db.swingPlanProfit.updateMany(move);
   }
 

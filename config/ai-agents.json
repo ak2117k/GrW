@@ -27,5 +27,6 @@
   "assist.news":          { "agent": "background", "concurrency": 2, "timeoutMs": 240000, "model": null, "effort": null, "maxTokens": null },
   "strategy.review":      { "agent": "background", "concurrency": 2, "timeoutMs": 240000, "model": null, "effort": null, "maxTokens": null },
   "strategy.suggest":     { "agent": "background", "concurrency": 2, "timeoutMs": 240000, "model": null, "effort": null, "maxTokens": null },
+  "screener.advise":      { "agent": "in-process", "concurrency": 2, "timeoutMs": 240000, "model": null, "effort": null, "maxTokens": null },
   "backtest.*":           { "agent": "background", "concurrency": 2, "timeoutMs": 200000, "model": null, "effort": null, "maxTokens": null }
 }

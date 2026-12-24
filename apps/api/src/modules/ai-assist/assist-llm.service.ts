@@ -5,13 +5,13 @@ import { AiCallRepository } from '../ai-gateway/audit/ai-call.repository';
 import { aiCallsRecordingOn, directRecordedTransport } from '../ai-gateway/audit/recorded-transport';
 import { withAiCallContext } from '../ai-gateway/audit/ai-call-context';
 import type { MessagesTransport, TransportMessage, TransportRequest } from '../ai-gateway/transport.types';
-import { judgeTransportFrom } from '../trade-sentinel/services/llm-transport';
+import { type JudgeTransportName, judgeTransportFrom } from '../trade-sentinel/services/llm-transport';
 import { SentinelCycleService } from '../trade-sentinel/services/sentinel-cycle.service';
 import { ASSIST_ANSWER_SCHEMA } from './advisor-guardrail';
 import { runInSharedSlot } from './assist-slot';
 
 /** `ai_calls.job` labels for the user-facing calls. */
-export type AssistJob = 'assist.news' | 'assist.advisor' | 'strategy.review' | 'strategy.suggest';
+export type AssistJob = 'assist.news' | 'assist.advisor' | 'strategy.review' | 'strategy.suggest' | 'screener.advise';
 
 export const ASSIST_DEFAULT_MODEL = 'claude-sonnet-5';
 /** How long a user-facing call may wait for the shared slot before "busy, try again". */
@@ -187,7 +187,7 @@ export class AssistLlmService {
       messages: [{ role: 'user', content: user }],
     };
     const transport = this.transportFor(job);
-    if (profile.unthrottled && judgeTransportFrom(this.config.get<string>('SENTINEL_JUDGE')) !== 'cli') {
+    if (profile.unthrottled && this.judgeFor(job) !== 'cli') {
       return withAiCallContext({ userId: opts.userId }, () => transport.messages.create(request));
     }
     return runInSharedSlot(
@@ -202,14 +202,21 @@ export class AssistLlmService {
     if (job === 'assist.advisor') {
       return { ...ADVISOR_PROFILE, model: this.config.get<string>('AI_ADVISOR_MODEL')?.trim() || ADVISOR_PROFILE.model };
     }
+    // Rare, asked for by the owner, and it decides real choices: same model as the advisor.
+    if (job === 'screener.advise') return ADVISOR_PROFILE;
     return { ...DEFAULT_PROFILE, model: this.config.get<string>('AI_ASSIST_MODEL')?.trim() || DEFAULT_PROFILE.model };
+  }
+
+  /** The screener page always uses the server's Claude login (owner's choice, 2026-12-24); the rest follow SENTINEL_JUDGE. */
+  private judgeFor(job: AssistJob): JudgeTransportName {
+    return job === 'screener.advise' ? 'cli' : judgeTransportFrom(this.config.get<string>('SENTINEL_JUDGE'));
   }
 
   private transportFor(job: AssistJob): MessagesTransport {
     let t = this.transports.get(job);
     if (!t) {
       t = directRecordedTransport({
-        judge: judgeTransportFrom(this.config.get<string>('SENTINEL_JUDGE')),
+        judge: this.judgeFor(job),
         cli: this.cli,
         apiKey: this.config.get<string>('ANTHROPIC_API_KEY'),
         record: aiCallsRecordingOn(this.config.get<string>('AI_CALLS_RECORD')),

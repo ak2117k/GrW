@@ -5,9 +5,13 @@ import { ExitAuthorityModule } from '../exit-authority/exit-authority.module';
 import { SWING_BUTTONS } from '../exit-authority/exit-authority.tokens';
 import { TelegramBotClient } from '../exit-authority/telegram/telegram-bot.client';
 import { SentinelExecutorModule } from '../sentinel-executor/sentinel-executor.module';
-import { AnandController } from './anand/anand.controller';
-import { AnandRepository } from './anand/anand.repository';
-import { AnandService } from './anand/anand.service';
+import { CredentialDecryptorModule } from '../credential-vault/execution/credential-decryptor.module';
+import { ChartinkClient } from './screener/chartink.client';
+import { ChartinkLoginStore } from './screener/chartink-login.store';
+import { ScreenerController } from './screener/screener.controller';
+import { ScreenerRepository } from './screener/screener.repository';
+import { ScreenerRunnerService } from './screener/screener-runner.service';
+import { ScreenerService } from './screener/screener.service';
 import { SwingPlanController } from './controllers/swing-plan.controller';
 import { LiveSettingsController } from './live/live-settings.controller';
 import { LiveSettingsService } from './live/live-settings.service';
@@ -30,8 +34,8 @@ import { SwingPricesService } from './services/swing-prices.service';
  * Real buying is in live/ and stays locked unless SWING_PLAN_LIVE_ALLOWED=true.
  */
 @Module({
-  imports: [PrismaModule, MarketDataModule, ExitAuthorityModule, SentinelExecutorModule],
-  controllers: [SwingPlanController, AnandController, LiveSettingsController],
+  imports: [PrismaModule, MarketDataModule, ExitAuthorityModule, SentinelExecutorModule, CredentialDecryptorModule],
+  controllers: [SwingPlanController, ScreenerController, LiveSettingsController],
   providers: [
     SwingPlanRepository,
     NseEodClient,
@@ -40,8 +44,11 @@ import { SwingPricesService } from './services/swing-prices.service';
     SwingPlanNightlyService,
     SwingPlanMorningService,
     SwingPlanKillService,
-    AnandRepository,
-    AnandService,
+    ScreenerRepository,
+    ChartinkClient,
+    ChartinkLoginStore,
+    ScreenerService,
+    ScreenerRunnerService,
     SwingLiveRepository,
     LiveSettingsService,
     SwingBroker,

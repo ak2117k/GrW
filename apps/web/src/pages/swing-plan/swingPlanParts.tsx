@@ -30,3 +30,9 @@ export function Table({ heads, rows, empty }: { heads: string[]; rows: { key: st
 }
 
 export const name = (symbol: string) => <SymbolChartLink symbol={symbol} className="font-mono font-medium" />;
+
+/** The server's own sentence about what went wrong. */
+export const reason = (err: unknown) => {
+  const told = (err as { response?: { data?: { message?: unknown } } })?.response?.data?.message;
+  return typeof told === 'string' ? told : err instanceof Error ? err.message : 'unknown error';
+};

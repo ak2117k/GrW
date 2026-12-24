@@ -20,7 +20,8 @@ export interface DecryptContext {
   // leases the designated account's credentials to log in, distinct from an
   // order-time ('ORDER') or revalidation ('REVALIDATE') decrypt in the audit log.
   // 'TELEGRAM' is the Telegram reader opening the owner's MTProto session.
-  reason: 'ORDER' | 'REVALIDATE' | 'FEED' | 'TELEGRAM';
+  // 'CHARTINK' is the screener page signing in to the owner's Chartink account.
+  reason: 'ORDER' | 'REVALIDATE' | 'FEED' | 'TELEGRAM' | 'CHARTINK';
   signalId?: string;
 }
 

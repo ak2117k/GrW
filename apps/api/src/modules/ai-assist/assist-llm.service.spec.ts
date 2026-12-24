@@ -1,4 +1,5 @@
 import { AssistLlmService } from './assist-llm.service';
+import { agentGatesJob } from './assist-slot';
 
 describe('AssistLlmService — the advisor without token guard rails (2026-11-22)', () => {
   function build(env: Record<string, string>) {
@@ -32,6 +33,18 @@ describe('AssistLlmService — the advisor without token guard rails (2026-11-22
     const { svc, cycle } = build({ SENTINEL_JUDGE: 'cli' });
     cycle.runShared.mockImplementation(async (_id: string, fn: () => Promise<unknown>) => fn());
     await svc.complete('assist.advisor', 'sys', 'q', { maxWaitMs: 1000 });
+    expect(cycle.runShared).toHaveBeenCalled();
+  });
+
+  it("the screener page uses the server's Claude login and waits its turn, even when the rest is on Vertex", async () => {
+    const { svc, cycle } = build({ SENTINEL_JUDGE: 'vertex' });
+    expect((svc as any).judgeFor('screener.advise')).toBe('cli');
+    expect((svc as any).judgeFor('assist.advisor')).toBe('vertex');
+    cycle.runShared.mockImplementation(async (_id: string, fn: () => Promise<unknown>) => fn());
+    // With the AI agents on, as on the server.
+    expect(agentGatesJob('screener.advise', { AI_AGENTS: 'on', SENTINEL_JUDGE: 'vertex' })).toBe(false);
+    expect(agentGatesJob('strategy.suggest', { AI_AGENTS: 'on', SENTINEL_JUDGE: 'vertex' })).toBe(true);
+    await svc.completeJson('screener.advise', 'sys', 'q', {}, { maxWaitMs: 1000 });
     expect(cycle.runShared).toHaveBeenCalled();
   });
 });

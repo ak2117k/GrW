@@ -1,5 +1,6 @@
 import { type FormEvent, useCallback, useEffect, useState } from 'react';
 import { getSwingPlanSettings, saveSwingPlanSettings, type SwingPlanSettings as Settings, type SwingPlanSettingsInfo } from '../../services/swingPlan';
+import { reason } from './swingPlanParts';
 
 const MODES: [Settings['mode'], string][] = [['OFF', 'Off'], ['BUTTON', 'Button'], ['AUTO', 'Automatic']];
 const NAMES: Record<keyof Settings, string> = {
@@ -99,11 +100,6 @@ export function SwingPlanSettingsForm({ info, confirm, busy, message, onSave, on
     </form>
   );
 }
-
-const reason = (err: unknown) => {
-  const told = (err as { response?: { data?: { message?: unknown } } })?.response?.data?.message;
-  return typeof told === 'string' ? told : err instanceof Error ? err.message : 'unknown error';
-};
 
 export function SwingPlanSettings() {
   const [info, setInfo] = useState<SwingPlanSettingsInfo | null>(null);

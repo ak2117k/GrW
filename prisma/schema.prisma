@@ -4760,30 +4760,64 @@ model SwingPlanTrade {
   @@map("swing_plan_trades")
 }
 
-/// ANAND SWING paper trades (swing-plan/anand). `state` is the whole trade (anand-trade.ts AnandTrade).
-model AnandSwingTrade {
-  id        String   @id @default(cuid())
-  symbol    String
-  signalDay String   @map("signal_day") // YYYYMMDD
-  done      Boolean  @default(false)
-  state     Json
-  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+/// The owner's Chartink login for the screener page (swing-plan/screener). Sealed like broker_credentials; one row, id 1.
+model ChartinkLink {
+  id          Int      @id @default(1)
+  userId      String   @map("user_id")
+  encEmail    String   @map("enc_email")
+  encPassword String   @map("enc_password")
+  encDataKey  String   @map("enc_data_key")
+  keyVersion  String   @map("key_version")
+  emailMasked String   @map("email_masked")
+  lastError   String?  @map("last_error")
+  connectedAt DateTime @map("connected_at") @db.Timestamptz(6)
 
-  @@unique([symbol, signalDay])
-  @@index([done])
-  @@map("anand_swing_trades")
+  @@map("chartink_link")
 }
 
-/// One row per completed 15:10 scan: every stock that passed and what was done. A day with a row is never scanned again.
-model AnandSwingScan {
-  day       String   @id // YYYYMMDD
-  checked   Int
-  unread    Int
-  picks     Json // [{ symbol, price, result, macdRules }]
-  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+/// One Chartink screener on the swing page, with its last report and its paper plan.
+model SwingScreener {
+  id         String    @id @default(cuid())
+  slug       String    @unique
+  name       String
+  clause     String?
+  source     String // LOGIN: from the linked account | LINK: pasted
+  report     Json? // screener.service.ts Report
+  status     String    @default("OFF") // OFF | RUNNING | RULES_CHANGED
+  rule       Json? // trade.ts ExitRule in use
+  planClause String?   @map("plan_clause") // the rules when it was started
+  startedAt  DateTime? @map("started_at") @db.Timestamptz(6)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt  DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  @@map("anand_swing_scans")
+  @@map("swing_screeners")
+}
+
+/// Paper trades of the screeners. `state` is the whole trade (trade.ts SwingTrade).
+model ScreenerTrade {
+  id         String   @id @default(cuid())
+  screenerId String   @map("screener_id")
+  symbol     String
+  signalDay  String   @map("signal_day") // YYYYMMDD
+  done       Boolean  @default(false)
+  state      Json
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt  DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@unique([screenerId, symbol, signalDay])
+  @@index([done])
+  @@map("screener_trades")
+}
+
+/// One row per screener and day scanned at 15:10. A day with a row is never scanned again.
+model ScreenerScan {
+  screenerId String   @map("screener_id")
+  day        String // YYYYMMDD
+  picks      Json // [{ symbol, price, result }]
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@id([screenerId, day])
+  @@map("screener_scans")
 }
 
 /// Yearly net profit in crore, usable from 61 days after the year ends.

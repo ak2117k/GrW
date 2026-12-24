@@ -1,14 +1,13 @@
 import { appendBar, emptySeries } from '../domain/series';
 import type { Series } from '../domain/types';
 import type { SwingQuote } from '../services/swing-prices.service';
-import type { ProfitYear } from './anand-rules';
-import { type AnandTrade, finished, openTrade } from './anand-trade';
-import type { SavedTrade, Scan } from './anand.repository';
-import { AnandService, anandOn, MAX_OPEN } from './anand.service';
+import type { SavedTrade, Scan, Screener } from './screener.repository';
+import { MAX_OPEN, ScreenerRunnerService } from './screener-runner.service';
+import { type ExitRule, finished, openTrade, OWNER_RULE, type SwingTrade } from './trade';
 
 const TODAY = '20261223'; // a Wednesday; the 22nd is the last stored day
 const at = (time: string, day = '2026-12-23') => new Date(`${day}T${time}:00+05:30`);
-const GOOD: ProfitYear[] = [500, 200, 150, 100].map((crore, i) => ({ usableFrom: `${2026 - i}0531`, crore }));
+const CLAUSE = '( {cash} ( daily close > 5 ) )';
 
 /** 900 weekdays to `end`: flat, then a sharp rise to about 132. */
 function series(symbol: string, end = '20261222', shares = 5e8): Series {
@@ -33,33 +32,43 @@ const quote = (ltp: number, more: Partial<Record<'open' | 'high' | 'low' | 'prev
   prevClose: (more.prevClose ?? 1) * base, volume: more.volume ?? 900000,
 });
 
-function setup(o: { quotes?: Record<string, SwingQuote>; trades?: AnandTrade[]; stocks?: Record<string, Series>; profits?: Record<string, ProfitYear[]>; mode?: string } = {}) {
-  const world = { quotes: o.quotes ?? {}, stocks: o.stocks ?? { ABC: series('ABC') }, allowed: true, sent: [] as string[], scans: [] as Scan[], failSave: false, failLive: false };
-  let saved: SavedTrade[] = (o.trades ?? []).map((trade, i) => ({ id: String(i), trade }));
+function setup(o: { quotes?: Record<string, SwingQuote>; trades?: SwingTrade[]; stocks?: Record<string, Series>; matched?: string[]; rule?: ExitRule } = {}) {
+  const world = { quotes: o.quotes ?? {}, stocks: o.stocks ?? { ABC: series('ABC') }, allowed: true, sent: [] as string[], scans: [] as Scan[], failSave: false, failLive: false, matched: o.matched ?? ['ABC'], clause: CLAUSE, chartinkDown: false };
+  const plan = { id: 'p', slug: 'mine', name: 'MINE', status: 'RUNNING', rule: o.rule ?? OWNER_RULE, planClause: CLAUSE } as Screener;
+  const plans = [plan];
+  let saved: SavedTrade[] = (o.trades ?? []).map((trade, i) => ({ id: String(i), screenerId: 'p', trade }));
   const repo = {
     live: async () => {
       if (world.failLive) throw new Error('database is down');
       return structuredClone(saved.filter((s) => !finished(s.trade)));
     },
     save: async (s: SavedTrade) => { saved = saved.map((x) => (x.id === s.id ? structuredClone(s) : x)); },
-    scanned: async (d: string) => world.scans.some((s) => s.day === d),
-    saveScan: async (scan: Scan, opened: AnandTrade[], changed: SavedTrade[]) => {
+    running: async () => plans.filter((x) => x.status === 'RUNNING'),
+    setStatus: async (id: string, status: Screener['status']) => { plans.find((x) => x.id === id)!.status = status; },
+    scanned: async (id: string, d: string) => world.scans.some((s) => s.screenerId === id && s.day === d),
+    saveScan: async (scan: Scan, opened: SwingTrade[], changed: SavedTrade[]) => {
       if (world.failSave) throw new Error('database is down');
       world.scans.push(scan);
-      saved = [...saved.map((x) => changed.find((c) => c.id === x.id) ?? x), ...opened.map((trade, i) => ({ id: `n${i}${scan.day}`, trade }))];
+      saved = [...saved.map((x) => changed.find((c) => c.id === x.id) ?? x), ...opened.map((trade, i) => ({ id: `n${i}${scan.day}${scan.screenerId}`, screenerId: scan.screenerId, trade }))];
     },
-    profits: async () => new Map(Object.entries(o.profits ?? { ABC: GOOD })),
     series: async (names: string[]) => new Map(names.filter((s) => world.stocks[s]).map((s) => [s, structuredClone(world.stocks[s])])),
   };
   const prices = { quotes: async (names: string[]) => new Map(names.filter((s) => world.quotes[s]).map((s) => [s, world.quotes[s]])) };
-  const make = () => new AnandService(repo as never, prices as never, { ANAND_SWING_PLAN: o.mode ?? 'paper' }, {
+  const chartink = {
+    screener: async () => {
+      if (world.chartinkDown) throw new Error('Chartink is down');
+      return { clause: world.clause };
+    },
+    live: async () => world.matched,
+  };
+  const make = () => new ScreenerRunnerService(repo as never, prices as never, chartink as never, {
     send: async (_k, text) => { world.sent.push(text); return true; },
     entryAllowed: async () => world.allowed,
   });
-  return { world, make, svc: make(), trades: () => saved.map((s) => s.trade) };
+  return { world, plan, plans, make, svc: make(), trades: () => saved.map((s) => s.trade) };
 }
 /** A trade bought at yesterday's close, a day or more ago. */
-const held = (more: Partial<AnandTrade> = {}, day = '20261222'): AnandTrade => ({ ...openTrade('ABC', day, lastClose), ...more });
+const held = (more: Partial<SwingTrade> = {}, day = '20261222'): SwingTrade => ({ ...openTrade('ABC', day, lastClose, OWNER_RULE), ...more });
 
 describe('the 15:10 scan', () => {
   const pass = { ABC: quote(1.02) };
@@ -74,12 +83,28 @@ describe('the 15:10 scan', () => {
     expect(trades()[0].first).toBeCloseTo(lastClose * 1.02);
     expect(world.sent.filter((s) => s.includes('BUY ABC'))).toHaveLength(1);
   });
-  it('is off unless ANAND_SWING_PLAN=paper, and there is no live mode', async () => {
-    expect(anandOn({})).toBe(false);
-    expect(anandOn({ ANAND_SWING_PLAN: 'live' })).toBe(false);
-    const { svc, trades } = setup({ quotes: pass, mode: '' });
+  it('buys nothing for a screener that was not started', async () => {
+    const { svc, plan, world } = setup({ quotes: pass });
+    plan.status = 'OFF';
     await svc.tick(at('15:10'));
-    expect(trades()).toHaveLength(0);
+    expect(world.scans).toHaveLength(0);
+  });
+  it('each screener has its own trades and its own exit', async () => {
+    const { svc, plans, plan, trades } = setup({ quotes: pass });
+    plans.push({ ...plan, id: 'q', rule: { ...OWNER_RULE, stop: 0.08 } });
+    await svc.tick(at('15:10'));
+    expect(trades().map((t) => +(t.stop / t.first).toFixed(2))).toEqual([0.8, 0.92]);
+  });
+  it('stops buying when the rules on Chartink changed, but still follows the trades', async () => {
+    const w = setup({ quotes: pass, trades: [held({ stop: lastClose * 0.95 })] });
+    w.world.clause = '( {cash} ( daily close > 6 ) )';
+    await w.svc.tick(at('15:10'));
+    expect(w.plan.status).toBe('RULES_CHANGED');
+    expect(w.trades()).toHaveLength(1);
+    expect(w.world.sent.join()).toContain('rules on Chartink changed');
+    w.world.quotes = { ABC: quote(0.9) };
+    await w.svc.tick(at('15:15'));
+    expect(w.trades()[0].legs[0].why).toBe('STOP');
   });
   it('does nothing on a holiday or at the weekend', async () => {
     const { svc, world } = setup({ quotes: pass });
@@ -88,11 +113,11 @@ describe('the 15:10 scan', () => {
     expect(world.scans).toHaveLength(0);
   });
   it.each([
-    ['the kill switch is on', 'KILL_SWITCH', quote(1.02), false, 5e8],
-    ['nobody is selling at the upper limit', 'NO_SELLERS', quote(1.05, { open: 1.05, high: 1.05, low: 1.05 }), true, 5e8],
-    ['the company is under 1,500 crore (TBZ)', 'LOW_CAP', quote(1.02), true, 8e7],
-  ])('does not buy when %s, and says so', async (_n, result, q, allowed, shares) => {
-    const { svc, trades, world } = setup({ quotes: { ABC: q }, stocks: { ABC: series('ABC', '20261222', shares) } });
+    ['the kill switch is on', 'KILL_SWITCH', quote(1.02), false],
+    ['nobody is selling at the upper limit', 'NO_SELLERS', quote(1.05, { open: 1.05, high: 1.05, low: 1.05 }), true],
+    ['the quote makes no sense', 'NO_PRICE', quote(1.02, { open: 0 }), true],
+  ])('does not buy when %s, and says so', async (_n, result, q, allowed) => {
+    const { svc, trades, world } = setup({ quotes: { ABC: q } });
     world.allowed = allowed;
     await svc.tick(at('15:10'));
     expect(trades()).toHaveLength(0);
@@ -106,20 +131,23 @@ describe('the 15:10 scan', () => {
     expect(trades()).toHaveLength(MAX_OPEN);
     expect(world.scans[0].picks[0].result).toBe('FULL');
   });
-  it('counts a stock it could not read instead of guessing', async () => {
-    const two = { ABC: series('ABC'), XYZ: series('XYZ') };
-    for (const bad of [quote(1.02, { volume: 0 }), quote(1.02, { open: 0 }), quote(0.5, { open: 0.5, high: 0.5, low: 0.5 })]) {
-      const { svc, world } = setup({ quotes: { ...pass, XYZ: bad }, stocks: two, profits: { ABC: GOOD, XYZ: GOOD } });
-      await svc.tick(at('15:10'));
-      expect(world.scans[0]).toMatchObject({ checked: 2, unread: 1 });
-    }
+  it('one stock without a price does not stop the others', async () => {
+    const { svc, world } = setup({ quotes: pass, matched: ['XYZ', 'ABC'] });
+    await svc.tick(at('15:10'));
+    expect(world.scans[0].picks.map((p) => p.result)).toEqual(['BUY', 'NO_PRICE']);
+  });
+  it('no match is a normal day', async () => {
+    const { svc, world } = setup({ matched: [] });
+    await svc.tick(at('15:10'));
+    expect(world.scans).toHaveLength(1);
+    expect(world.sent.join()).toContain('No stock matched');
   });
   it.each([
-    ['the broker gives no prices', { quotes: {} }],
-    ['the stored prices are a day old', { quotes: pass, stocks: { ABC: series('ABC', '20261221') } }],
-    ['the profit figures are missing', { quotes: pass, profits: {} }],
-  ])('buys nothing and tells the owner when %s', async (_n, o) => {
-    const { svc, trades, world } = setup(o);
+    ['the broker gives no prices', {}, false],
+    ['Chartink is down', pass, true],
+  ])('buys nothing and tells the owner once when %s', async (_n, quotes, down) => {
+    const { svc, trades, world } = setup({ quotes });
+    world.chartinkDown = down;
     for (const t of ['15:10', '15:15', '15:20', '15:25']) await svc.tick(at(t));
     expect(trades()).toHaveLength(0);
     expect(world.sent.filter((s) => s.includes('did NOT run'))).toHaveLength(1);

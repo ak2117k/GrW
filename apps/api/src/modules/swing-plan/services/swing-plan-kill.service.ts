@@ -1,5 +1,5 @@
 import { Inject, Injectable, Optional } from '@nestjs/common';
-import { AnandService } from '../anand/anand.service';
+import { ScreenerRunnerService } from '../screener/screener-runner.service';
 import { SwingPlanRepository } from '../repositories/swing-plan.repository';
 import type { SwingLivePort } from './swing-plan.deps';
 import { SwingPricesService } from './swing-prices.service';
@@ -11,16 +11,16 @@ export class SwingPlanKillService {
     private readonly repo: SwingPlanRepository,
     private readonly prices: SwingPricesService,
     @Optional() @Inject('SWING_LIVE') private readonly live?: SwingLivePort,
-    @Optional() private readonly anand?: AnandService,
+    @Optional() private readonly screeners?: ScreenerRunnerService,
   ) {}
 
   async squareOffAll(now = new Date()): Promise<{ attempted: number; closed: number; skipped: number; real?: { attempted: number; sent: number } }> {
     const real = await this.live?.killSwitch();
     // Both sets of paper trades are closed even when one of them fails; the failure is still reported.
-    const [plan, anand] = await Promise.allSettled([this.closePaper(now), this.anand?.squareOffAll(now)]);
+    const [plan, screeners] = await Promise.allSettled([this.closePaper(now), this.screeners?.squareOffAll(now)]);
     if (plan.status === 'rejected') throw plan.reason;
-    if (anand.status === 'rejected') throw anand.reason;
-    const extra = anand.value ?? { attempted: 0, closed: 0, skipped: 0 };
+    if (screeners.status === 'rejected') throw screeners.reason;
+    const extra = screeners.value ?? { attempted: 0, closed: 0, skipped: 0 };
     const sum = { attempted: plan.value.attempted + extra.attempted, closed: plan.value.closed + extra.closed, skipped: plan.value.skipped + extra.skipped };
     return { ...sum, ...(real && { real }) };
   }

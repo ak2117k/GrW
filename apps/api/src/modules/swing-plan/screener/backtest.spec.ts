@@ -41,6 +41,15 @@ it('tries every exit once, all of them valid, and puts the steadiest first', asy
   expect(Math.min(best[0].result.older, best[0].result.newer)).toBeGreaterThanOrEqual(Math.min(best[1].result.older, best[1].result.newer));
 });
 
+it('ranks by the weaker half, not by the total', async () => {
+  // A: a huge late winner. B: a steady early one. An exit that earns only from A must not come first for its total.
+  const up = (from: number, by: number) => Array.from({ length: 40 }, (_, i) => from * (1 + by * i));
+  const { best } = await tryAll([{ day: D[0], symbol: 'LOSS' }, { day: D[1], symbol: 'WIN' }], new Map([['LOSS', bars([100, 112, 111, ...up(100, -0.004).slice(3)])], ['WIN', bars(up(100, 0.05))]]));
+  const weak = best.map((t) => Math.min(t.result.older, t.result.newer));
+  expect(weak).toEqual([...weak].sort((a, b) => b - a));
+  expect(best[0].result.total).toBeLessThan(Math.max(...best.map((t) => t.result.total)));
+});
+
 it('compares with other stocks, never the signal itself', () => {
   const others = new Map([['A', bars([100, 200])], ['B', bars([100, 101])], ['C', bars([100, 101])]]);
   expect(otherStocks([{ day: D[0], symbol: 'A' }], others, rule)).toEqual({ average: 700, trades: 2 });

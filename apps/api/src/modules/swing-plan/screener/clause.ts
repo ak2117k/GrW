@@ -20,6 +20,8 @@ export interface Clause {
   unchecked: string[];
   /** The clause without `company`, or null when it can't be taken apart safely (an "or", or groups inside groups). */
   priceOnly: string | null;
+  /** It uses minute or hour candles: a match in the morning may be gone at the 15:10 buy, so it can't be tested here. */
+  intraday: boolean;
 }
 
 const PROFIT = 'yearly net profit/reported profit after tax';
@@ -59,6 +61,7 @@ export function readClause(clause: string): Clause {
     rules: raw.map(tidy),
     company: usable ? company : [],
     unchecked: usable ? unchecked : [...company.map((c) => c.text), ...unchecked],
+    intraday: /\b\d+\s*(minute|hour)s?\b/i.test(body),
     priceOnly: usable ? `( ${inner![1]} ( ${price.join(' and ')} ) )` : null,
   };
 }

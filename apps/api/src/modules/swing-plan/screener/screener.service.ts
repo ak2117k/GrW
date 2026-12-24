@@ -200,6 +200,7 @@ export class ScreenerService {
 
   private async build(s: Screener & { clause: string }, wanted: ExitRule | null): Promise<Report> {
     const rules = readClause(s.clause);
+    if (rules.intraday) throw new BadRequestException('This screener uses minute or hour candles. The app buys once a day at 15:10, so it can only test and trade screeners with daily, weekly or monthly rules');
     const theirs = await this.ask(() => this.client.history(s.slug, s.clause));
     if (theirs.signals.length > MAX_SIGNALS) throw new BadRequestException(`This screener gave ${theirs.signals.length} signals in Chartink's history. That is too many to trade or test. Add rules to it on Chartink`);
     const found = rules.priceOnly && rules.company.length ? await this.ask(() => this.client.history(s.slug, rules.priceOnly!)) : null;

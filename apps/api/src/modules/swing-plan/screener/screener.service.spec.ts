@@ -58,6 +58,11 @@ describe('the report', () => {
     expect(row.report).toMatchObject({ app: null, unchecked: [expect.stringContaining('market cap')] });
     expect(asked).toHaveLength(1);
   });
+  it.each(['[0] 15 minute close > 5', '[-1] 1 hour close > 5'])('refuses intraday rules: %s', async (rule) => {
+    const { svc, asked } = setup({ clause: `( {cash} ( ${rule} and daily volume > 1 ) )` });
+    await expect(svc.makeReport('s')).rejects.toThrow('minute or hour candles');
+    expect(asked).toHaveLength(0);
+  });
   it('refuses a screener that lists too much', async () => {
     const { svc, client } = setup();
     client.history = async () => ({ from: D[0], to: D[1], signals: Array.from({ length: 3001 }, () => ({ day: D[0], symbol: 'BOTH' })) });
@@ -90,7 +95,7 @@ describe('the AI', () => {
   it('an invented exit is not shown', async () => {
     const { svc, row } = setup({ answer: { ruleId: 9999 } });
     await svc.makeReport('s');
-    await expect(svc.advise('s', 'u')).rejects.toThrow('no usable answer');
+    await expect(svc.advise('s', 'u')).rejects.toThrow('an exit that was not tested');
     expect((row.report as Report).advice).toBeNull();
   });
 });
